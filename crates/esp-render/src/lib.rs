@@ -10,6 +10,7 @@ use winit::window::Window;
 pub mod camera;
 mod draw;
 mod effects;
+mod grass;
 mod ground;
 mod material;
 mod overlay;
@@ -108,6 +109,7 @@ pub struct Renderer {
     runway: Vec<Draw>,
     objects: Vec<Draw>,
     effects: Option<effects::Effects>,
+    grass: grass::Grass,
     pub centre: Vec3,
     pub radius: f32,
     pub aircraft_origin: DVec3,
@@ -438,6 +440,13 @@ impl Renderer {
                 4 => "quarter resolution",
                 _ => "half resolution",
             }
+        );
+        let grass = grass::Grass::new(
+            &device,
+            &camera_layout,
+            config.format,
+            sample_count,
+            runways,
         );
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
@@ -1056,6 +1065,7 @@ impl Renderer {
             runway: runway_draws,
             objects: scenery_draws,
             effects: None,
+            grass,
             centre,
             radius,
             aircraft_origin,
@@ -1285,6 +1295,7 @@ impl Renderer {
             for draw in &self.objects {
                 draw_one(&mut pass, draw);
             }
+            self.grass.draw(&self.queue, &mut pass, camera.position);
             for draw in draws.iter().filter(|d| d.visible && !d.blended) {
                 draw_one(&mut pass, draw);
             }

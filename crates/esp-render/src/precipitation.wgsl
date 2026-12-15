@@ -1,3 +1,16 @@
+// Haze colour for a view ray: blue-grey by day, dark at night, and
+// warm toward a low sun, so fog and sky haze agree and distant
+// terrain takes the sunset tint instead of a flat grey.
+fn haze_colour(ray: vec3<f32>) -> vec3<f32> {
+    let sun = normalize(camera.sun.xyz);
+    let daylight = smoothstep(-0.105, 0.087, sun.y);
+    var colour = mix(vec3(0.015, 0.02, 0.03), vec3(0.57, 0.64, 0.70), daylight);
+    let mu = max(dot(ray, sun), 0.0);
+    let warm = pow(mu, 6.0) * (0.25 + 0.75 * exp(-max(sun.y, 0.0) * 6.0));
+    colour = mix(colour, vec3(0.95, 0.55, 0.32) * max(daylight, 0.15), warm * 0.55);
+    return colour;
+}
+
 // Screen-space precipitation: three parallax rain layers and two
 // snow layers, brightness scaled by daylight so night rain is not
 // glowing. Cockpit surfaces are excluded by the caller so
