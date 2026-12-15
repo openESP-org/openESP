@@ -33,6 +33,12 @@ pub struct PanelImage {
     /// from a found DLL, and DLL files that could not be inspected. These
     /// are also counted in omitted_gauges; the list says which and why.
     pub dll_gauges: Vec<DllGaugeReport>,
+    /// Distinct gauge references that resolved to nothing: no XML
+    /// gauge, no DLL gauge and no built-in fallback. Stock gauges
+    /// such as SimIcons1024, n_number_plaque and fs9gps land here
+    /// when no FSX root supplies them. Each still gets a placeholder
+    /// slot and one counted log line; the panel loads without them.
+    pub missing_gauges: Vec<String>,
     pub mouse_areas: Vec<PanelMouseArea>,
     gauges: Vec<Canvas>,
     conditions: Vec<Condition>,
@@ -605,6 +611,59 @@ impl PanelImage {
     }
 }
 
+/// Inert placeholder for a missing or failed gauge slot: a bordered
+/// dark box at the authored position and size (20 mm square when the
+/// panel gives no size, as SimIcons1024 slots do). It draws no fake
+/// instrument and takes no input. Zero-size slots get nothing.
+fn placeholder(
+    gauge: &PanelGauge<'_>,
+    width: u32,
+    height: u32,
+    layout_width: f64,
+    layout_height: f64,
+) -> Option<Canvas> {
+    let width_mm = gauge.width.unwrap_or(20.0);
+    let height_mm = gauge.height.unwrap_or(20.0);
+    if !(width_mm > 0.0 && height_mm > 0.0) {
+        return None;
+    }
+    let size = (
+        (width_mm.round() as u32).clamp(1, 512),
+        (height_mm.round() as u32).clamp(1, 512),
+    );
+    let mut image = RgbaImage::from_pixel(size.0, size.1, Rgba([32, 32, 32, 255]));
+    for x in 0..size.0 {
+        image.put_pixel(x, 0, Rgba([128, 128, 128, 255]));
+        image.put_pixel(x, size.1 - 1, Rgba([128, 128, 128, 255]));
+    }
+    for y in 0..size.1 {
+        image.put_pixel(0, y, Rgba([128, 128, 128, 255]));
+        image.put_pixel(size.0 - 1, y, Rgba([128, 128, 128, 255]));
+    }
+    Some(Canvas {
+        size,
+        target: (
+            dimension(width_mm * f64::from(width) / layout_width).ok()?,
+            dimension(height_mm * f64::from(height) / layout_height).ok()?,
+        ),
+        position: (
+            (gauge.x * f64::from(width) / layout_width).round() as i64,
+            (gauge.y * f64::from(height) / layout_height).round() as i64,
+        ),
+        layers: vec![Layer {
+            image,
+            text: None,
+            masks: Vec::new(),
+            motion: Vec::new(),
+            transform: DAffine2::IDENTITY,
+            visible: true,
+            conditions: Vec::new(),
+        }],
+        cached: None,
+        fallback: None,
+    })
+}
+
 pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
     let layout = panel.layout()?;
     let Some(window) = layout.windows.iter().find(|w| {
@@ -650,9 +709,13 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                         dimensions.width,
                         layout_height,
                     )?;
+                    let missing = canvas.is_none() && report.is_none();
                     return Ok((
                         canvas.map(|canvas| (canvas, Vec::new(), 0, Vec::new(), Vec::new())),
                         report,
+                        missing.then_some(
+                            "not found (no XML gauge, DLL gauge or built-in fallback; stock gauges need an FSX root)",
+                        ),
                     ));
                 };
                 let (native_width, native_height) = instrument.size();
@@ -747,7 +810,7 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                     omitted_elements,
                     raw_areas,
                     Vec::new(),
-                )), None));
+                )), None, None));
             };
             let text = std::str::from_utf8(&xml)?;
             let document = Gauge::parse(text)?;
@@ -762,10 +825,20 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                         .find(|node| node.has_tag_name("Frequency"))
                         .map(esp_formats::gauge::text_content)
                 });
-                let frequency = frequency
+                let frequency = match frequency
                     .map(|text| text.trim().parse::<u32>())
-                    .transpose()?;
-                anyhow::ensure!(frequency != Some(0), "zero gauge update frequency");
+                    .transpose()
+                {
+                    Ok(frequency) if frequency != Some(0) => frequency,
+                    _ => {
+                        eprintln!(
+                            "gauge update {}: invalid frequency; update skipped, gauge continues",
+                            gauge.reference
+                        );
+                        omitted_elements += 1;
+                        continue;
+                    }
+                };
                 let source = node
                     .children()
                     .find(|node| node.has_tag_name("Script"))
@@ -809,7 +882,7 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                 }
             };
             let Some([w, h]) = size else {
-                return Ok((None, None));
+                return Ok((None, None, Some("has no usable size")));
             };
             if w == 0 || h == 0 || w > 8192 || h > 8192 {
                 anyhow::bail!("invalid gauge size {w}x{h}");
@@ -885,12 +958,17 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                         anyhow::ensure!(value.is_none_or(f64::is_finite), "invalid select bound");
                         Ok(value.filter(|value| *value != -9_999_999.0))
                     };
-                    let minimum = bound("Minimum")?;
-                    let maximum = bound("Maximum")?;
-                    anyhow::ensure!(
-                        minimum.zip(maximum).is_none_or(|(min, max)| min <= max),
-                        "invalid select bounds"
-                    );
+                    let (minimum, maximum) = match (bound("Minimum"), bound("Maximum")) {
+                        (Ok(minimum), Ok(maximum))
+                            if minimum.zip(maximum).is_none_or(|(min, max)| min <= max) =>
+                        {
+                            (minimum, maximum)
+                        }
+                        _ => {
+                            omitted_elements += 1;
+                            continue;
+                        }
+                    };
                     let index = conditions.len();
                     conditions.push(Condition {
                         program,
@@ -917,7 +995,17 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                     continue;
                 }
                 let (x, y) = if node.has_tag_name("Element") {
-                    let (mut px, mut py) = position(node)?;
+                    let (mut px, mut py) = match position(node) {
+                        Ok(position) => position,
+                        Err(error) => {
+                            eprintln!(
+                                "gauge element {}: {error:#}; element skipped, gauge continues",
+                                gauge.reference
+                            );
+                            omitted_elements += 1;
+                            continue;
+                        }
+                    };
                     if let Some(mask) = node.children().find(|c| c.has_tag_name("MaskImage")) {
                         match Mask::parse(
                             panel,
@@ -952,7 +1040,10 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                     (x, y)
                 };
                 if node.has_tag_name("Image") {
-                    let name = node.attribute("Name").context("image missing name")?;
+                    let Some(name) = node.attribute("Name") else {
+                        omitted_elements += 1;
+                        continue;
+                    };
                     let flag = |key| {
                         node.attribute(key)
                             .or_else(|| {
@@ -980,12 +1071,26 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                             continue;
                         }
                         Err(error) => {
-                            return Err(error)
-                                .with_context(|| format!("{}: {name}", gauge.reference));
+                            eprintln!(
+                                "gauge image {}: {name}: {error:#}; element skipped, gauge continues",
+                                gauge.reference
+                            );
+                            omitted_elements += 1;
+                            continue;
                         }
                     };
                     let mut motion = motion.clone();
-                    motion.push(Motion::image(node)?);
+                    match Motion::image(node) {
+                        Ok(transform) => motion.push(transform),
+                        Err(error) => {
+                            eprintln!(
+                                "gauge image {}: {error:#}; element skipped, gauge continues",
+                                gauge.reference
+                            );
+                            omitted_elements += 1;
+                            continue;
+                        }
+                    }
                     let transform = rotation::transform(&motion, &conditions);
                     layers.push(Layer {
                         image: bitmap,
@@ -1049,7 +1154,13 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                 fallback: None,
             };
             let mut raw_areas = Vec::new();
-            collect_mouse_areas(document.root(), 0.0, 0.0, &mut raw_areas)?;
+            if let Err(error) = collect_mouse_areas(document.root(), 0.0, 0.0, &mut raw_areas) {
+                eprintln!(
+                    "gauge mouse areas {}: {error:#}; gauge draws without input",
+                    gauge.reference
+                );
+                raw_areas.clear();
+            }
             Ok((
                 Some((
                     canvas,
@@ -1058,6 +1169,7 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                     raw_areas,
                     updates,
                 )),
+                None,
                 None,
             ))
         })
@@ -1069,8 +1181,31 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
     let mut omitted_gauges = 0;
     let mut omitted_elements = 0;
     let mut dll_gauges = Vec::new();
-    for loaded in loaded {
-        let (loaded, dll_report) = loaded?;
+    let mut missing_gauges: Vec<String> = Vec::new();
+    // One counted log line per distinct missing or failed gauge, so
+    // ten SimIcons1024 slots report once, not ten times.
+    let mut reported: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    for (gauge, loaded) in window.gauges.iter().zip(loaded) {
+        let (loaded, dll_report, reason) = match loaded {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                // One broken gauge never takes the panel down with it.
+                *reported
+                    .entry((
+                        gauge.reference.to_owned(),
+                        format!("failed to load: {error:#}"),
+                    ))
+                    .or_default() += 1;
+                omitted_gauges += 1;
+                if let Some(canvas) =
+                    placeholder(gauge, width, height, dimensions.width, layout_height)
+                {
+                    gauges.push(canvas);
+                }
+                continue;
+            }
+        };
         // A DLL gauge counts as omitted even when its static background
         // was drawn: the gauge itself was not executed.
         let present_not_executed = matches!(
@@ -1088,6 +1223,21 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
         else {
             if !present_not_executed {
                 omitted_gauges += 1;
+                if let Some(reason) = reason {
+                    *reported
+                        .entry((gauge.reference.to_owned(), reason.to_owned()))
+                        .or_default() += 1;
+                    if reason.starts_with("not found")
+                        && !missing_gauges.iter().any(|name| name == gauge.reference)
+                    {
+                        missing_gauges.push(gauge.reference.to_owned());
+                    }
+                    if let Some(canvas) =
+                        placeholder(gauge, width, height, dimensions.width, layout_height)
+                    {
+                        gauges.push(canvas);
+                    }
+                }
             }
             continue;
         };
@@ -1133,11 +1283,17 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
         }
         gauges.push(canvas);
     }
+    for ((reference, reason), slots) in reported {
+        eprintln!(
+            "gauge {reference}: {reason} ({slots} slot(s)); placeholder shown, panel continues"
+        );
+    }
     let mut result = PanelImage {
         image: output,
         omitted_gauges,
         omitted_elements,
         dll_gauges,
+        missing_gauges,
         mouse_areas,
         gauges,
         conditions,
@@ -1516,6 +1672,42 @@ mod tests {
             ]
         );
         // Nothing about the static art responds to simulation state.
+        let before = image.image.clone();
+        assert!(!image.update(&mut TestHost(1.0)));
+        assert_eq!(image.image, before);
+    }
+
+    #[test]
+    fn missing_stock_gauges_placeholder_and_panel_still_loads() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("panel");
+        std::fs::create_dir_all(&directory).unwrap();
+        // SimIcons1024 slots carry no size, the plaque does, fs9gps is
+        // a full window gauge. None exist without an FSX root. The
+        // broken XML gauge must not take the panel down either.
+        std::fs::write(
+            directory.join("panel.cfg"),
+            "[VCockpit01]\nsize_mm=200,100\npixel_size=200,100\ntexture=$panel\nbackground_color=10,20,30\ngauge00=SimIcons1024!ECU Icon,0,0\ngauge01=SimIcons1024!ECU Icon,22,0\ngauge02=SimIcons1024!GPS Icon,44,0\ngauge03=n_number_plaque!n_number_plaque,70,0,67,19\ngauge04=fs9gps!gps_500,0,50,100,50\ngauge05=Broken!Gauge,150,50,40,40",
+        )
+        .unwrap();
+        std::fs::create_dir_all(directory.join("Broken")).unwrap();
+        std::fs::write(directory.join("Broken/Gauge.xml"), "<Gauge><Size").unwrap();
+        let panel = Panel::load(root.path(), None).unwrap().unwrap();
+        let mut image = load_panel(&panel, "$panel").unwrap().unwrap();
+        assert_eq!(image.omitted_gauges, 6);
+        assert_eq!(
+            image.missing_gauges,
+            [
+                "SimIcons1024!ECU Icon",
+                "SimIcons1024!GPS Icon",
+                "n_number_plaque!n_number_plaque",
+                "fs9gps!gps_500",
+            ]
+        );
+        // Every slot got an inert placeholder; updating is a no-op.
+        assert_eq!(image.gauges.len(), 6);
+        assert_eq!(image.image.get_pixel(0, 0).0, [128, 128, 128, 255]);
+        assert_eq!(image.image.get_pixel(10, 10).0, [32, 32, 32, 255]);
         let before = image.image.clone();
         assert!(!image.update(&mut TestHost(1.0)));
         assert_eq!(image.image, before);
@@ -2565,6 +2757,7 @@ mod tests {
             omitted_gauges: 0,
             omitted_elements: 0,
             dll_gauges: Vec::new(),
+            missing_gauges: Vec::new(),
             mouse_areas: raw
                 .into_iter()
                 .map(|raw| PanelMouseArea {
@@ -2660,7 +2853,7 @@ mod tests {
         }
         let panel = PanelImage {
             image: RgbaImage::new(8, 8),
-            omitted_gauges: 0, omitted_elements: 0, dll_gauges: Vec::new(),
+            omitted_gauges: 0, omitted_elements: 0, dll_gauges: Vec::new(), missing_gauges: Vec::new(),
             mouse_areas: vec![PanelMouseArea {
                 x: 1.0, y: 1.0, w: 2.0, h: 2.0,
                 script: Program::compile("(M:Event) 'LeftSingle' scmp 0 == if{ 1 (>L:PRESSED) } (M:Event) 'LeftRelease' scmp 0 == if{ 0 (>L:PRESSED) } (M:Event) 'WheelUp' scmp 0 == if{ 1 (>L:WHEEL) } (M:Event) 'WheelDown' scmp 0 == if{ -1 (>L:WHEEL) }").unwrap(),
@@ -2724,6 +2917,7 @@ mod tests {
             omitted_gauges: 0,
             omitted_elements: 0,
             dll_gauges: Vec::new(),
+            missing_gauges: Vec::new(),
             mouse_areas: raw
                 .into_iter()
                 .map(|area| PanelMouseArea {
@@ -2775,6 +2969,7 @@ mod tests {
             omitted_gauges: 0,
             omitted_elements: 0,
             dll_gauges: Vec::new(),
+            missing_gauges: Vec::new(),
             mouse_areas: raw
                 .into_iter()
                 .map(|area| PanelMouseArea {
@@ -2957,6 +3152,7 @@ mod tests {
             omitted_gauges: 0,
             omitted_elements: 0,
             dll_gauges: Vec::new(),
+            missing_gauges: Vec::new(),
             mouse_areas: vec![],
             gauges: vec![],
             conditions: vec![],
