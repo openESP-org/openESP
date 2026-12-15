@@ -22,7 +22,8 @@ exists today:
   mouse areas, plus fallback instruments for some missing stock gauges.
   DLL gauges (`.gau` / `.dll`) do not execute yet.
 - Add-on scenery BGL loading: airports, runways, parking, placed library
-  objects and textures. See `SCENERY.md`.
+  objects and textures, discovered through `scenery.cfg` areas and
+  Prepar3D `add-on.xml` packages or passed as a folder. See `SCENERY.md`.
 - Terrain elevation, land class and photoreal ground from an installed
   simulator, with seasonal texture selection.
 - Weather from live METAR or manual settings: wind, pressure, temperature,
@@ -34,8 +35,8 @@ What is missing, in roughly the order it hurts:
 
 - No launcher or menus yet. Everything is command line.
 - DLL gauges (`.gau` / `.dll`) are not executed.
-- Add-on discovery through `scenery.cfg` and `addon.xml` is not done;
-  scenery is passed on the command line.
+- Scenery discovery has no persistent index or geographic culling yet;
+  every discovered folder is scanned at startup. See `SCENERY.md`.
 - Plenty of simulator variables, events and model features are still
   unimplemented and are reported as unsupported rather than faked.
 
@@ -71,7 +72,11 @@ Useful options:
   FSX and Prepar3D installations are also detected automatically.
 - `--airport LTFO --runway 24` spawn at a runway of an installed or
   add-on airport. `--parking 0` spawns at a parking stand instead.
-- `--scenery <path>` load an add-on scenery folder. See `SCENERY.md`.
+- `--scenery <path>` load one add-on scenery folder. See `SCENERY.md`.
+- `--scenery-cfg <path>` load the active areas of a `scenery.cfg`;
+  relative area paths resolve against `--fsx-root`.
+- `--addon <path>` load a Prepar3D add-on package (an `add-on.xml` file
+  or its folder); may be repeated and combined with `--scenery-cfg`.
 - `--live-weather` fetch METAR weather for the selected airport.
 - `--utc-time 14:30` set the starting time of day.
 - `--screenshot frame.png --frames 120` render a fixed number of frames,
