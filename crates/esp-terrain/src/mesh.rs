@@ -156,6 +156,33 @@ impl Mesh {
         Ok(())
     }
 
+    /// Land-class texture set at the nearest mesh vertex, used to
+    /// pick the annotation that belongs on a terrain cell. None
+    /// outside the mesh or where classification found no texture.
+    pub fn texture_set(
+        &self,
+        east: f64,
+        north: f64,
+    ) -> Option<esp_formats::bgl::land_lookup::TextureSet> {
+        let east = east - self.centre[0];
+        let north = north - self.centre[1];
+        if !east.is_finite()
+            || !north.is_finite()
+            || east.abs() > self.radius
+            || north.abs() > self.radius
+        {
+            return None;
+        }
+        let cells = self.side - 1;
+        let x = ((east + self.radius) / (2.0 * self.radius) * cells as f64)
+            .round()
+            .clamp(0.0, cells as f64) as usize;
+        let z = ((north + self.radius) / (2.0 * self.radius) * cells as f64)
+            .round()
+            .clamp(0.0, cells as f64) as usize;
+        self.texture_sets.get(z * self.side + x).copied().flatten()
+    }
+
     /// Height of the generated mesh at an east/north offset, if all samples exist.
     pub fn height(&self, east: f64, north: f64) -> Option<f64> {
         let east = east - self.centre[0];
@@ -228,5 +255,30 @@ mod tests {
         assert_eq!(mesh.height(0.0, 0.0), None);
         mesh.valid[3] = false;
         assert_eq!(mesh.height(100.0, -200.0), None);
+    }
+
+    #[test]
+    fn samples_texture_sets_at_the_nearest_vertex() {
+        use esp_formats::bgl::land_lookup::TextureSet;
+        let set = |number| Some(TextureSet { number, region: 1 });
+        let mesh = Mesh {
+            vertices: vec![[0.0; 3]; 4],
+            normals: vec![],
+            indices: vec![],
+            land_classes: vec![None; 4],
+            texture_sets: vec![set(1), set(2), set(3), None],
+            seasons: vec![None; 4],
+            valid: vec![true; 4],
+            side: 2,
+            radius: 1.0,
+            centre: [10.0, 20.0],
+            reference_msl: 0.0,
+        };
+        assert_eq!(mesh.texture_set(9.2, 19.2), set(1));
+        assert_eq!(mesh.texture_set(10.8, 19.2), set(2));
+        assert_eq!(mesh.texture_set(9.2, 20.8), set(3));
+        assert_eq!(mesh.texture_set(10.8, 20.8), None);
+        assert_eq!(mesh.texture_set(12.0, 20.0), None);
+        assert_eq!(mesh.texture_set(f64::NAN, 20.0), None);
     }
 }

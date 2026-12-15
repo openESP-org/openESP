@@ -10,6 +10,7 @@
 
 use anyhow::Result;
 use esp_formats::autogen::{Annotation, Footprint};
+use esp_formats::autogen_descriptions::Descriptions;
 use esp_formats::bgl::qmid::Qmid;
 use esp_nav::navigation::Origin;
 use uuid::Uuid;
@@ -42,6 +43,55 @@ pub struct Placed {
     pub library_objects: Vec<LibraryPlacement>,
     /// Trees dropped by the per-file cap.
     pub dropped_trees: usize,
+    /// Trees whose size came from an autogen description
+    /// grouping rather than the fallback size.
+    pub description_scaled_trees: usize,
+}
+
+/// LOD13 cells (QMID level 15, the land-class grid) whose area
+/// intersects a circle, nearest centre first. Streaming loads
+/// in this order so the closest tiles land first.
+pub fn cells_near(latitude: f64, longitude: f64, radius_m: f64) -> Vec<Qmid> {
+    if !latitude.is_finite() || !longitude.is_finite() || !radius_m.is_finite() || radius_m < 0.0 {
+        return Vec::new();
+    }
+    let radius_m = radius_m.min(60_000.0);
+    // Level 15 cell size in degrees; one spare cell each way
+    // covers the conservative margin in Bounds::near.
+    let (cell_lon, cell_lat) = (120.0 / 8192.0, 90.0 / 8192.0);
+    let lat_span = (radius_m / 100_000.0 / cell_lat).ceil() as i64 + 1;
+    let cos = latitude.to_radians().cos().abs().max(0.01);
+    let lon_span = (radius_m / 100_000.0 / cos / cell_lon).ceil() as i64 + 1;
+    let centre_u = ((longitude + 180.0) / cell_lon).floor() as i64;
+    let centre_v = ((90.0 - latitude) / cell_lat).floor() as i64;
+    let columns = 3i64 << 13;
+    let rows = 2i64 << 13;
+    let mut cells = Vec::new();
+    for v in (centre_v - lat_span)..=(centre_v + lat_span) {
+        if !(0..rows).contains(&v) {
+            continue;
+        }
+        for u in (centre_u - lon_span)..=(centre_u + lon_span) {
+            let Some(cell) = Qmid::new(15, u.rem_euclid(columns) as u32, v as u32) else {
+                continue;
+            };
+            if cell.bounds().near(latitude, longitude, radius_m) {
+                cells.push(cell);
+            }
+        }
+    }
+    cells.sort_by(|a, b| {
+        let distance = |cell: &Qmid| {
+            let bounds = cell.bounds();
+            let lat = (bounds.north + bounds.south) * 0.5 - latitude;
+            let mut lon = (bounds.west + bounds.east) * 0.5 - longitude;
+            lon = (lon + 540.0).rem_euclid(360.0) - 180.0;
+            lat.hypot(lon * cos)
+        };
+        distance(a).total_cmp(&distance(b))
+    });
+    cells.dedup();
+    cells
 }
 
 const MAX_TREES_PER_FILE: usize = 20_000;
@@ -161,6 +211,24 @@ pub fn place(
     radius_m: f64,
     height: &dyn Fn(f64, f64) -> f64,
 ) -> Result<Placed> {
+    place_with_descriptions(
+        annotation, cell, latitude, longitude, radius_m, height, None,
+    )
+}
+
+/// As `place`, with tree sizes scaled by the autogen
+/// description grouping for each vegetation class where one
+/// resolves. The base size stays the fallback documented at
+/// the top of this module; only the relative scale is real.
+pub fn place_with_descriptions(
+    annotation: &Annotation,
+    cell: Qmid,
+    latitude: f64,
+    longitude: f64,
+    radius_m: f64,
+    height: &dyn Fn(f64, f64) -> f64,
+    descriptions: Option<&Descriptions>,
+) -> Result<Placed> {
     let frame = Frame {
         origin: Origin::new(latitude, longitude)?,
         bounds: cell.bounds(),
@@ -233,7 +301,7 @@ pub fn place(
         None => Some(11.0),
     };
     if let Some(spacing) = spacing {
-        let scatter = |placed: &mut Placed, east: f64, north: f64| {
+        let scatter = |placed: &mut Placed, east: f64, north: f64, kind: Option<Uuid>| {
             if !near(east, north) {
                 return;
             }
@@ -251,6 +319,18 @@ pub fn place(
                 None => 7.0 + (hash(east, north, 6) * 8.0) as f32,
             }
             .clamp(2.0, 40.0);
+            let height_m = match (descriptions, kind) {
+                (Some(descriptions), Some(kind)) => {
+                    match descriptions.scale(kind, hash(east, north, 11), hash(east, north, 12)) {
+                        Some(scale) => {
+                            placed.description_scaled_trees += 1;
+                            (height_m * scale.clamp(0.25, 4.0)).clamp(2.0, 60.0)
+                        }
+                        None => height_m,
+                    }
+                }
+                _ => height_m,
+            };
             let shade = 0.75 + (hash(east, north, 7) * 0.5) as f32;
             placed.trees.push(Instance {
                 centre: [east, height(east, north), north],
@@ -283,6 +363,7 @@ pub fn place(
                         &mut placed,
                         east + (hash(east, north, 9) - 0.5) * 2.0 * jitter,
                         north + (hash(east, north, 10) - 0.5) * 2.0 * jitter,
+                        rect.kind,
                     );
                 }
             }
@@ -310,7 +391,7 @@ pub fn place(
                     let east = east + (hash(east, north, 9) - 0.5) * spacing * 0.7;
                     let north = north + (hash(east, north, 10) - 0.5) * spacing * 0.7;
                     if inside_polygon(&points, east, north) {
-                        scatter(&mut placed, east, north);
+                        scatter(&mut placed, east, north, Some(poly.kind));
                     }
                 }
             }
@@ -461,5 +542,68 @@ mod tests {
                 .iter()
                 .all(|tree| (5.0..=6.0).contains(&tree.size[1]))
         );
+    }
+
+    #[test]
+    fn enumerates_cells_nearest_first_and_wraps_longitude() {
+        let cells = cells_near(41.17, 40.84, 15_000.0);
+        // A 15 km circle over roughly 1.2 km cells.
+        assert!((300..700).contains(&cells.len()), "{}", cells.len());
+        assert_eq!(cells[0], cell_at(41.17, 40.84));
+        let mut unique = cells.clone();
+        unique.sort_by_key(|cell| (cell.u(), cell.v()));
+        unique.dedup();
+        assert_eq!(unique.len(), cells.len());
+        assert!(
+            cells
+                .iter()
+                .all(|cell| cell.bounds().near(41.17, 40.84, 15_000.0))
+        );
+        // Moving east shifts the set east; overlap stays large so
+        // streaming only loads the new fringe.
+        let moved = cells_near(41.17, 40.84 + 0.05, 15_000.0);
+        let overlap = moved.iter().filter(|cell| cells.contains(cell)).count();
+        assert!(overlap > cells.len() / 2, "{overlap} of {}", cells.len());
+        assert!(moved.iter().any(|cell| !cells.contains(cell)));
+        // Date line and poles do not panic or duplicate.
+        let wrapped = cells_near(0.0, 179.99, 5_000.0);
+        assert!(!wrapped.is_empty());
+        assert!(wrapped.iter().any(|cell| cell.bounds().west < -179.0));
+        assert!(!cells_near(89.9, 0.0, 5_000.0).is_empty());
+        assert!(cells_near(f64::NAN, 0.0, 5_000.0).is_empty());
+        assert!(cells_near(0.0, 0.0, -1.0).is_empty());
+    }
+
+    #[test]
+    fn description_groupings_scale_tree_sizes() {
+        let (latitude, longitude) = (41.17, 40.84);
+        let cell = cell_at(latitude, longitude);
+        let flat = |_east: f64, _north: f64| 0.0;
+        let descriptions = Descriptions::parse(
+            "<Grouping id='{00000000-0000-0000-0000-000000000000}'>\
+             <ReferenceEntry><TargetGuid>{11111111-1111-1111-1111-111111111111}</TargetGuid>\
+             <RelativeWeight>1</RelativeWeight><MinScale>2</MinScale><MaxScale>2</MaxScale>\
+             </ReferenceEntry></Grouping>",
+        )
+        .unwrap();
+        let plain = place(&annotation(), cell, latitude, longitude, 50_000.0, &flat).unwrap();
+        let scaled = place_with_descriptions(
+            &annotation(),
+            cell,
+            latitude,
+            longitude,
+            50_000.0,
+            &flat,
+            Some(&descriptions),
+        )
+        .unwrap();
+        assert_eq!(plain.description_scaled_trees, 0);
+        assert_eq!(scaled.description_scaled_trees, scaled.trees.len());
+        assert_eq!(plain.trees.len(), scaled.trees.len());
+        for (before, after) in plain.trees.iter().zip(&scaled.trees) {
+            assert_eq!(before.centre, after.centre);
+            assert!((after.size[1] - (before.size[1] * 2.0).clamp(2.0, 60.0)).abs() < 0.01);
+        }
+        assert_eq!(plain.buildings, scaled.buildings);
     }
 }
