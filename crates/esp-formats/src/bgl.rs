@@ -5,6 +5,7 @@ pub mod airport;
 pub mod exclusion;
 pub mod guid;
 pub mod land_lookup;
+pub mod nav;
 pub mod qmid;
 pub mod raster;
 pub mod scenery;
