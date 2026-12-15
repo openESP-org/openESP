@@ -344,6 +344,7 @@ pub(crate) fn build(is_64: bool, gauges: &[GaugeSpec], resources: bool) -> Fixtu
     } else {
         bytes[optional + 28..optional + 32].copy_from_slice(&(image_base as u32).to_le_bytes());
     }
+    bytes[optional + 16..optional + 20].copy_from_slice(&TEXT_VA.to_le_bytes());
     bytes[optional + 32..optional + 36].copy_from_slice(&0x1000u32.to_le_bytes());
     bytes[optional + 36..optional + 40].copy_from_slice(&0x200u32.to_le_bytes());
     bytes[optional + 56..optional + 60].copy_from_slice(&0x4000u32.to_le_bytes());
@@ -368,14 +369,16 @@ pub(crate) fn build(is_64: bool, gauges: &[GaugeSpec], resources: bool) -> Fixtu
             .copy_from_slice(&(rsrc.bytes.len() as u32).to_le_bytes());
     }
     let section_table = optional + optional_size as usize;
+    // IMAGE_SCN flags: .text code+execute+read, the rest data+read.
     let sections = [
-        (".text", 0x100u32, TEXT_VA, 0x200u32, 0x200u32),
+        (".text", 0x100u32, TEXT_VA, 0x200u32, 0x200u32, 0x6000_0020u32),
         (
             ".rdata",
             rdata.bytes.len() as u32,
             RDATA_VA,
             rdata_raw_size as u32,
             RDATA_RAW as u32,
+            0x4000_0040,
         ),
         (
             ".rsrc",
@@ -383,15 +386,19 @@ pub(crate) fn build(is_64: bool, gauges: &[GaugeSpec], resources: bool) -> Fixtu
             RSRC_VA,
             rsrc_raw_size as u32,
             rsrc_raw as u32,
+            0x4000_0040,
         ),
     ];
-    for (index, (name, virtual_size, va, raw_size, raw_offset)) in sections.iter().enumerate() {
+    for (index, (name, virtual_size, va, raw_size, raw_offset, flags)) in
+        sections.iter().enumerate()
+    {
         let offset = section_table + index * 40;
         bytes[offset..offset + name.len()].copy_from_slice(name.as_bytes());
         bytes[offset + 8..offset + 12].copy_from_slice(&virtual_size.to_le_bytes());
         bytes[offset + 12..offset + 16].copy_from_slice(&va.to_le_bytes());
         bytes[offset + 16..offset + 20].copy_from_slice(&raw_size.to_le_bytes());
         bytes[offset + 20..offset + 24].copy_from_slice(&raw_offset.to_le_bytes());
+        bytes[offset + 36..offset + 40].copy_from_slice(&flags.to_le_bytes());
     }
     for index in 0..0x80 {
         bytes[0x200 + index] = 0x90;

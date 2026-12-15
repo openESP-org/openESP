@@ -59,6 +59,23 @@ pub struct Section {
     pub virtual_size: u32,
     pub raw_offset: u32,
     pub raw_size: u32,
+    /// IMAGE_SCN_* flags: code, initialized data, read, write, execute.
+    /// A loader maps page protections from these.
+    pub characteristics: u32,
+}
+
+impl Section {
+    pub fn is_executable(&self) -> bool {
+        self.characteristics & 0x2000_0000 != 0
+    }
+
+    pub fn is_writable(&self) -> bool {
+        self.characteristics & 0x8000_0000 != 0
+    }
+
+    pub fn is_readable(&self) -> bool {
+        self.characteristics & 0x4000_0000 != 0
+    }
 }
 
 impl Section {
@@ -92,6 +109,9 @@ pub struct ImportedFunction {
 pub struct Import {
     pub dll: String,
     pub functions: Vec<ImportedFunction>,
+    /// RVA of the import address table a loader writes resolved
+    /// addresses into, one pointer per function in order.
+    pub first_thunk_rva: u32,
 }
 
 /// One RT_BITMAP resource. The data is a DIB: a BITMAPINFOHEADER followed
@@ -176,6 +196,10 @@ pub struct Pe<'a> {
     data: &'a [u8],
     pub architecture: Architecture,
     pub image_base: u64,
+    /// AddressOfEntryPoint RVA, zero when the image has none.
+    pub entry_rva: u32,
+    /// SizeOfImage: bytes a loader reserves for the mapped image.
+    pub size_of_image: u32,
     pub sections: Vec<Section>,
     exports: Vec<Export>,
     imports: Vec<Import>,
@@ -264,6 +288,8 @@ impl<'a> Pe<'a> {
         } else {
             u64::from(u32_at(data, "optional header", optional + 28)?)
         };
+        let entry_rva = u32_at(data, "optional header", optional + 16)?;
+        let size_of_image = u32_at(data, "optional header", optional + 56)?;
         let size_of_headers = u32_at(data, "optional header", optional + 60)?;
         let directory_count = u32_at(data, "optional header", optional + directories_offset - 4)?;
         let directory = |index: u32| -> Result<Option<(u32, u32)>> {
@@ -297,6 +323,7 @@ impl<'a> Pe<'a> {
                 virtual_address: u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes")),
                 raw_size: u32::from_le_bytes(raw[16..20].try_into().expect("4 bytes")),
                 raw_offset: u32::from_le_bytes(raw[20..24].try_into().expect("4 bytes")),
+                characteristics: u32::from_le_bytes(raw[36..40].try_into().expect("4 bytes")),
             };
             if section.raw_size > 0 {
                 bytes_at(
@@ -313,6 +340,8 @@ impl<'a> Pe<'a> {
             data,
             architecture,
             image_base,
+            entry_rva,
+            size_of_image,
             sections,
             exports: Vec::new(),
             imports: Vec::new(),
@@ -729,7 +758,11 @@ impl<'a> Pe<'a> {
                     }
                 }
             }
-            imports.push(Import { dll, functions });
+            imports.push(Import {
+                dll,
+                functions,
+                first_thunk_rva: first_thunk,
+            });
         }
         Err(Error::Invalid("import directory has no null descriptor"))
     }
