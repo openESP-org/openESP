@@ -91,6 +91,15 @@ naming the send id, never silence or a faked success.
   send no reply packet; failures return an exception.
 - `SimConnect_RequestSystemState` for AircraftLoaded, Sim,
   DialogMode, FlightLoaded and FlightPlan
+- `SimConnect_RequestNotificationGroup` is accepted; dialog mode
+  never happens here, so there is nothing to deliver
+- `SimConnect_CameraSetRelative6DOF`: the offset from the eyepoint
+  (delta in meters, pitch, bank and heading in degrees, clamped
+  to the SDK ranges) moves and turns the view; the ignore-field
+  value keeps a field, and the offset clears when the client
+  disconnects or closes. A manual camera reset drops the offset
+  until the client sends it again, as head-tracking clients do
+  every frame
 
 Data types are int32, int64, float32, float64, the fixed string
 types, LatLonAlt (plane latitude/longitude in degrees, altitude in
@@ -102,18 +111,28 @@ there is no slew mode). A variable the simulator does not publish
 is rejected at definition time rather than returned as a fake
 zero.
 
-Packet ids for client data, facilities and weather calls follow
-the FSX SP2 function order; they are covered by synthetic client
-tests but have not been verified against a real add-on yet.
+Packet ids for client data, facilities, weather, AI, mission,
+flight, input, menu, text and camera calls follow the FSX SP2
+function order; they are reconstructed, covered by synthetic
+client tests, and have not been verified against a real add-on
+yet. If an id is wrong, that call is answered as some other call
+or with a generic exception, so this is the first thing a real
+add-on test has to check.
 
 ## Not supported
 
 - FSUIPC offsets and its shared-memory IPC.
 - AI object creation, control and data requests on objects other
-  than the user aircraft. There is no AI traffic to report.
-- Menus, text, camera and mission calls, flight load/save, input
-  mapping, `SetSystemState`, the EX1 event calls, and reserved
-  keys. These return exceptions.
+  than the user aircraft. There is no AI traffic and no renderer
+  support for extra objects, so the four create calls return
+  CREATE_OBJECT_FAILED and no assigned object id is ever sent;
+  release, remove and set-flight-plan return UNRECOGNIZED_ID, or
+  ILLEGAL_OPERATION for the user aircraft.
+- Menus, text, mission calls, flight load/save and flight plan
+  load, input mapping, `SetSystemState`, the EX1 event calls, and
+  reserved keys. These are parsed and return exceptions
+  (LOAD_FLIGHTPLAN_FAILED for a flight plan load); there is no
+  menu or text overlay to show them on.
 - Waypoint, init-position and marker-state datum types, and
   variable-length strings.
 - Loading `dll.xml` modules in-process or launching `exe.xml`
