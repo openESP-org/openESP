@@ -51,7 +51,7 @@ pub(crate) struct Arguments {
     pub(crate) cockpit: bool,
     #[arg(long, default_value_t = 4, value_parser = parse_msaa, help = "MSAA samples: 1 (off), 2, 4, or 8")]
     pub(crate) msaa: u32,
-    #[arg(long = "cloud-resolution", default_value_t = 2, value_parser = parse_cloud_resolution, help = "Cloud march resolution: full, half, or quarter")]
+    #[arg(long = "cloud-resolution", default_value = "half", value_parser = parse_cloud_resolution, help = "Cloud march resolution: full, half, or quarter")]
     pub(crate) cloud_divisor: u32,
     #[arg(long, value_parser = parse_utc_time, help = "Set starting UTC time as HH:MM or HH:MM:SS")]
     pub(crate) utc_time: Option<f64>,
