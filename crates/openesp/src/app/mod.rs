@@ -974,6 +974,7 @@ mod audio;
 mod effects;
 mod gamepad;
 mod installed_airport;
+mod launcher;
 mod live_weather;
 mod scenery_cache;
 mod scenery_discovery;
@@ -981,8 +982,7 @@ mod scenery_folder;
 mod spawn;
 mod terrain;
 
-pub(crate) fn run() -> Result<()> {
-    let mut arguments = Arguments::parse();
+fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result<App> {
     scenery_folder::configure(&mut arguments)?;
     scenery_discovery::configure(&mut arguments)?;
     installed_airport::configure(&mut arguments)?;
@@ -991,7 +991,7 @@ pub(crate) fn run() -> Result<()> {
         !arguments.live_weather || arguments.airport.is_some(),
         "live weather requires a selected airport"
     );
-    let path = arguments.aircraft.clone();
+    let path = arguments.aircraft.clone().context("aircraft is required")?;
     let variant = arguments.variant;
     let fsx_root = arguments.fsx_root.clone();
     let airspeed = arguments.airspeed;
@@ -1205,10 +1205,10 @@ pub(crate) fn run() -> Result<()> {
     variables.set('P', "UNITS OF MEASURE", Some("enum"), Value::Number(0.0));
     variables.set_number("AUTOPILOT FLIGHT DIRECTOR ACTIVE", "bool", 0.0);
     variables.set_number("AUTOPILOT HEADING LOCK DIR", "degrees", 0.0);
-    let mut app = App {
+    Ok(App {
         arguments,
         loaded,
-        window: None,
+        window,
         renderer: None,
         terrain_stream: None,
         aircraft: None,
@@ -1237,16 +1237,142 @@ pub(crate) fn run() -> Result<()> {
         last_frame: Instant::now(),
         frames: 0,
         error: None,
-    };
-    EventLoop::new()?.run_app(&mut app)?;
-    if let Some(flight) = &app.flight {
-        eprintln!("flight state: {:?}", flight.current);
-        flight.report(
-            weather::wind(&mut app.variables)?,
-            weather::conditions(&mut app.variables)?,
-        )?;
+    })
+}
+
+enum Inner {
+    Launcher(Box<launcher::Launcher>),
+    Flight(Box<App>),
+}
+
+/// Owns the window across the launcher and flight phases so starting a
+/// flight from the menu reuses the same window and event loop.
+struct Shell {
+    inner: Inner,
+    window: Option<Arc<Window>>,
+    error: Option<anyhow::Error>,
+}
+
+impl Shell {
+    fn fail(&mut self, event_loop: &ActiveEventLoop, error: anyhow::Error) {
+        self.error = Some(error);
+        event_loop.exit();
     }
-    if let Some(error) = app.error {
+}
+
+impl ApplicationHandler for Shell {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none() {
+            match event_loop.create_window(
+                Window::default_attributes()
+                    .with_title(match self.inner {
+                        Inner::Launcher(_) => "openESP",
+                        Inner::Flight(_) => "openESP - loading aircraft",
+                    })
+                    .with_inner_size(winit::dpi::LogicalSize::new(1280, 800)),
+            ) {
+                Ok(window) => self.window = Some(Arc::new(window)),
+                Err(error) => return self.fail(event_loop, error.into()),
+            }
+        }
+        match &mut self.inner {
+            Inner::Launcher(launcher) => {
+                let window = self.window.clone().unwrap();
+                if let Err(error) = launcher.attach(window.clone()) {
+                    return self.fail(event_loop, error);
+                }
+                window.request_redraw();
+            }
+            Inner::Flight(app) => {
+                app.window = self.window.clone();
+                app.resumed(event_loop);
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::CloseRequested) {
+            event_loop.exit();
+            return;
+        }
+        match &mut self.inner {
+            Inner::Flight(app) => app.window_event(event_loop, id, event),
+            Inner::Launcher(launcher) => {
+                let Some(window) = self.window.clone() else {
+                    return;
+                };
+                if let Err(error) = launcher.window_event(&window, event) {
+                    return self.fail(event_loop, error);
+                }
+                match launcher.outcome.take() {
+                    Some(launcher::Outcome::Quit) => event_loop.exit(),
+                    Some(launcher::Outcome::Start(arguments)) => {
+                        window.set_title("openESP - loading aircraft");
+                        match start_flight(*arguments, Some(window.clone())) {
+                            Ok(app) => {
+                                self.inner = Inner::Flight(Box::new(app));
+                                window.request_redraw();
+                            }
+                            Err(error) => self.fail(event_loop, error),
+                        }
+                    }
+                    None => {
+                        if launcher.wants_redraw() {
+                            window.request_redraw();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        if let Inner::Flight(app) = &mut self.inner {
+            app.device_event(event_loop, id, event);
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        match &mut self.inner {
+            Inner::Flight(app) => app.about_to_wait(event_loop),
+            Inner::Launcher(launcher) => {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+                if launcher.wants_redraw()
+                    && let Some(window) = &self.window
+                {
+                    window.request_redraw();
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn run() -> Result<()> {
+    let arguments = Arguments::parse();
+    let inner = if arguments.aircraft.is_some() {
+        Inner::Flight(Box::new(start_flight(arguments, None)?))
+    } else {
+        Inner::Launcher(Box::new(launcher::Launcher::new(arguments)))
+    };
+    let mut shell = Shell {
+        inner,
+        window: None,
+        error: None,
+    };
+    EventLoop::new()?.run_app(&mut shell)?;
+    if let Inner::Flight(app) = &mut shell.inner {
+        if let Some(flight) = &app.flight {
+            eprintln!("flight state: {:?}", flight.current);
+            flight.report(
+                weather::wind(&mut app.variables)?,
+                weather::conditions(&mut app.variables)?,
+            )?;
+        }
+        if let Some(error) = app.error.take() {
+            return Err(error);
+        }
+    }
+    if let Some(error) = shell.error.take() {
         return Err(error);
     }
     Ok(())
