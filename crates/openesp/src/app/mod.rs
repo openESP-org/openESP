@@ -891,6 +891,7 @@ impl App {
                 .and_then(|value| value.number().ok())
                 .is_some_and(|value| value != 0.0);
             let mut weather = live_weather::render_state(&mut self.variables, &self.cloud_drift);
+            weather.season = esp_render::season(self.sim_time.utc_month(), latitude);
             if let Ok((moon, illumination)) =
                 esp_physics::solar::moon(latitude, longitude, self.sim_time.unix_seconds())
             {

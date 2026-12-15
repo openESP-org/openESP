@@ -39,7 +39,7 @@ const SKY_SHADER: &str = concat!(
 );
 pub use overlay::Overlay;
 pub use placements::{Beacon, EffectParticle, EffectPlacement, Placements, Windsock};
-pub use sky::{CloudLayer, Weather};
+pub use sky::{CloudLayer, Weather, season};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -1436,6 +1436,7 @@ impl Renderer {
                 camera.position,
                 height_above_ground,
                 &self.field,
+                weather.season,
             );
             self.grass.draw(
                 &self.queue,

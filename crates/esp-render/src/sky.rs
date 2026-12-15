@@ -42,6 +42,16 @@ pub struct Weather {
     pub wind: [f64; 2],
     /// Moon direction (east, up, north) and illuminated fraction.
     pub moon: [f32; 4],
+    /// Season -1 winter to 1 summer at the aircraft latitude.
+    pub season: f32,
+}
+
+/// Season factor for vegetation colour: -1 midwinter, 1 midsummer,
+/// flipped in the southern hemisphere and muted in the tropics.
+pub fn season(month: u8, latitude: f64) -> f32 {
+    let annual = -(((f64::from(month) - 0.5) / 12.0) * std::f64::consts::TAU).cos();
+    let hemisphere = if latitude < 0.0 { -1.0 } else { 1.0 };
+    (annual * hemisphere * (latitude.abs() / 30.0).clamp(0.15, 1.0)) as f32
 }
 
 /// Vertical extent for a reported layer. METAR gives only the base:

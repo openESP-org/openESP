@@ -101,7 +101,11 @@ fn vegetation_density(class: Option<u8>) -> f32 {
     }
 }
 
-const FIELD_TEXELS: usize = 384;
+// 768 texels over the 60 km terrain mesh is about 78 m per texel,
+// half the previous 156 m, so tree and grass placement follows
+// land-class and water boundaries near airports more closely. The
+// field is 9.4 MB and re-rasterises only when terrain streams in.
+const FIELD_TEXELS: usize = 768;
 
 /// Terrain height, vegetation density and water flag rasterised
 /// from the terrain mesh. Grass and trees sample it in the vertex
@@ -269,35 +273,49 @@ fn rasterise(terrain: Option<&crate::TerrainMesh>) -> ([f32; 4], usize, Vec<f32>
         if denominator.abs() < 1e-9 {
             continue;
         }
+        // Barycentric weights and the interpolated values are all
+        // linear in x, so step them across each row instead of
+        // recomputing them per texel. At 768 texels over a 256-cell
+        // mesh this loop is the terrain-streaming hitch if it is
+        // written naively.
+        let da_dx = (zs[1] - zs[2]) / denominator;
+        let db_dx = (zs[2] - zs[0]) / denominator;
+        let heights = points.map(|point| point.y);
+        let densities = classes.map(|class| f64::from(vegetation_density(class)));
+        let waters = classes.map(|class| f64::from(is_water(class)));
+        let value = |values: [f64; 3], a: f64, b: f64| {
+            values[2] + a * (values[0] - values[2]) + b * (values[1] - values[2])
+        };
         for z in z_range {
             if z < 0 || z >= texels as i64 {
                 continue;
             }
+            let pz = z as f64 + 0.5;
+            let x_start = *x_range.start();
+            let px = x_start as f64 + 0.5;
+            let mut a = ((zs[1] - zs[2]) * (px - xs[2]) + (xs[2] - xs[1]) * (pz - zs[2]))
+                / denominator;
+            let mut b = ((zs[2] - zs[0]) * (px - xs[2]) + (xs[0] - xs[2]) * (pz - zs[2]))
+                / denominator;
             for x in x_range.clone() {
+                let (weight_a, weight_b) = (a, b);
+                a += da_dx;
+                b += db_dx;
                 if x < 0 || x >= texels as i64 {
                     continue;
                 }
-                let (px, pz) = (x as f64 + 0.5, z as f64 + 0.5);
-                let a =
-                    ((zs[1] - zs[2]) * (px - xs[2]) + (xs[2] - xs[1]) * (pz - zs[2])) / denominator;
-                let b =
-                    ((zs[2] - zs[0]) * (px - xs[2]) + (xs[0] - xs[2]) * (pz - zs[2])) / denominator;
-                let c = 1.0 - a - b;
-                if a < -0.01 || b < -0.01 || c < -0.01 {
+                let c = 1.0 - weight_a - weight_b;
+                if weight_a < -0.01 || weight_b < -0.01 || c < -0.01 {
                     continue;
                 }
-                let height = (a * points[0].y + b * points[1].y + c * points[2].y) as f32;
+                let height = value(heights, weight_a, weight_b) as f32;
                 let index = (z as usize * texels + x as usize) * 4;
                 if height < data[index] {
                     continue;
                 }
                 data[index] = height;
-                data[index + 1] = a as f32 * vegetation_density(classes[0])
-                    + b as f32 * vegetation_density(classes[1])
-                    + c as f32 * vegetation_density(classes[2]);
-                data[index + 2] = a as f32 * f32::from(is_water(classes[0]))
-                    + b as f32 * f32::from(is_water(classes[1]))
-                    + c as f32 * f32::from(is_water(classes[2]));
+                data[index + 1] = value(densities, weight_a, weight_b) as f32;
+                data[index + 2] = value(waters, weight_a, weight_b) as f32;
             }
         }
     }
@@ -453,6 +471,7 @@ impl Trees {
         camera: glam::DVec3,
         height_above_ground: f64,
         field: &GroundField,
+        season: f32,
     ) {
         let fade = Self::fade(height_above_ground);
         if fade <= 0.0 {
@@ -460,7 +479,12 @@ impl Trees {
         }
         let mut uniform = TreesUniform {
             centre: [camera.x as f32, camera.z as f32, TREE_RADIUS, fade],
-            camera_position: [camera.x as f32, camera.z as f32, camera.y as f32, 0.0],
+            camera_position: [
+                camera.x as f32,
+                camera.z as f32,
+                camera.y as f32,
+                season.clamp(-1.0, 1.0),
+            ],
             exclusion_origin: [[0.0; 4]; MAX_EXCLUSIONS],
             exclusion_size: [[0.0; 4]; MAX_EXCLUSIONS],
         };
@@ -472,7 +496,7 @@ impl Trees {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(1, &self.bind, &[]);
         pass.set_bind_group(2, field.bind(), &[]);
-        pass.draw(0..24, 0..TREE_INSTANCES);
+        pass.draw(0..30, 0..TREE_INSTANCES);
     }
 }
 
@@ -552,6 +576,65 @@ mod tests {
     }
 
     #[test]
+    fn field_rasterise_cost_at_streaming_mesh_size() {
+        // The streaming terrain mesh: 256 cells over 60 km.
+        let side = 257;
+        let mut vertices = Vec::with_capacity(side * side);
+        for row in 0..side {
+            for col in 0..side {
+                vertices.push(glam::DVec3::new(
+                    -30_000.0 + col as f64 * 60_000.0 / 256.0,
+                    (col as f64 * 0.1).sin() * 50.0,
+                    -30_000.0 + row as f64 * 60_000.0 / 256.0,
+                ));
+            }
+        }
+        let mut indices = Vec::new();
+        for row in 0..256 {
+            for col in 0..256 {
+                let a = (row * side + col) as u32;
+                indices.extend([
+                    a,
+                    a + side as u32,
+                    a + side as u32 + 1,
+                    a,
+                    a + side as u32 + 1,
+                    a + 1,
+                ]);
+            }
+        }
+        let terrain = crate::TerrainMesh {
+            normals: vec![glam::DVec3::Y; vertices.len()],
+            land_classes: vec![Some(20); vertices.len()],
+            texture_sets: vec![None; vertices.len()],
+            textures: Default::default(),
+            vertices,
+            indices,
+        };
+        let start = std::time::Instant::now();
+        let (bounds, texels, data) = rasterise(Some(&terrain));
+        eprintln!(
+            "ground field rasterise: {} texels, {:.1} m/texel, {:.1} ms",
+            texels,
+            bounds[2] / texels as f32,
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+        assert_eq!(texels, FIELD_TEXELS);
+        assert!(bounds[2] / (texels as f32) < 80.0);
+        assert!(data.iter().step_by(4).all(|height| height.is_finite()));
+    }
+
+    #[test]
+    fn season_flips_with_hemisphere_and_mutes_in_tropics() {
+        assert!(crate::season(7, 45.0) > 0.9);
+        assert!(crate::season(1, 45.0) < -0.9);
+        assert!(crate::season(7, -45.0) < -0.9);
+        assert!(crate::season(1, -45.0) > 0.9);
+        assert!(crate::season(7, 5.0).abs() < 0.2);
+        assert!(crate::season(4, 45.0).abs() < 0.35);
+    }
+
+    #[test]
     fn trees_shader_is_valid_wgsl() {
         let shader = naga::front::wgsl::parse_str(concat!(
             include_str!("trees.wgsl"),
@@ -613,6 +696,7 @@ mod tests {
             simulation_seconds: 1.0,
             wind: [3.0, 0.0],
             moon: [0.0; 4],
+            season: 0.0,
         };
         let uniform = crate::sky::uniform(
             &camera,
@@ -667,7 +751,7 @@ mod tests {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let render = |trees: &Trees, field: &GroundField, agl: f64| -> Vec<u8> {
+        let render = |trees: &Trees, field: &GroundField, agl: f64, season: f32| -> Vec<u8> {
             let mut encoder = device.create_command_encoder(&Default::default());
             {
                 let view = target.create_view(&Default::default());
@@ -707,6 +791,7 @@ mod tests {
                     glam::DVec3::new(0.0, 25.0, 0.0),
                     agl,
                     field,
+                    season,
                 );
             }
             encoder.copy_texture_to_buffer(
@@ -767,11 +852,12 @@ mod tests {
             &[],
             true,
         ));
-        let forest_image = render(&open, &forest, 25.0);
-        let water_image = render(&open, &water, 25.0);
-        let urban_image = render(&open, &urban, 25.0);
-        let runway_image = render(&runway, &forest, 25.0);
-        let high_image = render(&open, &forest, 900.0);
+        let forest_image = render(&open, &forest, 25.0, 1.0);
+        let winter_image = render(&open, &forest, 25.0, -1.0);
+        let water_image = render(&open, &water, 25.0, 1.0);
+        let urban_image = render(&open, &urban, 25.0, 1.0);
+        let runway_image = render(&runway, &forest, 25.0, 1.0);
+        let high_image = render(&open, &forest, 900.0, 1.0);
         let (forest_green, water_green, urban_green, runway_green, high_green) = (
             green_pixels(&forest_image),
             green_pixels(&water_image),
@@ -803,9 +889,25 @@ mod tests {
             "runway exclusion failed: {runway_green} vs {forest_green}"
         );
         assert_eq!(high_green, 0, "trees drawn at altitude");
+        let winter_green = green_pixels(&winter_image);
+        // Blob shadows darken the clear colour where no canopy is.
+        let shadow_pixels = forest_image
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| (150..190).contains(&p[0]) && p[2] > p[1] + 8 && p[1] <= p[0] + 20)
+            .count();
+        eprintln!(
+            "tree winter green {winter_green} vs summer {forest_green}; shadow pixels {shadow_pixels}"
+        );
+        assert!(
+            winter_green < forest_green * 3 / 4,
+            "winter canopy as green as summer: {winter_green} vs {forest_green}"
+        );
+        assert!(shadow_pixels > 200, "no ground shadows: {shadow_pixels}");
         let start = std::time::Instant::now();
         for _ in 0..8 {
-            render(&open, &forest, 25.0);
+            render(&open, &forest, 25.0, 1.0);
         }
         eprintln!(
             "offscreen cost ms/frame at 512x256 (relative, software, incl readback): trees {:.2}",

@@ -15,6 +15,7 @@ fn camera_samples_clouds_relative_to_advected_world() {
         simulation_seconds: 0.0,
         wind: [0.0; 2],
         moon: [0.0; 4],
+        season: 0.0,
     };
     let uniforms = uniform(
         &camera,
