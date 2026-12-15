@@ -186,7 +186,8 @@ pub(crate) fn build(is_64: bool, gauges: &[GaugeSpec], resources: bool) -> Fixtu
     rdata.put_u32(linkage, 0x13);
     rdata.put_ptr(linkage + init_off, va(TEXT_VA), is_64);
     rdata.put_ptr(linkage + deinit_off, va(TEXT_VA + 0x10), is_64);
-    rdata.put_u32(linkage + flags_off, 0);
+    rdata.put_u32(linkage + flags_off, 3);
+    rdata.put_u32(linkage + flags_off + 4, 9);
     rdata.put_u32(linkage + fs9link_off, 7);
     for (index, header_rva) in gauge_header_rvas.iter().enumerate() {
         rdata.put_ptr(

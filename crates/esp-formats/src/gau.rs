@@ -44,6 +44,8 @@ pub struct GaugeHeader {
 pub struct GaugeModule {
     pub architecture: Architecture,
     pub module_version: u32,
+    pub flags: u32,
+    pub priority: u32,
     pub fs9link_version: u32,
     pub has_import_table: bool,
     pub gauges: Vec<GaugeHeader>,
@@ -78,6 +80,8 @@ impl GaugeModule {
             let value = pe.pointer_rva(base + offset as u32)?;
             check_pointer(pe, what, value)?;
         }
+        let flags = pe.u32_rva(base + layout.flags as u32)?;
+        let priority = pe.u32_rva(base + layout.priority as u32)?;
         let fs9link_version = pe.u32_rva(base + layout.fs9link_version as u32)?;
         let mut gauges = Vec::new();
         for index in 0..MAX_GAUGES {
@@ -88,6 +92,8 @@ impl GaugeModule {
                 return Ok(Self {
                     architecture: pe.architecture,
                     module_version,
+                    flags,
+                    priority,
                     fs9link_version,
                     has_import_table: pe.export("ImportTable").is_some(),
                     gauges,
@@ -110,6 +116,8 @@ impl GaugeModule {
 struct Layout {
     module_init: usize,
     module_deinit: usize,
+    flags: usize,
+    priority: usize,
     fs9link_version: usize,
     gauges: usize,
     name: usize,
@@ -132,6 +140,7 @@ impl Layout {
         let module_init = align(4, pointer);
         let module_deinit = module_init + pointer;
         let flags = module_deinit + pointer;
+        let priority = flags + 4;
         let fs9link_version = flags + 8;
         let gauges = align(fs9link_version + 4, pointer);
         // GAUGEHDR: UINT32 version, name, elements, seven routines,
@@ -151,6 +160,8 @@ impl Layout {
         Self {
             module_init,
             module_deinit,
+            flags,
+            priority,
             fs9link_version,
             gauges,
             name,
@@ -247,6 +258,8 @@ mod tests {
         let module = GaugeModule::parse(&fixture.bytes).unwrap();
         assert_eq!(module.architecture, Architecture::X86);
         assert_eq!(module.module_version, 0x13);
+        assert_eq!(module.flags, 3);
+        assert_eq!(module.priority, 9);
         assert_eq!(module.fs9link_version, 7);
         assert!(module.has_import_table);
         assert_eq!(module.gauges.len(), 2);
@@ -269,6 +282,7 @@ mod tests {
         let fixture = build(true, &specs(), true);
         let module = GaugeModule::parse(&fixture.bytes).unwrap();
         assert_eq!(module.architecture, Architecture::X64);
+        assert_eq!((module.flags, module.priority), (3, 9));
         assert_eq!(module.gauges.len(), 2);
         assert_eq!(module.gauges[0].name, "Attitude");
         assert_eq!(module.gauges[1].size_x_mm, 50);
