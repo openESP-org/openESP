@@ -1,37 +1,62 @@
-//! SimConnect-compatible server over TCP, speaking the FSX SP2 wire
+//! SimConnect-compatible server over TCP and, on Windows, a named
+//! pipe, speaking the FSX SP2 wire
 //! protocol (protocol version 4) that Prepar3D inherited: 16-byte
 //! send headers with the type ORed with 0xf0000000, 12-byte receive
 //! headers, 256-byte padded strings, arguments in API declaration
 //! order. This is a tested core subset, not the whole API. Supported
 //! calls are listed in [`SUPPORTED`]; anything else gets a
 //! SIMCONNECT_EXCEPTION error reply naming the send id, never silence
-//! or a faked success. Named-pipe transport and FSUIPC offsets are
-//! not implemented; clients connect over TCP as they would to a
-//! SimConnect.xml configured Prepar3D.
+//! or a faked success. FSUIPC offsets are not implemented.
 //!
 //! The hub owns no simulator state. The app polls it once per frame
 //! with its variables, and client reader threads only move packets.
+
+mod client_data;
+mod facilities;
+mod pipe;
+mod weather;
 
 use esp_script::{Host, Reference, Value};
 use esp_sim::variables::Variables;
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::mpsc::{self, Receiver, Sender},
 };
 
 pub const SUPPORTED: &[&str] = &[
     "SimConnect_Open",
-    "SimConnect_MapClientEventToSimEvent",
-    "SimConnect_TransmitClientEvent",
+    "SimConnect_MapClientEventToSimEvent (empty name is a client-only custom event)",
+    "SimConnect_TransmitClientEvent (user object; delivered to clients that mapped the name)",
     "SimConnect_SetSystemEventState",
+    "SimConnect_AddClientEventToNotificationGroup (stored; priority masking not applied)",
+    "SimConnect_RemoveClientEvent",
+    "SimConnect_SetNotificationGroupPriority (stored; masking not applied)",
+    "SimConnect_ClearNotificationGroup",
     "SimConnect_AddToDataDefinition",
     "SimConnect_ClearDataDefinition",
     "SimConnect_RequestDataOnSimObject (user object, all periods, changed and tagged flags)",
-    "SimConnect_SetDataOnSimObject (numeric and fixed string datums)",
-    "SimConnect_SubscribeToSystemEvent (Frame, Sim, Pause, SimStart, SimStop, AircraftLoaded)",
+    "SimConnect_RequestDataOnSimObjectType (user aircraft only; other types return no packets)",
+    "SimConnect_SetDataOnSimObject (numeric and fixed string datums, L: variables)",
+    "SimConnect_SubscribeToSystemEvent",
     "SimConnect_UnsubscribeFromSystemEvent",
+    "SimConnect_MapClientDataNameToID",
+    "SimConnect_CreateClientData",
+    "SimConnect_AddToClientDataDefinition",
+    "SimConnect_ClearClientDataDefinition",
+    "SimConnect_RequestClientData (including on-set period)",
+    "SimConnect_SetClientData",
+    "SimConnect_RequestFacilitiesList (loaded airport; other types empty)",
+    "SimConnect_SubscribeToFacilities",
+    "SimConnect_UnsubscribeToFacilities",
+    "SimConnect_WeatherRequestInterpolatedObservation (ambient conditions as METAR)",
+    "SimConnect_WeatherRequestObservationAtStation",
+    "SimConnect_WeatherRequestObservationAtNearestStation",
+    "SimConnect_WeatherCreateStation",
+    "SimConnect_WeatherRemoveStation",
+    "SimConnect_WeatherSetObservation (wind, visibility, temperature, pressure)",
+    "SimConnect_WeatherRequestCloudState (uniform cover grid)",
     "SimConnect_RequestSystemState (AircraftLoaded, Sim, DialogMode, FlightLoaded, FlightPlan)",
 ];
 
@@ -45,9 +70,14 @@ const OPEN: u32 = 0x01;
 const MAP_CLIENT_EVENT: u32 = 0x04;
 const TRANSMIT_CLIENT_EVENT: u32 = 0x05;
 const SET_SYSTEM_EVENT_STATE: u32 = 0x06;
+const ADD_TO_NOTIFICATION_GROUP: u32 = 0x07;
+const REMOVE_CLIENT_EVENT: u32 = 0x08;
+const SET_NOTIFICATION_GROUP_PRIORITY: u32 = 0x09;
+const CLEAR_NOTIFICATION_GROUP: u32 = 0x0a;
 const ADD_TO_DATA_DEFINITION: u32 = 0x0c;
 const CLEAR_DATA_DEFINITION: u32 = 0x0d;
 const REQUEST_DATA: u32 = 0x0e;
+const REQUEST_DATA_BY_TYPE: u32 = 0x0f;
 const SET_DATA: u32 = 0x10;
 const SUBSCRIBE_SYSTEM_EVENT: u32 = 0x17;
 const UNSUBSCRIBE_SYSTEM_EVENT: u32 = 0x18;
@@ -59,8 +89,9 @@ const RECV_OPEN: u32 = 2;
 const RECV_EVENT: u32 = 4;
 const RECV_EVENT_FRAME: u32 = 7;
 const RECV_SIMOBJECT_DATA: u32 = 8;
-const RECV_SYSTEM_STATE: u32 = 10;
-const RECV_EVENT_FILENAME: u32 = 5;
+const RECV_SIMOBJECT_DATA_BYTYPE: u32 = 9;
+const RECV_SYSTEM_STATE: u32 = 15;
+const RECV_EVENT_FILENAME: u32 = 6;
 
 // SIMCONNECT_EXCEPTION values used here.
 const EXCEPTION_ERROR: u32 = 1;
@@ -71,6 +102,41 @@ const EXCEPTION_NAME_UNRECOGNIZED: u32 = 7;
 const EXCEPTION_EVENT_ID_DUPLICATE: u32 = 9;
 const EXCEPTION_INVALID_DATA_TYPE: u32 = 18;
 const EXCEPTION_DEFINITION_ERROR: u32 = 28;
+const EXCEPTION_INVALID_ENUM: u32 = 10;
+const EXCEPTION_INVALID_DATA_SIZE: u32 = 19;
+const EXCEPTION_DUPLICATE_ID: u32 = 29;
+const EXCEPTION_DATUM_ID: u32 = 30;
+const EXCEPTION_OUT_OF_BOUNDS: u32 = 31;
+const EXCEPTION_ALREADY_CREATED: u32 = 32;
+const EXCEPTION_WEATHER_INVALID_METAR: u32 = 14;
+const EXCEPTION_WEATHER_UNABLE_TO_GET_OBSERVATION: u32 = 15;
+const EXCEPTION_WEATHER_UNABLE_TO_CREATE_STATION: u32 = 16;
+const EXCEPTION_WEATHER_UNABLE_TO_REMOVE_STATION: u32 = 17;
+
+/// An airport the world knows about, for facilities lists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Facility {
+    pub ident: String,
+    pub region: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub altitude_m: f64,
+}
+
+/// A weather station observation, for weather requests.
+#[derive(Clone, Debug, Default)]
+pub struct WeatherStation {
+    pub ident: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub wind_direction: Option<f64>,
+    pub wind_knots: Option<f64>,
+    pub gust_knots: Option<f64>,
+    pub visibility_m: Option<f64>,
+    pub temperature_c: Option<f64>,
+    pub dewpoint_c: Option<f64>,
+    pub pressure_hpa: Option<f64>,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Frame<'a> {
@@ -79,6 +145,8 @@ pub struct Frame<'a> {
     pub sim_speed: f32,
     pub paused: bool,
     pub aircraft_title: &'a str,
+    pub facilities: &'a [Facility],
+    pub weather_stations: &'a [WeatherStation],
 }
 
 struct Datum {
@@ -112,6 +180,16 @@ struct Session {
     subscriptions: HashMap<u32, String>,
     system_event_state: HashMap<u32, bool>,
     aircraft_loaded_sent: bool,
+    notification_groups: HashMap<u32, Vec<(u32, bool)>>,
+    group_priorities: HashMap<u32, u32>,
+    last_second_event: i64,
+    last_4sec_event: i64,
+    last_6hz_event: i64,
+    loaded_title: String,
+    client_data_names: HashMap<u32, String>,
+    client_definitions: HashMap<u32, Vec<client_data::ClientDatum>>,
+    client_requests: HashMap<u32, client_data::ClientRequest>,
+    facility_subscriptions: HashMap<u32, u32>,
 }
 
 enum Message {
@@ -121,49 +199,62 @@ enum Message {
 }
 
 pub struct Hub {
+    sender: Sender<Message>,
     receiver: Receiver<Message>,
     writers: HashMap<u64, Sender<Vec<u8>>>,
     sessions: HashMap<u64, Session>,
     last_paused: bool,
     last_title: String,
+    client_areas: HashMap<String, client_data::Area>,
+    last_facilities: Vec<Facility>,
+    created_stations: HashMap<String, weather::CreatedStation>,
+}
+
+impl Default for Hub {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Hub {
-    /// Start accepting SimConnect clients on an already-bound
-    /// listener. Binding is the caller's choice; the app binds
-    /// loopback only unless told otherwise.
-    pub fn spawn(listener: TcpListener) -> Self {
+    pub fn new() -> Self {
         let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut next_id = 1u64;
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { continue };
-                let id = next_id;
-                next_id += 1;
-                let (writer_sender, writer_receiver) = mpsc::channel::<Vec<u8>>();
-                if sender.send(Message::Connected(id, writer_sender)).is_err() {
-                    return;
-                }
-                if let Ok(mut write_half) = stream.try_clone() {
-                    std::thread::spawn(move || {
-                        while let Ok(packet) = writer_receiver.recv() {
-                            if write_half.write_all(&packet).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                }
-                let sender = sender.clone();
-                std::thread::spawn(move || read_client(id, stream, sender));
-            }
-        });
         Self {
+            sender,
             receiver,
             writers: HashMap::new(),
             sessions: HashMap::new(),
             last_paused: false,
             last_title: String::new(),
+            client_areas: HashMap::new(),
+            last_facilities: Vec::new(),
+            created_stations: HashMap::new(),
         }
+    }
+
+    /// Start accepting SimConnect clients on an already-bound
+    /// listener. Binding is the caller's choice; the app binds
+    /// loopback only unless told otherwise.
+    pub fn add_listener(&self, listener: TcpListener) {
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let _ = stream.set_nodelay(true);
+                let Ok(write_half) = stream.try_clone() else {
+                    continue;
+                };
+                if !accept_client(&sender, Box::new(stream), Box::new(write_half)) {
+                    return;
+                }
+            }
+        });
+    }
+
+    pub fn spawn(listener: TcpListener) -> Self {
+        let hub = Self::new();
+        hub.add_listener(listener);
+        hub
     }
 
     pub fn client_count(&self) -> usize {
@@ -208,9 +299,11 @@ impl Hub {
         let pause_changed = frame.paused != self.last_paused;
         self.last_title = frame.aircraft_title.to_owned();
         self.last_paused = frame.paused;
+        self.facilities_changed(frame);
         let clients: Vec<u64> = self.sessions.keys().copied().collect();
         for client in clients {
             self.periodic(client, variables, frame);
+            self.periodic_client_data(client, frame);
             let subscriptions: Vec<(u32, String, bool)> = self
                 .sessions
                 .get(&client)
@@ -242,18 +335,56 @@ impl Hub {
                         packet.extend(frame.sim_speed.to_le_bytes());
                         self.send(client, finish(packet));
                     }
+                    "1sec" => {
+                        let second = frame.simulation_seconds.floor() as i64;
+                        if second != self.sessions[&client].last_second_event {
+                            self.sessions
+                                .get_mut(&client)
+                                .expect("session")
+                                .last_second_event = second;
+                            self.event(client, event_id, 0);
+                        }
+                    }
+                    "4sec" => {
+                        let tick = (frame.simulation_seconds / 4.0).floor() as i64;
+                        if tick != self.sessions[&client].last_4sec_event {
+                            self.sessions
+                                .get_mut(&client)
+                                .expect("session")
+                                .last_4sec_event = tick;
+                            self.event(client, event_id, 0);
+                        }
+                    }
+                    "6hz" => {
+                        let tick = (frame.simulation_seconds * 6.0).floor() as i64;
+                        if tick != self.sessions[&client].last_6hz_event {
+                            self.sessions
+                                .get_mut(&client)
+                                .expect("session")
+                                .last_6hz_event = tick;
+                            self.event(client, event_id, 0);
+                        }
+                    }
                     "sim" if pause_changed => {
                         self.event(client, event_id, u32::from(!frame.paused));
                     }
                     "pause" if pause_changed => {
                         self.event(client, event_id, u32::from(frame.paused));
                     }
-                    "aircraftloaded" if title_changed => {
+                    "aircraftloaded"
+                        if title_changed
+                            && self.sessions[&client].loaded_title != frame.aircraft_title =>
+                    {
+                        self.sessions
+                            .get_mut(&client)
+                            .expect("session")
+                            .loaded_title = frame.aircraft_title.to_owned();
                         let mut packet = recv_header(RECV_EVENT_FILENAME);
                         packet.extend(0u32.to_le_bytes());
                         packet.extend(event_id.to_le_bytes());
                         packet.extend(0u32.to_le_bytes());
-                        packet.extend(fixed_string(frame.aircraft_title, 256));
+                        packet.extend(fixed_string(frame.aircraft_title, 260));
+                        packet.extend(0u32.to_le_bytes());
                         self.send(client, finish(packet));
                     }
                     _ => {}
@@ -268,6 +399,27 @@ impl Hub {
         packet.extend(event_id.to_le_bytes());
         packet.extend(data.to_le_bytes());
         self.send(client, finish(packet));
+    }
+
+    /// Notify every client that mapped this sim event name (or, for a
+    /// client-only custom event, the same event id), including the
+    /// sender, as the real server does.
+    fn deliver_event(&self, name: &str, event_id: u32, data: u32) {
+        for (client, session) in &self.sessions {
+            if !session.opened {
+                continue;
+            }
+            for (mapped_id, mapped_name) in &session.events {
+                let matches = if name.is_empty() {
+                    mapped_name.is_empty() && *mapped_id == event_id
+                } else {
+                    mapped_name.eq_ignore_ascii_case(name)
+                };
+                if matches {
+                    self.event(*client, *mapped_id, data);
+                }
+            }
+        }
     }
 
     fn handle(&mut self, client: u64, packet: &[u8], variables: &mut Variables, frame: Frame<'_>) {
@@ -309,12 +461,17 @@ impl Hub {
                     .and_then(|session| session.events.get(&event_id).cloned());
                 match name {
                     Some(name) => {
-                        if variables
-                            .dispatch_event(&name, Value::Number(f64::from(data as i32)))
-                            .is_err()
+                        // An empty name is a client-only custom event: no
+                        // simulator dispatch, delivery only.
+                        if !name.is_empty()
+                            && variables
+                                .dispatch_event(&name, Value::Number(f64::from(data as i32)))
+                                .is_err()
                         {
                             self.exception(client, EXCEPTION_NAME_UNRECOGNIZED, send_id, 0);
+                            return;
                         }
+                        self.deliver_event(&name, event_id, data);
                     }
                     None => self.exception(client, EXCEPTION_UNRECOGNIZED_ID, send_id, 0),
                 }
@@ -325,6 +482,48 @@ impl Hub {
                 };
                 if let Some(session) = self.sessions.get_mut(&client) {
                     session.system_event_state.insert(event_id, state != 0);
+                }
+            }
+            ADD_TO_NOTIFICATION_GROUP => {
+                let fields: Option<Vec<u32>> =
+                    (0..3).map(|index| body_u32(body, index * 4)).collect();
+                let Some(fields) = fields else {
+                    return self.exception(client, EXCEPTION_ERROR, send_id, 0);
+                };
+                if let Some(session) = self.sessions.get_mut(&client) {
+                    let group = session.notification_groups.entry(fields[0]).or_default();
+                    if !group.iter().any(|(event, _)| *event == fields[1]) {
+                        group.push((fields[1], fields[2] != 0));
+                    }
+                }
+            }
+            REMOVE_CLIENT_EVENT => {
+                let (Some(group_id), Some(event_id)) = (body_u32(body, 0), body_u32(body, 4))
+                else {
+                    return self.exception(client, EXCEPTION_ERROR, send_id, 0);
+                };
+                if let Some(session) = self.sessions.get_mut(&client)
+                    && let Some(group) = session.notification_groups.get_mut(&group_id)
+                {
+                    group.retain(|(event, _)| *event != event_id);
+                }
+            }
+            SET_NOTIFICATION_GROUP_PRIORITY => {
+                let (Some(group_id), Some(priority)) = (body_u32(body, 0), body_u32(body, 4))
+                else {
+                    return self.exception(client, EXCEPTION_ERROR, send_id, 0);
+                };
+                if let Some(session) = self.sessions.get_mut(&client) {
+                    session.group_priorities.insert(group_id, priority);
+                }
+            }
+            CLEAR_NOTIFICATION_GROUP => {
+                let Some(group_id) = body_u32(body, 0) else {
+                    return self.exception(client, EXCEPTION_ERROR, send_id, 0);
+                };
+                if let Some(session) = self.sessions.get_mut(&client) {
+                    session.notification_groups.remove(&group_id);
+                    session.group_priorities.remove(&group_id);
                 }
             }
             ADD_TO_DATA_DEFINITION => {
@@ -341,13 +540,17 @@ impl Hub {
                 let Some((define_id, name, unit, data_type, epsilon, datum_id)) = parsed else {
                     return self.exception(client, EXCEPTION_ERROR, send_id, 0);
                 };
-                if !matches!(data_type, 1..=10) {
+                if !matches!(data_type, 1..=10 | 15 | 16) {
                     return self.exception(client, EXCEPTION_INVALID_DATA_TYPE, send_id, 0);
                 }
                 // Validate the datum now, as the real server does, so
-                // a bad name fails at definition time.
+                // a bad name fails at definition time. Names the
+                // simulator publishes conditionally (engines, gear and
+                // so on) are accepted before their first publish and
+                // read as zero until then, as on the real server.
                 if read_datum(variables, &name, unit_option(&unit), frame).is_none()
                     && !is_string_type(data_type)
+                    && !known_datum(&name)
                 {
                     return self.exception(client, EXCEPTION_NAME_UNRECOGNIZED, send_id, 0);
                 }
@@ -428,14 +631,57 @@ impl Hub {
                     }
                 }
             }
+            REQUEST_DATA_BY_TYPE => {
+                let fields: Option<Vec<u32>> =
+                    (0..4).map(|index| body_u32(body, index * 4)).collect();
+                let Some(fields) = fields else {
+                    return self.exception(client, EXCEPTION_ERROR, send_id, 0);
+                };
+                let (request_id, define_id, _radius, object_type) =
+                    (fields[0], fields[1], fields[2], fields[3]);
+                let known = self
+                    .sessions
+                    .get(&client)
+                    .is_some_and(|session| session.definitions.contains_key(&define_id));
+                if !known {
+                    return self.exception(client, EXCEPTION_DEFINITION_ERROR, send_id, 0);
+                }
+                // The user aircraft is the only object in the world.
+                // Other types honestly return no packets.
+                if matches!(object_type, 0..=2) {
+                    self.send_by_type(client, request_id, define_id, variables, frame);
+                } else if object_type > 5 {
+                    self.exception(client, EXCEPTION_ERROR, send_id, 0);
+                }
+            }
             SET_DATA => self.set_data(client, send_id, body, variables),
             SUBSCRIBE_SYSTEM_EVENT => {
                 let (Some(event_id), Some(name)) = (body_u32(body, 0), body_string(body, 4)) else {
                     return self.exception(client, EXCEPTION_ERROR, send_id, 0);
                 };
+                // Events that cannot happen here (crash, flight load,
+                // object add/remove with no AI traffic) are accepted
+                // and simply never fire, as on a quiet real server.
                 if !matches!(
                     name.to_ascii_lowercase().as_str(),
-                    "frame" | "sim" | "pause" | "simstart" | "simstop" | "aircraftloaded"
+                    "frame"
+                        | "sim"
+                        | "pause"
+                        | "simstart"
+                        | "simstop"
+                        | "aircraftloaded"
+                        | "1sec"
+                        | "4sec"
+                        | "6hz"
+                        | "flightloaded"
+                        | "flightsaved"
+                        | "flightplanactivated"
+                        | "objectadded"
+                        | "objectremoved"
+                        | "crash"
+                        | "crashreset"
+                        | "sound"
+                        | "view"
                 ) {
                     return self.exception(client, EXCEPTION_NAME_UNRECOGNIZED, send_id, 0);
                 }
@@ -444,6 +690,18 @@ impl Hub {
                 if name.eq_ignore_ascii_case("simstart") && !session.aircraft_loaded_sent {
                     session.aircraft_loaded_sent = true;
                     self.event(client, event_id, 0);
+                }
+                if name.eq_ignore_ascii_case("aircraftloaded") && !frame.aircraft_title.is_empty() {
+                    if let Some(session) = self.sessions.get_mut(&client) {
+                        session.loaded_title = frame.aircraft_title.to_owned();
+                    }
+                    let mut packet = recv_header(RECV_EVENT_FILENAME);
+                    packet.extend(0u32.to_le_bytes());
+                    packet.extend(event_id.to_le_bytes());
+                    packet.extend(0u32.to_le_bytes());
+                    packet.extend(fixed_string(frame.aircraft_title, 260));
+                    packet.extend(0u32.to_le_bytes());
+                    self.send(client, finish(packet));
                 }
             }
             UNSUBSCRIBE_SYSTEM_EVENT => {
@@ -473,8 +731,24 @@ impl Hub {
                 packet.extend(request_id.to_le_bytes());
                 packet.extend(integer.to_le_bytes());
                 packet.extend(float.to_le_bytes());
-                packet.extend(fixed_string(&text, 256));
+                packet.extend(fixed_string(&text, 260));
                 self.send(client, finish(packet));
+            }
+            kind if (client_data::MAP_CLIENT_DATA_NAME..=client_data::SET_CLIENT_DATA)
+                .contains(&kind) =>
+            {
+                self.handle_client_data(client, kind, send_id, body, frame)
+            }
+            kind if (facilities::REQUEST_FACILITIES_LIST
+                ..=facilities::UNSUBSCRIBE_TO_FACILITIES)
+                .contains(&kind) =>
+            {
+                self.handle_facilities(client, kind, send_id, body, frame)
+            }
+            kind if (weather::REQUEST_INTERPOLATED..=weather::REQUEST_CLOUD_STATE)
+                .contains(&kind) =>
+            {
+                self.handle_weather(client, kind, send_id, body, variables, frame)
             }
             _ => self.exception(client, EXCEPTION_ERROR, send_id, kind),
         }
@@ -499,7 +773,7 @@ impl Hub {
         // Application version and build, then SimConnect version and
         // build. The SimConnect pair names the FSX SP2 interface this
         // server speaks; the application pair is openESP itself.
-        for value in [0u32, 1, 0, 0, 10, 0, 61637, 0, 0, 0] {
+        for value in [0u32, 1, 0, 0, 10, 0, 61637, 0] {
             packet.extend(value.to_le_bytes());
         }
         self.send(client, finish(packet));
@@ -537,9 +811,13 @@ impl Hub {
                 return self.exception(client, EXCEPTION_ERROR, send_id, 0);
             };
             offset += size;
+            if matches!(data_type, 15 | 16) {
+                return self.exception(client, EXCEPTION_INVALID_DATA_TYPE, send_id, 0);
+            }
             if is_string_type(data_type) {
                 let text = c_string(bytes);
-                variables.set('A', &name, unit.as_deref(), Value::Text(text));
+                let (category, name) = datum_category(&name);
+                variables.set(category, name, unit.as_deref(), Value::Text(text));
             } else {
                 let value = match data_type {
                     1 => f64::from(i32::from_le_bytes(bytes.try_into().expect("4 bytes"))),
@@ -550,12 +828,42 @@ impl Hub {
                 if !value.is_finite() {
                     return self.exception(client, EXCEPTION_ERROR, send_id, 0);
                 }
-                match unit.as_deref() {
-                    Some(unit) => variables.set_number(&name, unit, value),
-                    None => variables.set('A', &name, None, Value::Number(value)),
+                let (category, name) = datum_category(&name);
+                match (category, unit.as_deref()) {
+                    ('A', Some(unit)) => variables.set_number(name, unit, value),
+                    _ => variables.set(category, name, unit.as_deref(), Value::Number(value)),
                 }
             }
         }
+    }
+
+    fn send_by_type(
+        &mut self,
+        client: u64,
+        request_id: u32,
+        define_id: u32,
+        variables: &mut Variables,
+        frame: Frame<'_>,
+    ) {
+        let Some(definition) = self
+            .sessions
+            .get(&client)
+            .and_then(|session| session.definitions.get(&define_id))
+        else {
+            return;
+        };
+        let mut payload = Vec::new();
+        for datum in definition {
+            let value = read_datum(variables, &datum.name, datum.unit.as_deref(), frame);
+            payload.extend(encode_datum(datum, value, frame, variables));
+        }
+        let count = definition.len() as u32;
+        let mut packet = recv_header(RECV_SIMOBJECT_DATA_BYTYPE);
+        for value in [request_id, OBJECT_USER, define_id, 0, 1, 1, count] {
+            packet.extend(value.to_le_bytes());
+        }
+        packet.extend(payload);
+        self.send(client, finish(packet));
     }
 
     fn periodic(&mut self, client: u64, variables: &mut Variables, frame: Frame<'_>) {
@@ -635,7 +943,7 @@ impl Hub {
             if tagged {
                 payload.extend(datum.datum_id.to_le_bytes());
             }
-            payload.extend(encode_datum(datum, value, frame));
+            payload.extend(encode_datum(datum, value, frame, variables));
             count += 1;
         }
         request.last_values = values;
@@ -653,8 +961,31 @@ impl Hub {
     }
 }
 
-fn read_client(id: u64, mut stream: TcpStream, sender: Sender<Message>) {
-    let _ = stream.set_nodelay(true);
+fn accept_client(
+    sender: &Sender<Message>,
+    reader: Box<dyn Read + Send>,
+    mut writer: Box<dyn Write + Send>,
+) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (writer_sender, writer_receiver) = mpsc::channel::<Vec<u8>>();
+    if sender.send(Message::Connected(id, writer_sender)).is_err() {
+        return false;
+    }
+    std::thread::spawn(move || {
+        while let Ok(packet) = writer_receiver.recv() {
+            if writer.write_all(&packet).is_err() {
+                break;
+            }
+        }
+    });
+    let sender = sender.clone();
+    std::thread::spawn(move || read_client(id, reader, sender));
+    true
+}
+
+fn read_client(id: u64, mut stream: Box<dyn Read + Send>, sender: Sender<Message>) {
     loop {
         let mut header = [0u8; 4];
         if stream.read_exact(&mut header).is_err() {
@@ -739,8 +1070,31 @@ fn data_size(data_type: u32) -> usize {
         8 => 128,
         9 => 256,
         10 => 260,
+        15 | 16 => 24,
         _ => 8,
     }
+}
+
+/// Split an optional single-letter category prefix. Indexed names
+/// such as NAV ACTIVE FREQUENCY:1 keep their colon.
+fn datum_category(name: &str) -> (char, &str) {
+    let name = name.trim();
+    if let Some((prefix, rest)) = name.split_once(':')
+        && prefix.len() == 1
+        && prefix.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && !rest.is_empty()
+        && !rest.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return (
+            prefix
+                .bytes()
+                .next()
+                .expect("one byte")
+                .to_ascii_uppercase() as char,
+            rest.trim(),
+        );
+    }
+    ('A', name)
 }
 
 fn read_datum(
@@ -749,29 +1103,285 @@ fn read_datum(
     unit: Option<&str>,
     frame: Frame<'_>,
 ) -> Option<f64> {
-    if name.eq_ignore_ascii_case("TITLE") {
+    let (category, name) = datum_category(name);
+    if name.eq_ignore_ascii_case("TITLE") || name.eq_ignore_ascii_case("STRUCT LATLONALT") {
         return Some(0.0);
     }
-    variables
-        .read(&Reference::new('A', name, unit))
-        .ok()
-        .and_then(|value| value.number().ok())
-        .filter(|value| value.is_finite())
-        .or_else(|| {
-            // Environment variables live in the E category.
-            variables
-                .read(&Reference::new('E', name, unit))
-                .ok()
-                .and_then(|value| value.number().ok())
-                .filter(|value| value.is_finite())
-        })
+    if category == 'A' && name.eq_ignore_ascii_case("SIMULATION RATE") {
+        return Some(f64::from(frame.sim_speed));
+    }
+    if category == 'A' && name.eq_ignore_ascii_case("IS SLEW ACTIVE") {
+        return Some(0.0);
+    }
+    let read = |variables: &mut Variables, category: char| {
+        variables
+            .read(&Reference::new(category, name, unit))
+            .ok()
+            .and_then(|value| value.number().ok())
+            .filter(|value| value.is_finite())
+    };
+    read(variables, category)
+        .or_else(|| (category == 'A').then(|| read(variables, 'E')).flatten())
         .or_else(|| {
             name.eq_ignore_ascii_case("SIMULATION TIME")
                 .then_some(frame.simulation_seconds)
         })
 }
 
-fn encode_datum(datum: &Datum, value: Option<f64>, frame: Frame<'_>) -> Vec<u8> {
+/// Names the simulator publishes, some only for some aircraft or
+/// flight phases. Definitions for these are accepted before the
+/// first publish; anything else is rejected at definition time.
+fn known_datum(name: &str) -> bool {
+    let (category, name) = datum_category(name);
+    if category == 'L' {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    let base = upper
+        .rsplit_once(':')
+        .filter(|(_, index)| index.bytes().all(|byte| byte.is_ascii_digit()))
+        .map_or(upper.as_str(), |(base, _)| base);
+    KNOWN_SIMVARS.contains(&base)
+}
+
+const KNOWN_SIMVARS: &[&str] = &[
+    "AILERON LEFT DEFLECTION PCT",
+    "AILERON RIGHT DEFLECTION PCT",
+    "AILERON TRIM",
+    "AILERON TRIM PCT",
+    "AIRSPEED BARBER POLE",
+    "AIRSPEED INDICATED",
+    "AIRSPEED MACH",
+    "AIRSPEED SELECT INDICATED OR TRUE",
+    "AIRSPEED TRUE",
+    "AIRSPEED TRUE CALIBRATE",
+    "AMBIENT DEW POINT",
+    "AMBIENT PRECIP RATE",
+    "AMBIENT PRECIP STATE",
+    "AMBIENT PRESSURE",
+    "AMBIENT TEMPERATURE",
+    "AMBIENT VISIBILITY",
+    "AMBIENT WIND DIRECTION",
+    "AMBIENT WIND VELOCITY",
+    "AMBIENT WIND X",
+    "AMBIENT WIND Y",
+    "AMBIENT WIND Z",
+    "ATTITUDE INDICATOR BANK DEGREES",
+    "ATTITUDE INDICATOR PITCH DEGREES",
+    "AUTOPILOT ALTITUDE LOCK",
+    "AUTOPILOT ALTITUDE LOCK VAR",
+    "AUTOPILOT FLIGHT DIRECTOR ACTIVE",
+    "AUTOPILOT HEADING LOCK",
+    "AUTOPILOT HEADING LOCK DIR",
+    "AUTOPILOT MASTER",
+    "AUTOPILOT MAX BANK",
+    "AUTOPILOT VERTICAL HOLD",
+    "AUTOPILOT VERTICAL HOLD VAR",
+    "AUTOPILOT WING LEVELER",
+    "AVIONICS MASTER SWITCH",
+    "BARBER POLE MACH",
+    "BRAKE PARKING POSITION",
+    "CIRCUIT AUTOPILOT ON",
+    "CIRCUIT GENERAL PANEL ON",
+    "CIRCUIT HYDRAULIC PUMP ON",
+    "CIRCUIT NAV LIGHTS ON",
+    "ELECTRICAL BATTERY BUS CONTACT SWITCH",
+    "ELECTRICAL BATTERY LOAD",
+    "ELECTRICAL GENALT BUS CONTACT SWITCH",
+    "ELECTRICAL TOTAL LOAD AMPS",
+    "ELEVATOR DEFLECTION PCT",
+    "ELEVATOR TRIM PCT",
+    "ELEVATOR TRIM POSITION",
+    "EMPTY WEIGHT",
+    "FLAPS HANDLE INDEX",
+    "FLAPS HANDLE PERCENT",
+    "FUEL TOTAL QUANTITY",
+    "FUEL TOTAL QUANTITY WEIGHT",
+    "G FORCE",
+    "GEAR HANDLE POSITION",
+    "GEAR TOTAL PCT EXTENDED",
+    "GENERAL ENG COMBUSTION",
+    "GENERAL ENG GENERATOR SWITCH",
+    "GENERAL ENG PCT MAX RPM",
+    "GENERAL ENG RPM",
+    "GENERAL ENG STARTER ACTIVE",
+    "GENERAL ENG THROTTLE LEVER POSITION",
+    "GPS CDI SCALING",
+    "GPS DIRECT LEG TARGET LAT",
+    "GPS DIRECT LEG TARGET LON",
+    "GPS DIRECT LEG VALID",
+    "GPS DRIVES NAV1",
+    "GPS GROUND MAGNETIC TRACK",
+    "GPS GROUND SPEED",
+    "GPS GROUND TRUE HEADING",
+    "GPS GROUND TRUE TRACK",
+    "GPS IS ACTIVE WAY POINT",
+    "GPS IS DIRECTTO FLIGHTPLAN",
+    "GPS MAGVAR",
+    "GPS POSITION ALT",
+    "GPS POSITION LAT",
+    "GPS POSITION LON",
+    "GPS WP CROSS TRK",
+    "GPS WP DISTANCE",
+    "GPS WP NEXT LAT",
+    "GPS WP NEXT LON",
+    "GPS WP PREV LAT",
+    "GPS WP PREV LON",
+    "GPS WP PREV VALID",
+    "GPS WP TRUE BEARING",
+    "GROUND ALTITUDE",
+    "GROUND VELOCITY",
+    "GYRO DRIFT ERROR",
+    "HEADING INDICATOR",
+    "HSI BEARING",
+    "HSI BEARING VALID",
+    "HSI CDI NEEDLE",
+    "HSI CDI NEEDLE VALID",
+    "HSI DISTANCE",
+    "HSI GPS SOURCE ACTIVE",
+    "HSI GSI NEEDLE",
+    "HSI GSI NEEDLE VALID",
+    "HSI HAS LOCALIZER",
+    "HSI SPEED",
+    "HSI TF FLAGS",
+    "HYDRAULIC FAILURE",
+    "HYDRAULIC PRESSURE",
+    "HYDRAULIC SWITCH",
+    "ILS GLIDESLOPE ANGLE",
+    "ILS LOCALIZER COURSE",
+    "INCIDENCE ALPHA",
+    "INCIDENCE BETA",
+    "INDICATED ALTITUDE",
+    "IS SLEW ACTIVE",
+    "KOHLSMAN SETTING",
+    "KOHLSMAN SETTING HG",
+    "KOHLSMAN SETTING MB",
+    "LIGHT LANDING",
+    "LIGHT NAV",
+    "MACH MAX OPERATE",
+    "MAGNETIC COMPASS",
+    "MAGVAR",
+    "MASTER IGNITION SWITCH",
+    "NAV ACTIVE FREQUENCY",
+    "NAV CDI",
+    "NAV OBS",
+    "NAV STANDBY FREQUENCY",
+    "OVERSPEED WARNING",
+    "PARTIAL PANEL ADF",
+    "PARTIAL PANEL AIRSPEED",
+    "PARTIAL PANEL ALTIMETER",
+    "PARTIAL PANEL ATTITUDE",
+    "PARTIAL PANEL AVIONICS",
+    "PARTIAL PANEL COMM",
+    "PARTIAL PANEL COMPASS",
+    "PARTIAL PANEL ELECTRICAL",
+    "PARTIAL PANEL ENGINE",
+    "PARTIAL PANEL FUEL INDICATOR",
+    "PARTIAL PANEL HEADING",
+    "PARTIAL PANEL NAV",
+    "PARTIAL PANEL PITOT",
+    "PARTIAL PANEL TRANSPONDER",
+    "PARTIAL PANEL TURN COORDINATOR",
+    "PARTIAL PANEL VACUUM",
+    "PARTIAL PANEL VERTICAL VELOCITY",
+    "PITOT BLOCKED",
+    "PITOT HEAT",
+    "PITOT ICE PCT",
+    "PLANE ALT ABOVE GROUND",
+    "PLANE ALTITUDE",
+    "PLANE BANK DEGREES",
+    "PLANE HEADING DEGREES GYRO",
+    "PLANE HEADING DEGREES MAGNETIC",
+    "PLANE HEADING DEGREES TRUE",
+    "PLANE LATITUDE",
+    "PLANE LONGITUDE",
+    "PLANE PITCH DEGREES",
+    "PROP MAX RPM PERCENT",
+    "ROTATION VELOCITY BODY X",
+    "ROTATION VELOCITY BODY Y",
+    "ROTATION VELOCITY BODY Z",
+    "RUDDER DEFLECTION PCT",
+    "RUDDER PEDAL POSITION",
+    "RUDDER TRIM PCT",
+    "SEA LEVEL PRESSURE",
+    "SEA LEVEL TEMPERATURE",
+    "SIM ON GROUND",
+    "SIMULATION RATE",
+    "SIMULATION TIME",
+    "SPOILERS ARMED",
+    "SPOILERS HANDLE POSITION",
+    "STALL ALPHA",
+    "STATIC PORT BLOCKED",
+    "STRUCT LATLONALT",
+    "STRUCTURAL ICE PCT",
+    "THROTTLE LOWER LIMIT",
+    "TITLE",
+    "TOTAL AIR TEMPERATURE",
+    "TOTAL VELOCITY",
+    "TOTAL WEIGHT",
+    "TRAILING EDGE FLAPS LEFT PERCENT",
+    "TRAILING EDGE FLAPS RIGHT PERCENT",
+    "TRUE AIRSPEED SELECTED",
+    "TURB ENG IGNITION ON",
+    "TURB ENG IGNITION SWITCH",
+    "TURB ENG JET THRUST",
+    "TURB ENG N1",
+    "TURB ENG N2",
+    "TURN COORDINATOR BALL",
+    "TURN COORDINATOR BALL INV",
+    "TURN COORDINATOR RATE",
+    "TURN INDICATOR RATE",
+    "VELOCITY BODY X",
+    "VELOCITY BODY Y",
+    "VELOCITY BODY Z",
+    "VELOCITY WORLD X",
+    "VELOCITY WORLD Y",
+    "VELOCITY WORLD Z",
+    "VERTICAL SPEED",
+    "VOR STATION ACTIVE",
+    "VOR STATION COUNT",
+    "VOR STATION ELEVATION",
+    "VOR STATION FREQUENCY",
+    "VOR STATION LATITUDE",
+    "VOR STATION LOCALIZER",
+    "VOR STATION LONGITUDE",
+    "VOR STATION RANGE",
+    "WORLD ORIGIN ALTITUDE",
+    "WORLD ORIGIN LATITUDE",
+    "WORLD ORIGIN LONGITUDE",
+    "YOKE X POSITION",
+    "YOKE Y POSITION",
+    "ZULU TIME",
+];
+
+fn encode_datum(
+    datum: &Datum,
+    value: Option<f64>,
+    frame: Frame<'_>,
+    variables: &mut Variables,
+) -> Vec<u8> {
+    if datum.data_type == 15 {
+        // SIMCONNECT_DATA_LATLONALT: latitude, longitude, altitude.
+        let mut bytes = Vec::with_capacity(24);
+        for name in ["PLANE LATITUDE", "PLANE LONGITUDE"] {
+            let value = read_datum(variables, name, Some("degrees"), frame).unwrap_or(0.0);
+            bytes.extend(value.to_le_bytes());
+        }
+        let altitude =
+            read_datum(variables, "PLANE ALTITUDE", Some("meters"), frame).unwrap_or(0.0);
+        bytes.extend(altitude.to_le_bytes());
+        return bytes;
+    }
+    if datum.data_type == 16 {
+        // SIMCONNECT_DATA_XYZ from the velocity body axes.
+        let mut bytes = Vec::with_capacity(24);
+        for name in ["VELOCITY BODY X", "VELOCITY BODY Y", "VELOCITY BODY Z"] {
+            let value =
+                read_datum(variables, name, Some("meters per second"), frame).unwrap_or(0.0);
+            bytes.extend(value.to_le_bytes());
+        }
+        return bytes;
+    }
     if is_string_type(datum.data_type) {
         let text = if datum.name.eq_ignore_ascii_case("TITLE") {
             frame.aircraft_title.to_owned()
@@ -839,7 +1449,57 @@ mod tests {
             sim_speed: 1.0,
             paused: false,
             aircraft_title: "Test Plane",
+            facilities: &[],
+            weather_stations: &[],
         }
+    }
+
+    fn define_packet(define_id: u32, name: &str, unit: &str, data_type: u32) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend(define_id.to_le_bytes());
+        body.extend(fixed_string(name, 256));
+        body.extend(fixed_string(unit, 256));
+        body.extend(data_type.to_le_bytes());
+        body.extend(0f32.to_le_bytes());
+        body.extend(0u32.to_le_bytes());
+        packet(ADD_TO_DATA_DEFINITION, 1, &body)
+    }
+
+    fn pump(hub: &mut Hub, variables: &mut Variables) {
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            hub.poll(variables, frame());
+        }
+    }
+
+    fn connect() -> (Hub, TcpStream, Variables) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut hub = Hub::spawn(listener);
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut variables = variables();
+        client.write_all(&open_packet("Synthetic")).unwrap();
+        pump(&mut hub, &mut variables);
+        let reply = read_packet(&mut client);
+        assert_eq!(u32_at(&reply, 8), RECV_OPEN);
+        (hub, client, variables)
+    }
+
+    fn pump_frame(hub: &mut Hub, variables: &mut Variables, frame: Frame<'_>) {
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            hub.poll(variables, frame);
+        }
+    }
+
+    fn words(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
     }
 
     #[test]
@@ -865,6 +1525,7 @@ mod tests {
         assert_eq!(hub.client_count(), 1);
         let reply = read_packet(&mut client);
         assert_eq!(u32_at(&reply, 8), RECV_OPEN);
+        assert_eq!(reply.len(), 300);
         assert_eq!(c_string(&reply[12..12 + 256]), "openESP");
 
         // Define airspeed as float64 and altitude as int32, request once.
@@ -967,15 +1628,323 @@ mod tests {
         hub.poll(&mut variables, frame());
         let open = read_packet(&mut client);
         assert_eq!(u32_at(&open, 8), RECV_OPEN);
+        let delivered = read_packet(&mut client);
+        assert_eq!(u32_at(&delivered, 8), RECV_EVENT);
+        assert_eq!(u32_at(&delivered, 16), 5);
         let state = read_packet(&mut client);
         assert_eq!(u32_at(&state, 8), RECV_SYSTEM_STATE);
-        assert_eq!(c_string(&state[24..24 + 256]), "Test Plane");
+        assert_eq!(state.len(), 284);
+        assert_eq!(c_string(&state[24..24 + 260]), "Test Plane");
         let landing = variables
             .read(&Reference::new('A', "LIGHT LANDING", Some("bool")))
             .unwrap()
             .number()
             .unwrap();
         assert_eq!(landing, 1.0);
+    }
+
+    #[test]
+    fn known_local_and_struct_datums_and_by_type() {
+        let (mut hub, mut client, mut variables) = connect();
+        // PLANE LATITUDE is not published yet: definition accepted,
+        // value zero until the simulator publishes it.
+        client
+            .write_all(&define_packet(1, "PLANE LATITUDE", "degrees", 4))
+            .unwrap();
+        client
+            .write_all(&define_packet(1, "L:MY SWITCH", "number", 4))
+            .unwrap();
+        client
+            .write_all(&define_packet(2, "STRUCT LATLONALT", "", 15))
+            .unwrap();
+        // Set the L var through SetDataOnSimObject.
+        let mut set = Vec::new();
+        for value in [1u32, 0, 0, 0, 0] {
+            set.extend(value.to_le_bytes());
+        }
+        set.extend(0f64.to_le_bytes());
+        set.extend(7f64.to_le_bytes());
+        client.write_all(&packet(SET_DATA, 2, &set)).unwrap();
+        pump(&mut hub, &mut variables);
+        variables.set_number("PLANE LATITUDE", "degrees", 41.0);
+        variables.set_number("PLANE LONGITUDE", "degrees", 29.0);
+        let mut by_type = Vec::new();
+        for value in [5u32, 2, 1000, 2] {
+            by_type.extend(value.to_le_bytes());
+        }
+        client
+            .write_all(&packet(REQUEST_DATA_BY_TYPE, 3, &by_type))
+            .unwrap();
+        let mut request = Vec::new();
+        for value in [6u32, 1, 0, 1, 0, 0, 0, 0] {
+            request.extend(value.to_le_bytes());
+        }
+        client
+            .write_all(&packet(REQUEST_DATA, 4, &request))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let by_type = read_packet(&mut client);
+        assert_eq!(u32_at(&by_type, 8), RECV_SIMOBJECT_DATA_BYTYPE);
+        assert_eq!(
+            f64::from_le_bytes(by_type[40..48].try_into().unwrap()),
+            41.0
+        );
+        assert_eq!(
+            f64::from_le_bytes(by_type[48..56].try_into().unwrap()),
+            29.0
+        );
+        assert_eq!(
+            f64::from_le_bytes(by_type[56..64].try_into().unwrap()),
+            10000.0 * 0.3048
+        );
+        let data = read_packet(&mut client);
+        assert_eq!(u32_at(&data, 8), RECV_SIMOBJECT_DATA);
+        assert_eq!(f64::from_le_bytes(data[40..48].try_into().unwrap()), 41.0);
+        assert_eq!(f64::from_le_bytes(data[48..56].try_into().unwrap()), 7.0);
+    }
+
+    #[test]
+    fn system_events_notification_groups_and_delivery() {
+        let (mut hub, mut client, mut variables) = connect();
+        variables.set_number("LIGHT LANDING", "bool", 0.0);
+        let mut subscribe = Vec::new();
+        subscribe.extend(11u32.to_le_bytes());
+        subscribe.extend(fixed_string("AircraftLoaded", 256));
+        client
+            .write_all(&packet(SUBSCRIBE_SYSTEM_EVENT, 1, &subscribe))
+            .unwrap();
+        let mut subscribe = Vec::new();
+        subscribe.extend(12u32.to_le_bytes());
+        subscribe.extend(fixed_string("1sec", 256));
+        client
+            .write_all(&packet(SUBSCRIBE_SYSTEM_EVENT, 2, &subscribe))
+            .unwrap();
+        let mut group = Vec::new();
+        for value in [3u32, 5, 1] {
+            group.extend(value.to_le_bytes());
+        }
+        client
+            .write_all(&packet(ADD_TO_NOTIFICATION_GROUP, 3, &group))
+            .unwrap();
+        let mut map = Vec::new();
+        map.extend(5u32.to_le_bytes());
+        map.extend(fixed_string("LANDING_LIGHTS_TOGGLE", 256));
+        client
+            .write_all(&packet(MAP_CLIENT_EVENT, 4, &map))
+            .unwrap();
+        let mut transmit = Vec::new();
+        for value in [0u32, 5, 0, 0, 0] {
+            transmit.extend(value.to_le_bytes());
+        }
+        client
+            .write_all(&packet(TRANSMIT_CLIENT_EVENT, 5, &transmit))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let loaded = read_packet(&mut client);
+        assert_eq!(u32_at(&loaded, 8), RECV_EVENT_FILENAME);
+        assert_eq!(u32_at(&loaded, 16), 11);
+        assert_eq!(c_string(&loaded[24..24 + 260]), "Test Plane");
+        let delivered = read_packet(&mut client);
+        assert_eq!(u32_at(&delivered, 8), RECV_EVENT);
+        assert_eq!(u32_at(&delivered, 16), 5);
+        let second = read_packet(&mut client);
+        assert_eq!(u32_at(&second, 8), RECV_EVENT);
+        assert_eq!(u32_at(&second, 16), 12);
+    }
+
+    #[test]
+    fn client_data_area_shared_and_on_set() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut hub = Hub::spawn(listener);
+        let mut variables = variables();
+        let mut writer = TcpStream::connect(address).unwrap();
+        let mut reader = TcpStream::connect(address).unwrap();
+        for client in [&mut writer, &mut reader] {
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            client.write_all(&open_packet("Synthetic")).unwrap();
+        }
+        pump(&mut hub, &mut variables);
+        for client in [&mut writer, &mut reader] {
+            assert_eq!(u32_at(&read_packet(client), 8), RECV_OPEN);
+        }
+        for client in [&mut writer, &mut reader] {
+            let mut body = fixed_string("SDK.Area", 256);
+            body.extend(7u32.to_le_bytes());
+            client
+                .write_all(&packet(client_data::MAP_CLIENT_DATA_NAME, 1, &body))
+                .unwrap();
+            let mut definition = words(&[3, 0, 8]);
+            definition.extend(0f32.to_le_bytes());
+            definition.extend(1u32.to_le_bytes());
+            client
+                .write_all(&packet(
+                    client_data::ADD_TO_CLIENT_DATA_DEFINITION,
+                    2,
+                    &definition,
+                ))
+                .unwrap();
+        }
+        writer
+            .write_all(&packet(
+                client_data::CREATE_CLIENT_DATA,
+                3,
+                &words(&[7, 8, 1]),
+            ))
+            .unwrap();
+        reader
+            .write_all(&packet(
+                client_data::REQUEST_CLIENT_DATA,
+                4,
+                &words(&[7, 9, 3, 5, 0, 0, 0, 0]),
+            ))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let mut set = words(&[7, 3, 0, 0, 8]);
+        set.extend(42.5f64.to_le_bytes());
+        writer
+            .write_all(&packet(client_data::SET_CLIENT_DATA, 5, &set))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let reply = read_packet(&mut reader);
+        assert_eq!(u32_at(&reply, 8), 16);
+        assert_eq!(u32_at(&reply, 12), 9);
+        let value = f64::from_le_bytes(reply[40..48].try_into().unwrap());
+        assert_eq!(value, 42.5);
+        // Read-only area rejects the reader as writer.
+        reader
+            .write_all(&packet(client_data::SET_CLIENT_DATA, 6, &set))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let reply = read_packet(&mut reader);
+        assert_eq!(u32_at(&reply, 8), RECV_EXCEPTION);
+        // Duplicate mapping of a different name to the same id.
+        let mut body = fixed_string("Other.Area", 256);
+        body.extend(7u32.to_le_bytes());
+        reader
+            .write_all(&packet(client_data::MAP_CLIENT_DATA_NAME, 7, &body))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let reply = read_packet(&mut reader);
+        assert_eq!(u32_at(&reply, 8), RECV_EXCEPTION);
+        assert_eq!(u32_at(&reply, 12), EXCEPTION_DUPLICATE_ID);
+    }
+
+    #[test]
+    fn facilities_and_weather_requests() {
+        let (mut hub, mut client, mut variables) = connect();
+        let facilities = [Facility {
+            ident: "LTFM".to_owned(),
+            region: String::new(),
+            latitude: 41.275,
+            longitude: 28.751,
+            altitude_m: 99.0,
+        }];
+        let stations = [WeatherStation {
+            ident: "LTFM".to_owned(),
+            latitude: 41.275,
+            longitude: 28.751,
+            wind_direction: Some(360.0),
+            wind_knots: Some(12.0),
+            gust_knots: Some(20.0),
+            visibility_m: Some(8000.0),
+            temperature_c: Some(18.0),
+            dewpoint_c: Some(9.0),
+            pressure_hpa: Some(1015.0),
+        }];
+        let frame = Frame {
+            facilities: &facilities,
+            weather_stations: &stations,
+            ..frame()
+        };
+        client
+            .write_all(&packet(
+                facilities::REQUEST_FACILITIES_LIST,
+                1,
+                &words(&[0, 11]),
+            ))
+            .unwrap();
+        client
+            .write_all(&packet(
+                facilities::REQUEST_FACILITIES_LIST,
+                2,
+                &words(&[3, 12]),
+            ))
+            .unwrap();
+        let mut at_station = words(&[13]);
+        at_station.extend(fixed_string("LTFM", 256));
+        client
+            .write_all(&packet(weather::REQUEST_AT_STATION, 3, &at_station))
+            .unwrap();
+        let mut missing = words(&[14]);
+        missing.extend(fixed_string("XXXX", 256));
+        client
+            .write_all(&packet(weather::REQUEST_AT_STATION, 4, &missing))
+            .unwrap();
+        pump_frame(&mut hub, &mut variables, frame);
+        let airports = read_packet(&mut client);
+        assert_eq!(u32_at(&airports, 8), 18);
+        assert_eq!(u32_at(&airports, 12), 11);
+        assert_eq!(u32_at(&airports, 16), 1);
+        assert_eq!(c_string(&airports[28..34]), "LTFM");
+        let latitude = f64::from_le_bytes(airports[37..45].try_into().unwrap());
+        assert_eq!(latitude, 41.275);
+        let vors = read_packet(&mut client);
+        assert_eq!(u32_at(&vors, 8), 19);
+        assert_eq!(u32_at(&vors, 16), 0);
+        let observation = read_packet(&mut client);
+        assert_eq!(u32_at(&observation, 8), 10);
+        assert_eq!(u32_at(&observation, 12), 13);
+        let metar = c_string(&observation[16..]);
+        assert!(metar.contains("LTFM"), "{metar}");
+        assert!(metar.contains("36012G20KT"), "{metar}");
+        assert!(metar.contains("Q1015"), "{metar}");
+        let exception = read_packet(&mut client);
+        assert_eq!(u32_at(&exception, 8), RECV_EXCEPTION);
+        assert_eq!(
+            u32_at(&exception, 12),
+            EXCEPTION_WEATHER_UNABLE_TO_GET_OBSERVATION
+        );
+        // SetObservation applies wind and pressure to the sim.
+        let mut set = words(&[0]);
+        set.extend(b"LTFM 27008KT 6000 20/10 Q1002\0");
+        client
+            .write_all(&packet(weather::SET_OBSERVATION, 5, &set))
+            .unwrap();
+        pump_frame(&mut hub, &mut variables, frame);
+        assert_eq!(
+            read_datum(
+                &mut variables,
+                "AMBIENT WIND VELOCITY",
+                Some("knots"),
+                frame
+            ),
+            Some(8.0)
+        );
+        assert_eq!(
+            read_datum(
+                &mut variables,
+                "SEA LEVEL PRESSURE",
+                Some("millibars"),
+                frame
+            ),
+            Some(1002.0)
+        );
+        // Cloud state is a 64x64 grid.
+        let mut cloud = words(&[15]);
+        for value in [41.0f64, 28.0, 0.0, 42.0, 29.0, 3000.0] {
+            cloud.extend(value.to_le_bytes());
+        }
+        cloud.extend(words(&[0]));
+        client
+            .write_all(&packet(weather::REQUEST_CLOUD_STATE, 6, &cloud))
+            .unwrap();
+        pump_frame(&mut hub, &mut variables, frame);
+        let reply = read_packet(&mut client);
+        assert_eq!(u32_at(&reply, 8), 11);
+        assert_eq!(reply.len(), 16 + 64 * 64);
     }
 
     #[test]

@@ -1,0 +1,114 @@
+//! Facilities lists. The world currently holds the loaded airport
+//! only, so airport lists carry that airport and the other list
+//! types are honestly empty.
+
+use super::*;
+
+pub(super) const REQUEST_FACILITIES_LIST: u32 = 0x1f;
+pub(super) const SUBSCRIBE_TO_FACILITIES: u32 = 0x20;
+pub(super) const UNSUBSCRIBE_TO_FACILITIES: u32 = 0x21;
+
+fn recv_id(list_type: u32) -> Option<u32> {
+    // SIMCONNECT_FACILITY_LIST_TYPE to SIMCONNECT_RECV_ID.
+    match list_type {
+        0 => Some(18), // airport
+        1 => Some(21), // waypoint
+        2 => Some(20), // ndb
+        3 => Some(19), // vor
+        _ => None,
+    }
+}
+
+impl Hub {
+    pub(super) fn handle_facilities(
+        &mut self,
+        client: u64,
+        kind: u32,
+        send_id: u32,
+        body: &[u8],
+        frame: Frame<'_>,
+    ) {
+        let Some(list_type) = body_u32(body, 0) else {
+            return self.exception(client, EXCEPTION_ERROR, send_id, 0);
+        };
+        if recv_id(list_type).is_none() {
+            return self.exception(client, EXCEPTION_INVALID_ENUM, send_id, 0);
+        }
+        match kind {
+            REQUEST_FACILITIES_LIST => {
+                let Some(request_id) = body_u32(body, 4) else {
+                    return self.exception(client, EXCEPTION_ERROR, send_id, 0);
+                };
+                self.send_facilities(client, list_type, request_id, frame.facilities);
+            }
+            SUBSCRIBE_TO_FACILITIES => {
+                let Some(request_id) = body_u32(body, 4) else {
+                    return self.exception(client, EXCEPTION_ERROR, send_id, 0);
+                };
+                if let Some(session) = self.sessions.get_mut(&client) {
+                    session.facility_subscriptions.insert(list_type, request_id);
+                }
+                self.send_facilities(client, list_type, request_id, frame.facilities);
+            }
+            UNSUBSCRIBE_TO_FACILITIES => {
+                if let Some(session) = self.sessions.get_mut(&client) {
+                    session.facility_subscriptions.remove(&list_type);
+                }
+            }
+            _ => self.exception(client, EXCEPTION_ERROR, send_id, kind),
+        }
+    }
+
+    pub(super) fn facilities_changed(&mut self, frame: Frame<'_>) {
+        if frame.facilities == self.last_facilities.as_slice() {
+            return;
+        }
+        self.last_facilities = frame.facilities.to_vec();
+        let subscribers: Vec<(u64, u32, u32)> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.opened)
+            .flat_map(|(client, session)| {
+                session
+                    .facility_subscriptions
+                    .iter()
+                    .map(|(list_type, request_id)| (*client, *list_type, *request_id))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for (client, list_type, request_id) in subscribers {
+            self.send_facilities(client, list_type, request_id, frame.facilities);
+        }
+    }
+
+    fn send_facilities(
+        &self,
+        client: u64,
+        list_type: u32,
+        request_id: u32,
+        facilities: &[Facility],
+    ) {
+        let entries: &[Facility] = if list_type == 0 { facilities } else { &[] };
+        let chunks: Vec<&[Facility]> = if entries.is_empty() {
+            vec![&[]]
+        } else {
+            entries.chunks(100).collect()
+        };
+        let out_of = chunks.len() as u32;
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let mut packet = recv_header(recv_id(list_type).expect("checked"));
+            for value in [request_id, chunk.len() as u32, index as u32, out_of] {
+                packet.extend(value.to_le_bytes());
+            }
+            for facility in chunk {
+                // SIMCONNECT_DATA_FACILITY_AIRPORT, packed.
+                packet.extend(fixed_string(&facility.ident, 6));
+                packet.extend(fixed_string(&facility.region, 3));
+                packet.extend(facility.latitude.to_le_bytes());
+                packet.extend(facility.longitude.to_le_bytes());
+                packet.extend(facility.altitude_m.to_le_bytes());
+            }
+            self.send(client, finish(packet));
+        }
+    }
+}
