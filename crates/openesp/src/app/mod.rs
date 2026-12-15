@@ -45,6 +45,7 @@ struct App {
     exterior_state: Option<ModelState>,
     interior_state: Option<ModelState>,
     variables: Variables,
+    simconnect: Option<esp_simconnect::Hub>,
     live_weather: Option<mpsc::Receiver<anyhow::Result<esp_weather::Observation>>>,
     cloud_drift: esp_weather::CloudDrift,
     clock: Clock,
@@ -667,6 +668,29 @@ impl App {
                 }
             }
         }
+        if let Some(hub) = &mut self.simconnect {
+            let simulation_seconds = self
+                .variables
+                .read(&Reference::new('E', "SIMULATION TIME", Some("seconds")))
+                .ok()
+                .and_then(|value| value.number().ok())
+                .unwrap_or(0.0);
+            let title = self
+                .aircraft
+                .as_ref()
+                .map(|aircraft| aircraft.title.as_str())
+                .unwrap_or("");
+            hub.poll(
+                &mut self.variables,
+                esp_simconnect::Frame {
+                    simulation_seconds,
+                    frame_rate: if dt > 0.0 { (1.0 / dt) as f32 } else { 0.0 },
+                    sim_speed: 1.0,
+                    paused: false,
+                    aircraft_title: title,
+                },
+            );
+        }
         if let Some(renderer) = &mut self.renderer {
             if let Some(state) = &self.exterior_state {
                 renderer.update_model(false, &state.transforms, &state.visible)?;
@@ -1207,6 +1231,12 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
     variables.set('P', "UNITS OF MEASURE", Some("enum"), Value::Number(0.0));
     variables.set_number("AUTOPILOT FLIGHT DIRECTOR ACTIVE", "bool", 0.0);
     variables.set_number("AUTOPILOT HEADING LOCK DIR", "degrees", 0.0);
+    let simconnect = arguments.simconnect_port.map(|port| {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+            .expect("bind SimConnect loopback port");
+        eprintln!("simconnect: listening on 127.0.0.1:{port}");
+        esp_simconnect::Hub::spawn(listener)
+    });
     Ok(App {
         arguments,
         loaded,
@@ -1220,6 +1250,7 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         exterior_state: None,
         interior_state: None,
         variables,
+        simconnect,
         live_weather,
         cloud_drift: esp_weather::CloudDrift::default(),
         clock: Clock::default(),
@@ -1642,6 +1673,7 @@ mod tests {
             exterior_state: None,
             interior_state: None,
             variables,
+            simconnect: None,
             live_weather: None,
             cloud_drift: esp_weather::CloudDrift::default(),
             clock: Clock::default(),

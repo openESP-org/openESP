@@ -8,6 +8,7 @@ anyhow = "1"
 encoding_rs = "0.8"
 esp-assets = { path = "../../crates/esp-assets" }
 esp-formats = { path = "../../crates/esp-formats" }
+esp-simconnect = { path = "../../crates/esp-simconnect" }
 uuid = "1"
 
 [dev-dependencies]

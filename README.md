@@ -33,6 +33,9 @@ exists today:
   cloud shadows. Clouds march at half resolution by default
   (`--cloud-resolution full|half|quarter`); high layers render as cirrus.
 - Navigation: airports, VOR, ILS and DME facilities, magnetic variation.
+- A SimConnect-compatible TCP server (`--simconnect-port`) for existing
+  add-on programs, covering data definitions, periodic requests, events
+  and system state. See `SIMCONNECT.md` for the exact subset.
 
 What is missing, in roughly the order it hurts:
 

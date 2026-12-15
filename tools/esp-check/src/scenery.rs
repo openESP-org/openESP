@@ -102,6 +102,26 @@ pub fn check_addon(report: &mut Report, package: &Path, fsx_root: Option<&Path>)
             addon.components.len()
         ),
     );
+    for launch_name in ["dll.xml", "exe.xml"] {
+        if let Ok(path) = esp_assets::resolve_path(&root, launch_name)
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            match esp_formats::launch::parse(&text) {
+                Ok(entries) => {
+                    for entry in entries {
+                        report.warning(
+                            "  ",
+                            &format!(
+                                "{launch_name} entry {:?} ({}) is not loaded or launched; external programs connect over SimConnect TCP",
+                                entry.name, entry.path
+                            ),
+                        );
+                    }
+                }
+                Err(error) => report.warning("  ", &format!("{launch_name}: {error}")),
+            }
+        }
+    }
     for component in &addon.components {
         let path = root.join(component.path.replace('\\', "/"));
         let state = if component.active {
@@ -160,10 +180,19 @@ pub fn check_addon(report: &mut Report, package: &Path, fsx_root: Option<&Path>)
                     ),
                 );
             }
-            "dll" | "exe" => report.warning(
-                "    ",
-                "native module components are not loaded in-process; external programs can connect over SimConnect TCP when it is enabled",
-            ),
+            "dll" | "exe" => {
+                report.warning(
+                    "    ",
+                    "native module components are not loaded in-process; external programs can connect over SimConnect TCP when it is enabled (--simconnect-port)",
+                );
+                report.line(
+                    "    ",
+                    &format!(
+                        "SimConnect server supports: {}",
+                        esp_simconnect::SUPPORTED.join(", ")
+                    ),
+                );
+            }
             other => report.warning(
                 "    ",
                 &format!("{other} components are not consumed by openESP yet"),
