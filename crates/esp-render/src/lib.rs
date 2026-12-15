@@ -7,6 +7,7 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
+mod autogen;
 pub mod camera;
 mod draw;
 mod effects;
@@ -18,6 +19,7 @@ mod placements;
 mod sky;
 mod tangent;
 mod vegetation;
+pub use autogen::{Autogen, AutogenInstance};
 pub use camera::Camera;
 use draw::make_draw;
 use material::{PipelineKey, texture_format};
@@ -114,6 +116,7 @@ pub struct Renderer {
     placement_statics: Vec<Draw>,
     placement_dynamics: Vec<placements::Dynamic>,
     effects: Option<effects::Effects>,
+    autogen: autogen::AutogenDraw,
     grass: grass::Grass,
     trees: vegetation::Trees,
     field: vegetation::GroundField,
@@ -183,6 +186,7 @@ pub struct Scene<'a> {
     pub placements: &'a Placements,
     pub photos: &'a [PhotoTile],
     pub terrain: Option<&'a TerrainMesh>,
+    pub autogen: &'a Autogen,
 }
 
 fn apron_mesh(aprons: &[Apron]) -> (Vec<Vertex>, Vec<u32>) {
@@ -338,6 +342,7 @@ impl Renderer {
             placements,
             photos,
             terrain,
+            autogen,
         } = scene;
         // Avoid initializing secondary GL drivers when using native GPU APIs.
         // Some Windows GL drivers can fail even when DX12 was selected for
@@ -500,6 +505,13 @@ impl Renderer {
             config.format,
             sample_count,
             vegetation::exclusions(runways, taxiways, aprons, false),
+        );
+        let autogen = autogen::AutogenDraw::new(
+            &device,
+            &camera_layout,
+            config.format,
+            sample_count,
+            autogen,
         );
         let trees = vegetation::Trees::new(
             &device,
@@ -1156,6 +1168,7 @@ impl Renderer {
             placement_dynamics,
             effects: None,
             grass,
+            autogen,
             trees,
             field,
             previous_camera: None,
@@ -1414,6 +1427,7 @@ impl Renderer {
             for draw in &self.placement_statics {
                 draw_one(&mut pass, draw);
             }
+            self.autogen.draw(&self.queue, &mut pass, camera.position);
             let height_above_ground =
                 camera.position.y - self.field.height_at(camera.position.x, camera.position.z);
             self.trees.draw(

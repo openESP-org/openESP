@@ -1,0 +1,162 @@
+struct Camera {
+    view_projection: mat4x4<f32>,
+    inverse_view_projection: mat4x4<f32>,
+    sun: vec4<f32>,
+    lighting: vec4<f32>,
+    clouds: array<vec4<f32>, 3>,
+    world: vec4<f32>,
+    previous_view_projection: mat4x4<f32>,
+    previous_world: vec4<f32>,
+    temporal: vec4<f32>,
+    moon: vec4<f32>,
+    rain: vec4<f32>,
+    ground: vec4<f32>,
+    spotlights: array<mat4x4<f32>, 8>,
+}
+struct AutogenUniform {
+    // Camera position in the local frame, unused w.
+    camera_position: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> camera: Camera;
+@group(1) @binding(0) var<uniform> autogen: AutogenUniform;
+
+struct Instance {
+    @location(2) centre: vec3<f32>,
+    @location(3) size: vec3<f32>,
+    @location(4) axis: vec2<f32>,
+    @location(5) colour: vec3<f32>,
+}
+
+fn rotate(axis: vec2<f32>, local: vec2<f32>) -> vec2<f32> {
+    // Local x along axis, local z across it.
+    let across = vec2(-axis.y, axis.x);
+    return axis * local.x + across * local.y;
+}
+
+fn shade(colour: vec3<f32>, normal: vec3<f32>, distance: f32, ray: vec3<f32>) -> vec3<f32> {
+    let daylight = smoothstep(-0.105, 0.087, camera.sun.y);
+    let diffuse = max(dot(normal, normalize(camera.sun.xyz)), 0.0);
+    var lit = colour * (0.34 + 0.85 * diffuse) * mix(0.06, 1.0, daylight);
+    if camera.moon.w > 0.01 {
+        let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
+        lit += colour * vec3(0.55, 0.65, 0.85) * camera.moon.w * night * 0.35;
+    }
+    if camera.lighting.y > 0.0 {
+        let fog = 1.0 - exp(-3.912 * distance / max(camera.lighting.y, 1.0));
+        lit = mix(lit, haze_colour(ray), fog);
+    }
+    return lit;
+}
+
+fn hash(p: vec2<f32>) -> f32 {
+    var q = fract(vec3(p.xyx) * 0.1031);
+    q += vec3(dot(q, q.yzx + vec3(33.33)));
+    return fract((q.x + q.y) * q.z);
+}
+
+struct BuildingOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) colour: vec3<f32>,
+    @location(2) local: vec3<f32>,
+    @location(3) size: vec3<f32>,
+    @location(4) distance: f32,
+    @location(5) ray: vec3<f32>,
+    @location(6) seed: f32,
+}
+
+@vertex fn vs_building(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    instance: Instance,
+) -> BuildingOutput {
+    let scaled = position * instance.size;
+    let ground = rotate(instance.axis, scaled.xz);
+    let world = instance.centre + vec3(ground.x, scaled.y, ground.y);
+    let local = world - autogen.camera_position.xyz;
+    let rotated_normal = rotate(instance.axis, normal.xz);
+    var out: BuildingOutput;
+    out.position = camera.view_projection * vec4(local, 1.0);
+    out.normal = vec3(rotated_normal.x, normal.y, rotated_normal.y);
+    out.colour = instance.colour;
+    out.local = position;
+    out.size = instance.size;
+    out.distance = length(local);
+    out.ray = normalize(local);
+    out.seed = hash(instance.centre.xz);
+    return out;
+}
+
+@fragment fn fs_building(input: BuildingOutput) -> @location(0) vec4<f32> {
+    let normal = normalize(input.normal);
+    var colour = input.colour;
+    if normal.y > 0.5 {
+        colour = mix(colour, vec3(0.12, 0.07, 0.05), 0.65);
+    } else {
+        // Window grid on the walls, a few lit after dark.
+        let along = select(input.local.z, input.local.x, abs(normal.x) < abs(normal.z))
+            * select(input.size.z, input.size.x, abs(normal.x) < abs(normal.z));
+        let cell = vec2(floor(along / 3.0), floor(input.local.y * input.size.y / 3.1));
+        let uv = vec2(fract(along / 3.0), fract(input.local.y * input.size.y / 3.1));
+        if uv.x > 0.25 && uv.x < 0.75 && uv.y > 0.3 && uv.y < 0.8
+            && input.distance < 2500.0 {
+            let lit = hash(cell + vec2(input.seed * 91.0, input.seed * 57.0));
+            let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
+            colour = mix(vec3(0.10, 0.13, 0.16),
+                vec3(1.0, 0.72, 0.38) * step(0.45, lit), night);
+            if night > 0.5 && lit > 0.45 {
+                return vec4(precipitation(colour, input.position.xy), 1.0);
+            }
+        }
+    }
+    let lit = shade(colour, normal, input.distance, input.ray);
+    return vec4(precipitation(lit, input.position.xy), 1.0);
+}
+
+struct TreeOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) kind: f32,
+    @location(2) colour: vec3<f32>,
+    @location(3) distance: f32,
+    @location(4) ray: vec3<f32>,
+    @location(5) seed: f32,
+}
+
+@vertex fn vs_tree(
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    instance: Instance,
+) -> TreeOutput {
+    let scaled = vec3(position.x * instance.size.x, position.y * instance.size.y,
+        position.z * instance.size.z);
+    let ground = rotate(instance.axis, scaled.xz);
+    let world = instance.centre + vec3(ground.x, scaled.y, ground.y);
+    let local = world - autogen.camera_position.xyz;
+    var out: TreeOutput;
+    out.position = camera.view_projection * vec4(local, 1.0);
+    out.uv = uv;
+    out.kind = position.y;
+    out.colour = instance.colour;
+    out.distance = length(local);
+    out.ray = normalize(local);
+    out.seed = hash(instance.centre.xz);
+    return out;
+}
+
+@fragment fn fs_tree(input: TreeOutput) -> @location(0) vec4<f32> {
+    let fade = 1.0 - smoothstep(4000.0, 6000.0, input.distance);
+    if fade <= 0.01 { discard; }
+    var colour: vec3<f32>;
+    if input.uv.y < 0.0 {
+        colour = vec3(0.16, 0.11, 0.07);
+    } else {
+        let p = vec2(input.uv.x, (input.uv.y - 0.52) * 1.75);
+        let noise = hash(floor(vec2(input.uv.x * 13.0, input.uv.y * 20.0))
+            + vec2(input.seed * 37.0, input.seed * 11.0));
+        if length(p) + (noise - 0.5) * 0.30 > 1.0 { discard; }
+        colour = input.colour * (0.7 + 0.6 * input.uv.y) * (0.75 + 0.5 * noise) * 1.6;
+    }
+    let lit = shade(colour, vec3(0.0, 1.0, 0.0), input.distance, input.ray);
+    return vec4(precipitation(lit, input.position.xy), fade);
+}
