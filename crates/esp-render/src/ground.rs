@@ -1006,4 +1006,337 @@ mod tests {
             image::save_buffer(path, &pixels, 64, 64, image::ColorType::Rgba8).unwrap();
         });
     }
+
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn wet_ground_water_glint_and_splashes_offscreen() {
+        let (device, queue) = pollster::block_on(async {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::PRIMARY,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .unwrap();
+            eprintln!("offscreen adapter: {:?}", adapter.get_info().name);
+            adapter
+                .request_device(&wgpu::DeviceDescriptor::default())
+                .await
+                .unwrap()
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(crate::AIRCRAFT_SHADER.into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let white = crate::upload_texture(
+            &device,
+            &queue,
+            &esp_assets::texture::Texture::rgba(1, 1, vec![255; 4], false),
+        )
+        .unwrap()
+        .create_view(&Default::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 256,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256 * 256 * 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        // Ground plane below and ahead of the camera, sun low ahead:
+        // the geometry where wet pavement and water glint.
+        let render = |mode: f32,
+                      tangent: [f32; 4],
+                      sun: [f32; 3],
+                      wet: f32,
+                      rain: f32,
+                      above_clouds: bool| {
+            let camera = crate::Camera::looking_at(
+                glam::DVec3::new(0.0, 10.0, 0.0),
+                glam::DVec3::new(0.0, 0.0, 100.0),
+            );
+            let matrix = camera.view_projection(1.0);
+            let uniform = crate::sky::CameraUniform {
+                view_projection: matrix.to_cols_array_2d(),
+                inverse_view_projection: matrix.inverse().to_cols_array_2d(),
+                sun: [
+                    sun[0],
+                    sun[1],
+                    sun[2],
+                    if above_clouds { 5000.0 } else { 10.0 },
+                ],
+                lighting: [0.0, 100_000.0, rain, 0.0],
+                // Above a cloud base the screen rain overlay is
+                // suppressed, which isolates ground splashes.
+                clouds: if above_clouds {
+                    [[660.0, 1400.0, 0.01, 0.0], [0.0; 4], [0.0; 4]]
+                } else {
+                    [[0.0; 4]; 3]
+                },
+                world: [0.0, 0.0, 3.7, 0.0],
+                previous_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
+                previous_world: [0.0; 4],
+                temporal: [0.0; 4],
+                moon: [0.0; 4],
+                rain: [0.0, -9.0, 0.0, wet],
+                ground: [0.0, 0.0, 10.0, 5.0],
+                spotlights: [[[0.0; 4]; 4]; 8],
+            };
+            let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::bytes_of(&uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let camera_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buffer.as_entire_binding(),
+                }],
+            });
+            let corners = [(-200.0, 2.0), (200.0, 2.0), (200.0, 400.0), (-200.0, 400.0)];
+            let vertices: Vec<Vertex> = corners
+                .iter()
+                .map(|(x, z)| Vertex {
+                    position: [*x, -10.0, *z],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [*x, *z],
+                    tangent,
+                })
+                .collect();
+            let draw = make_draw(
+                &device,
+                &pipeline.get_bind_group_layout(1),
+                &sampler,
+                &white,
+                DrawData {
+                    vertices: &vertices,
+                    indices: &[0, 1, 2, 0, 2, 3],
+                    transform: Mat4::IDENTITY,
+                    uniform: DrawUniform {
+                        model: Mat4::IDENTITY.to_cols_array_2d(),
+                        normal: Mat4::IDENTITY.to_cols_array_2d(),
+                        diffuse: [0.25, 0.25, 0.25, 1.0],
+                        settings: [0.0, mode, 0.0, 0.0],
+                        pbr: [0.0; 4],
+                        normal_settings: [0.0; 4],
+                    },
+                    blended: false,
+                    node: None,
+                    pipeline: 0,
+                    metallic_map: None,
+                    normal_map: None,
+                    emissive_map: None,
+                },
+            );
+            let dummy = |format| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: None,
+                        size: wgpu::Extent3d {
+                            width: 1,
+                            height: 1,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            };
+            let cloud_colour = dummy(wgpu::TextureFormat::Rgba16Float);
+            let cloud_distance = dummy(wgpu::TextureFormat::R16Float);
+            let cloud_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(2),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&cloud_colour),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&cloud_distance),
+                    },
+                ],
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let view = target.create_view(&Default::default());
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &camera_bind, &[]);
+                pass.set_bind_group(1, &draw.bind, &[]);
+                pass.set_bind_group(2, &cloud_bind, &[]);
+                pass.set_vertex_buffer(0, draw.vertices.slice(..));
+                pass.set_index_buffer(draw.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..draw.count, 0, 0..1);
+            }
+            encoder.copy_texture_to_buffer(
+                target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &output,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256 * 4),
+                        rows_per_image: Some(256),
+                    },
+                },
+                target.size(),
+            );
+            queue.submit([encoder.finish()]);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            output
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = sender.send(result);
+                });
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            receiver.recv().unwrap().unwrap();
+            let image = output.slice(..).get_mapped_range().unwrap().to_vec();
+            output.unmap();
+            image
+        };
+        let luminance = |image: &[u8]| {
+            image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0)
+                .sum::<f64>()
+                / (image.len() / 4) as f64
+        };
+        let bright = |image: &[u8]| {
+            image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] > 170 && p[1] > 170)
+                .count()
+        };
+        let sun_ahead = [0.0, 0.30, 0.95];
+        let sun_behind = [0.0, 0.30, -0.95];
+        let dry = render(2.0, [0.0; 4], sun_ahead, 0.0, 0.0, false);
+        let wet = render(2.0, [0.0; 4], sun_ahead, 1.0, 0.0, false);
+        let water_tangent = [0.07, 0.17, 0.23, 1.0];
+        let water_ahead = render(3.0, water_tangent, sun_ahead, 0.0, 0.0, false);
+        let water_behind = render(3.0, water_tangent, sun_behind, 0.0, 0.0, false);
+        // Splashes isolated: same wet pavement, rain on and off,
+        // with the screen overlay suppressed above cloud base.
+        let splash_off = render(2.0, [0.0; 4], sun_ahead, 1.0, 0.0, true);
+        let splash_on = render(2.0, [0.0; 4], sun_ahead, 1.0, 1.0, true);
+        let splash_changed = splash_off
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(splash_on.as_chunks::<4>().0.iter())
+            .skip(256 * 170)
+            .filter(|(a, b)| a[..3].iter().zip(&b[..3]).any(|(a, b)| a.abs_diff(*b) > 6))
+            .count();
+        eprintln!(
+            "pavement luminance dry {:.1} wet {:.1} (bright px {} -> {}); water glint bright px ahead {} behind {}; splash changed px {}",
+            luminance(&dry),
+            luminance(&wet),
+            bright(&dry),
+            bright(&wet),
+            bright(&water_ahead),
+            bright(&water_behind),
+            splash_changed
+        );
+        image::save_buffer(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/wet-pavement-headless.png"),
+            &wet,
+            256,
+            256,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+        image::save_buffer(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/water-glint-headless.png"),
+            &water_ahead,
+            256,
+            256,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+        assert!(
+            bright(&wet) > bright(&dry) + 200,
+            "wet pavement does not shine toward the sun"
+        );
+        assert!(
+            bright(&water_ahead) > bright(&water_behind) + 200,
+            "water has no sun glint"
+        );
+        assert!(
+            splash_changed > 100,
+            "rain splashes missing: {splash_changed}"
+        );
+    }
 }
