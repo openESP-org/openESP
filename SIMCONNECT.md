@@ -155,7 +155,10 @@ naming the send id, never silence or a faked success.
   and assigns no id. There are no state-only objects: an
   object exists only once its model is in the renderer.
   Loading happens on the frame thread, so a create can hitch
-  one frame. NonATC and simulated objects start under the
+  one frame. Container titles are scanned on the first
+  create and loaded models are cached by title, so repeat
+  creates of the same title are cheap; containers installed
+  after the first create need a restart. NonATC and simulated objects start under the
   caller's control at the init position (altitude in feet,
   pitch nose-down positive, bank left positive, as the
   PLANE PITCH/BANK variables read). Parked aircraft sit on
