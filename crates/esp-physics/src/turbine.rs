@@ -360,3 +360,101 @@ fn validate_air(air: &Atmosphere, speed: f64) -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grid(corner: f64, rows: [f64; 2], columns: [f64; 2], values: [[f64; 2]; 2]) -> Grid {
+        Grid::from_values(
+            3,
+            3,
+            &[
+                corner,
+                columns[0],
+                columns[1],
+                rows[0],
+                values[0][0],
+                values[0][1],
+                rows[1],
+                values[1][0],
+                values[1][1],
+            ],
+        )
+        .unwrap()
+    }
+
+    fn synthetic() -> Turbines {
+        Turbines::new(TurbineParameters {
+            n1: grid(0.0, [0.0, 100.0], [0.0, 1.0], [[0.0, 0.0], [60.0, 60.0]]),
+            low_n2: grid(0.0, [0.0, 1.0], [0.5, 2.0], [[60.0, 60.0], [100.0, 100.0]]),
+            high_n2: grid(1.0, [0.0, 1.0], [0.5, 2.0], [[60.0, 60.0], [100.0, 100.0]]),
+            spool: Curve::from_values(&[(0.0, 0.0), (1.0, 100.0)]).unwrap(),
+            thrust: grid(0.0, [0.0, 60.0], [0.0, 1.0], [[0.0, 0.0], [0.2, 0.2]]),
+            airflow: grid(0.0, [0.0, 60.0], [0.0, 1.0], [[0.0, 0.0], [10.0, 10.0]]),
+            static_thrust: 27_000.0 * POUND_FORCE,
+            inlet_area: 29.3,
+            thrust_scalar: 1.0,
+            fuel_scalar: 1.086,
+            consumption: 0.5,
+            gain: 0.00247,
+            throttle_lower_limit: -0.25,
+            reverse_scalar: 1.0,
+            engines: vec![TurbineEngine {
+                index: 1,
+                position: DVec3::ZERO,
+                direction: DVec3::X,
+            }],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn cold_start_spools_on_starter_then_lights_and_idles() {
+        let air = Atmosphere {
+            temperature: 288.15,
+            pressure: 101_325.0,
+            density: 1.225,
+            sound_speed: 340.3,
+        };
+        let mut engines = synthetic();
+        let command = |starter, fuel_valve, ignition| Command {
+            throttle: 0.0,
+            fuel_valve,
+            starter,
+            ignition,
+        };
+        let step = |engines: &mut Turbines, command: Command, seconds: f64| {
+            for _ in 0..(seconds * 60.0) as usize {
+                engines
+                    .advance(1.0 / 60.0, &air, 0.0, &[command], true)
+                    .unwrap();
+            }
+            engines.output(0, &air, 0.0).unwrap()
+        };
+        // Cold and dark: no spool, no combustion.
+        let cold = step(&mut engines, command(false, false, false), 2.0);
+        assert_eq!(cold.n2, 0.0);
+        assert!(!cold.combustion);
+        // Starter alone spools N2 toward 25 percent without lighting,
+        // even with the fuel valve open, until ignition is on.
+        let cranking = step(&mut engines, command(true, true, false), 30.0);
+        assert!(cranking.n2 >= 19.4, "n2 {}", cranking.n2);
+        assert!(cranking.n1 > 0.0, "n1 {}", cranking.n1);
+        assert!(!cranking.combustion);
+        // Ignition at cranking speed lights it; it then spools past
+        // starter speed to idle and keeps running starter-off, burning
+        // fuel at the default consumption.
+        let lit = step(&mut engines, command(true, true, true), 5.0);
+        assert!(lit.combustion);
+        let idle = step(&mut engines, command(false, true, false), 30.0);
+        assert!(idle.combustion);
+        assert!(idle.n2 > 50.0, "idle n2 {}", idle.n2);
+        assert!(idle.n1 > 25.0, "idle n1 {}", idle.n1);
+        assert!(idle.gross_thrust > 0.0);
+        assert!(idle.fuel_kilograms_per_second > 0.0);
+        // Closing the fuel valve flames it out.
+        let out = step(&mut engines, command(false, false, false), 1.0);
+        assert!(!out.combustion);
+    }
+}

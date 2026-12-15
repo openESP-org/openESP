@@ -123,6 +123,22 @@ mod tests {
     }
 
     #[test]
+    fn reads_airbus_style_tanks_with_nonzero_total() {
+        // Project Airbus A320 [fuel] section shape: centre, main and
+        // aux tanks, jet fuel. This used to report 0 gallons in the
+        // sim because the CLI fuel default was 0 percent, not because
+        // these keys failed to parse.
+        let config = Config::parse(
+            "[fuel]\nCenter1=4.15,0,-4,2179.6,5\nCenter2=12,0,-4,790,2\nLeftMain=3.31,-19.6,1.4,1829.6,3.45\nLeftAux=-4.8,-36.4,2.2,232.5,2\nRightMain=3.31,19.6,1.4,1829.6,3.45\nRightAux=-4.8,36.4,2.2,232.5,2\nfuel_type=2\nnumber_of_tank_selectors=2",
+        )
+        .unwrap();
+        let tanks = tanks(&config).unwrap();
+        assert_eq!(tanks.len(), 6);
+        let usable: f64 = tanks.iter().map(|tank| tank.capacity_gallons).sum();
+        assert!((usable - 7093.8).abs() < 1e-9, "{usable}");
+    }
+
+    #[test]
     fn rejects_ambiguous_and_invalid_loading_data() {
         for text in [
             "[weight_and_balance]\nstation_load.1=1,0,0,0\nstation_load.01=1,0,0,0",
