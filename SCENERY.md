@@ -55,8 +55,8 @@ runways or helipads in priority order is selected. If the requested
 airport is in none of the discovered folders, startup fails rather than
 falling back to the stock airport of the same name. Placed-object and
 library BGLs from every discovered folder are handed to the object loader
-lowest priority first, so a model GUID in a higher folder replaces the
-same GUID below it.
+as priority layers, lowest first, so a model GUID in a higher folder
+replaces the same GUID below it.
 
 `scenery.cfg` areas: inactive areas are skipped. Remote areas are
 reported and skipped. Absolute `Local` paths are used as-is. Relative
@@ -73,11 +73,19 @@ Add-on packages: only active `Scenery` components load; other categories
 resolve relative to the `add-on.xml` folder unless absolute. A missing
 component folder is reported and skipped.
 
-What does not merge yet: airport surfaces come only from the winning
-folder, lower definitions of the same airport are not combined.
-Exclusion and delete records are not applied, so placements a higher area
-was meant to remove can still appear, and the same placement in two areas
-loads twice. There is no geographic culling either: every discovered
-folder is scanned and its object BGLs are loaded, so pointing
-`--scenery-cfg` at a full stock installation is heavy. It is meant for
-add-on sets until a persistent scenery index exists.
+Definitions of the selected airport merge across folders: parts a higher
+folder does not delete (runways, helipads, aprons, taxiways) are combined
+from lower folders, and `DeleteAirport` records remove the parts they name
+from lower folders only. Exclusion rectangles likewise remove placed
+library objects from lower-priority folders; objects in the same folder as
+the exclusion stay. The same placement in two folders still loads twice
+unless a higher folder excludes it.
+
+Loading is culled geographically. Folder scans read BGL headers first and
+only parse airport sections; placement and exclusion files whose header
+bounds are all more than 50 km from the selected airport are dropped
+without parsing, as are individual placements beyond 50 km. Library files
+are kept, but only models a retained placement references are decoded.
+Pointing `--scenery-cfg` at a full stock installation still scans every
+area folder and parses its airport files, so it remains heavy until a
+persistent scenery index exists.

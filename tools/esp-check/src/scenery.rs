@@ -161,6 +161,7 @@ fn check_bgl(report: &mut Report, path: &Path) -> (BTreeSet<uuid::Uuid>, BTreeSe
         ),
     );
     check_airports(report, path, &bgl);
+    check_exclusions(report, path, &bgl);
     check_placed(report, path, &bgl, &mut placed_guids);
     check_library(report, path, &bgl, &mut defined);
     (defined, placed_guids)
@@ -209,6 +210,19 @@ fn check_airports(report: &mut Report, path: &Path, bgl: &Bgl<'_>) {
         Err(error) => report.failure(
             "    ",
             &format!("decoding airports in {}: {error}", path.display()),
+        ),
+    }
+}
+
+fn check_exclusions(report: &mut Report, path: &Path, bgl: &Bgl<'_>) {
+    match bgl.exclusions() {
+        Ok(exclusions) => report.line(
+            "    ",
+            &format!("exclusion rectangles: {}", exclusions.len()),
+        ),
+        Err(error) => report.failure(
+            "    ",
+            &format!("decoding exclusions in {}: {error}", path.display()),
         ),
     }
 }
