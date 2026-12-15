@@ -5,8 +5,8 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(group(clap::ArgGroup::new("flight_start").args(["airspeed", "runway", "parking"]).multiple(true)))]
 pub(crate) struct Arguments {
-    #[arg(long)]
-    pub(crate) aircraft: PathBuf,
+    #[arg(long, help = "Aircraft folder; omit to open the launcher menu")]
+    pub(crate) aircraft: Option<PathBuf>,
     #[arg(long)]
     pub(crate) fsx_root: Option<PathBuf>,
     #[arg(

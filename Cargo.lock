@@ -2203,6 +2203,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 name = "openesp"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "clap",
  "encoding_rs",
@@ -2217,9 +2218,11 @@ dependencies = [
  "esp-sim",
  "esp-terrain",
  "esp-weather",
+ "fontdb",
  "gilrs",
  "glam 0.30.10",
  "image",
+ "imageproc",
  "pollster",
  "tempfile",
  "winit",
