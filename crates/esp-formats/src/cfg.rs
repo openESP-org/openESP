@@ -12,6 +12,7 @@ pub mod lights;
 pub mod loading;
 pub mod model;
 pub mod panel;
+pub mod scenery;
 pub mod sound;
 pub mod texture;
 
