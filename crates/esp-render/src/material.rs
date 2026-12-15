@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use esp_assets::texture;
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::PathBuf};
 
 /// Encoding consumed by the material shader: mode, user control, and UV flip.
 pub(super) fn emissive_mode(flags: u32, flags2: u32, pbr: bool, flipped: bool) -> f32 {
@@ -29,23 +29,19 @@ pub(super) fn emissive_mode(flags: u32, flags2: u32, pbr: bool, flipped: bool) -
 pub(super) fn linear_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    aircraft: &esp_assets::Aircraft,
-    root: Option<&Path>,
+    roots: &[PathBuf],
     compressed: bool,
     cache: &mut HashMap<String, (wgpu::TextureView, bool, bool, bool)>,
     name: Option<&str>,
 ) -> Result<Option<(wgpu::TextureView, bool, bool, bool)>> {
-    texture(
-        device, queue, aircraft, root, compressed, cache, name, false,
-    )
+    texture(device, queue, roots, compressed, cache, name, false)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    aircraft: &esp_assets::Aircraft,
-    root: Option<&Path>,
+    roots: &[PathBuf],
     compressed: bool,
     cache: &mut HashMap<String, (wgpu::TextureView, bool, bool, bool)>,
     name: Option<&str>,
@@ -54,18 +50,20 @@ pub(super) fn texture(
     let Some(name) = name else { return Ok(None) };
     let key = format!(
         "{srgb}|{}|{name}",
-        root.map_or_else(String::new, |p| p.to_string_lossy().into_owned())
+        roots
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("|")
     );
     if let Some((view, flip, alpha, signed)) = cache.get(&key) {
         return Ok(Some((view.clone(), *flip, *alpha, *signed)));
     }
-    let resolved = if let Some(root) = root {
-        esp_assets::resolve_texture(root, name).map(Some)
-    } else {
-        aircraft.texture_path(name)
-    };
+    let resolved = roots
+        .iter()
+        .find_map(|root| esp_assets::resolve_texture(root, name).ok());
     match resolved {
-        Ok(Some(path)) => {
+        Some(path) => {
             let image = texture::Texture::load(&path, compressed)?;
             let flip = image.flip_v;
             let alpha = image.normal_x_in_alpha;
@@ -75,9 +73,8 @@ pub(super) fn texture(
             cache.insert(key, (view.clone(), flip, alpha, signed));
             Ok(Some((view, flip, alpha, signed)))
         }
-        Ok(None) => Ok(None),
-        Err(error) => {
-            eprintln!("material data texture: {error}");
+        None => {
+            eprintln!("missing material data texture {name}");
             Ok(None)
         }
     }
