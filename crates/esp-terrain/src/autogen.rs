@@ -45,13 +45,14 @@ pub struct Placed {
 }
 
 const MAX_TREES_PER_FILE: usize = 20_000;
+// Linear-space wall colours.
 const WALLS: [[f32; 3]; 6] = [
-    [0.62, 0.55, 0.47],
-    [0.55, 0.38, 0.30],
-    [0.70, 0.64, 0.55],
-    [0.48, 0.47, 0.46],
-    [0.66, 0.52, 0.38],
-    [0.58, 0.58, 0.54],
+    [0.35, 0.27, 0.20],
+    [0.27, 0.13, 0.08],
+    [0.45, 0.38, 0.27],
+    [0.20, 0.20, 0.19],
+    [0.40, 0.24, 0.13],
+    [0.30, 0.30, 0.26],
 ];
 
 fn hash(x: f64, z: f64, salt: u64) -> f64 {
@@ -232,7 +233,7 @@ pub fn place(
         None => Some(11.0),
     };
     if let Some(spacing) = spacing {
-        let mut scatter = |placed: &mut Placed, east: f64, north: f64| {
+        let scatter = |placed: &mut Placed, east: f64, north: f64| {
             if !near(east, north) {
                 return;
             }
@@ -258,7 +259,7 @@ pub fn place(
                     let angle = hash(east, north, 8) * std::f64::consts::PI;
                     [angle.sin() as f32, angle.cos() as f32]
                 },
-                colour: [0.10 * shade, 0.22 * shade, 0.07 * shade],
+                colour: [0.03 * shade, 0.09 * shade, 0.02 * shade],
             });
         };
         for rect in &annotation.vegetation_rects {
