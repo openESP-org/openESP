@@ -12,6 +12,7 @@ mod draw;
 mod effects;
 mod ground;
 mod material;
+mod overlay;
 mod sky;
 mod tangent;
 pub use camera::Camera;
@@ -31,6 +32,7 @@ const SKY_SHADER: &str = concat!(
     "\n",
     include_str!("precipitation.wgsl")
 );
+pub use overlay::Overlay;
 pub use sky::{CloudLayer, Weather};
 
 #[repr(C)]
