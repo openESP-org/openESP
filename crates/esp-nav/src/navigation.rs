@@ -166,7 +166,7 @@ pub fn publish_acceleration(
     ] {
         variables.set_number(name, "meters per second squared", value);
     }
-    variables.set_number("G FORCE", "gforce", -specific_force.z);
+    variables.set_number("G FORCE", "gforce", -specific_force.z / 9.80665);
     Ok(())
 }
 
