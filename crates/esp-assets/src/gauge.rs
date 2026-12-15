@@ -26,12 +26,96 @@ pub struct PanelImage {
     pub image: RgbaImage,
     pub omitted_gauges: usize,
     pub omitted_elements: usize,
+    /// DLL gauges that were found but not executed, named gauges missing
+    /// from a found DLL, and DLL files that could not be inspected. These
+    /// are also counted in omitted_gauges; the list says which and why.
+    pub dll_gauges: Vec<DllGaugeReport>,
     pub mouse_areas: Vec<PanelMouseArea>,
     gauges: Vec<Canvas>,
     conditions: Vec<Condition>,
     updates: Vec<Update>,
     motion_elapsed: f64,
     background: Rgba<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DllGaugeReport {
+    pub reference: String,
+    pub module_file: String,
+    pub architecture: Option<esp_formats::pe::Architecture>,
+    pub outcome: DllGaugeOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DllGaugeOutcome {
+    /// The gauge exists in the DLL. It is known, not run: no DLL code is
+    /// executed and no bitmap background is drawn for it.
+    PresentNotExecuted {
+        header: esp_formats::gau::GaugeHeader,
+        bitmap_count: Option<usize>,
+    },
+    GaugeMissing {
+        available: Vec<String>,
+    },
+    Unreadable {
+        error: String,
+    },
+}
+
+fn dll_gauge_report(panel: &Panel, reference: &str) -> Option<DllGaugeReport> {
+    match panel.inspect_dll_gauge(reference) {
+        Ok(None) => None,
+        Ok(Some(dll)) => {
+            let module_file = dll
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let outcome = match dll.gauge {
+                Some(header) => {
+                    eprintln!(
+                        "dll gauge {reference}: present in {module_file} ({:?}), not executed",
+                        dll.module.architecture
+                    );
+                    DllGaugeOutcome::PresentNotExecuted {
+                        header,
+                        bitmap_count: dll.bitmap_count,
+                    }
+                }
+                None => {
+                    eprintln!(
+                        "dll gauge {reference}: not in {module_file} ({} gauges)",
+                        dll.module.gauges.len()
+                    );
+                    DllGaugeOutcome::GaugeMissing {
+                        available: dll
+                            .module
+                            .gauges
+                            .iter()
+                            .map(|gauge| gauge.name.clone())
+                            .collect(),
+                    }
+                }
+            };
+            Some(DllGaugeReport {
+                reference: reference.to_owned(),
+                module_file,
+                architecture: Some(dll.module.architecture),
+                outcome,
+            })
+        }
+        Err(error) => {
+            eprintln!("dll gauge {reference}: {error:#}");
+            Some(DllGaugeReport {
+                reference: reference.to_owned(),
+                module_file: String::new(),
+                architecture: None,
+                outcome: DllGaugeOutcome::Unreadable {
+                    error: format!("{error:#}"),
+                },
+            })
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,7 +550,7 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
             let mut omitted_elements = 0;
             let Some(xml) = panel.read_xml_gauge(gauge.reference, 8 * 1024 * 1024)? else {
                 let Some(instrument) = fallback::Instrument::new(gauge.reference) else {
-                    return Ok(None);
+                    return Ok((None, dll_gauge_report(panel, gauge.reference)));
                 };
                 let (native_width, native_height) = instrument.size();
                 let target_width = dimension(gauge.width.unwrap_or(f64::from(native_width)) * f64::from(width) / dimensions.width)?;
@@ -544,7 +628,7 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                         });
                     }
                 }
-                return Ok(Some((
+                return Ok((Some((
                     Canvas {
                         size: (native_width, native_height),
                         target: (target_width, target_height),
@@ -560,7 +644,7 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                     omitted_elements,
                     raw_areas,
                     Vec::new(),
-                )));
+                )), None));
             };
             let text = std::str::from_utf8(&xml)?;
             let document = Gauge::parse(text)?;
@@ -622,7 +706,7 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                 }
             };
             let Some([w, h]) = size else {
-                return Ok(None);
+                return Ok((None, None));
             };
             if w == 0 || h == 0 || w > 8192 || h > 8192 {
                 anyhow::bail!("invalid gauge size {w}x{h}");
@@ -863,13 +947,16 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
             };
             let mut raw_areas = Vec::new();
             collect_mouse_areas(document.root(), 0.0, 0.0, &mut raw_areas)?;
-            Ok(Some((
-                canvas,
-                conditions,
-                omitted_elements,
-                raw_areas,
-                updates,
-            )))
+            Ok((
+                Some((
+                    canvas,
+                    conditions,
+                    omitted_elements,
+                    raw_areas,
+                    updates,
+                )),
+                None,
+            ))
         })
         .collect();
     let mut gauges = Vec::new();
@@ -878,9 +965,14 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
     let mut updates = Vec::new();
     let mut omitted_gauges = 0;
     let mut omitted_elements = 0;
+    let mut dll_gauges = Vec::new();
     for loaded in loaded {
+        let (loaded, dll_report) = loaded?;
+        if let Some(report) = dll_report {
+            dll_gauges.push(report);
+        }
         let Some((mut canvas, mut gauge_conditions, omitted, raw_areas, mut gauge_updates)) =
-            loaded?
+            loaded
         else {
             omitted_gauges += 1;
             continue;
@@ -931,6 +1023,7 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
         image: output,
         omitted_gauges,
         omitted_elements,
+        dll_gauges,
         mouse_areas,
         gauges,
         conditions,
@@ -1188,6 +1281,56 @@ mod tests {
         host.visible = 0.0;
         assert!(image.update(&mut host));
         assert!(image.image.pixels().all(|p| p.0 == [2, 3, 4, 255]));
+    }
+
+    #[test]
+    fn reports_dll_gauges_distinctly_from_missing_gauges() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("panel");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("panel.cfg"),
+            "[VCockpit01]\nsize_mm=100,100\npixel_size=100,100\ntexture=$panel\ngauge00=Example!Attitude,0,0,50,50\ngauge01=Example!Missing,50,0,50,50\ngauge02=Absent!Gauge,0,50,50,50\ngauge03=Broken!Gauge,50,50,50,50",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("Example.gau"),
+            crate::panel::dll_fixture::build(false, &["Attitude", "Clock"]),
+        )
+        .unwrap();
+        std::fs::write(directory.join("Broken.gau"), b"not a dll").unwrap();
+        let panel = Panel::load(root.path(), None).unwrap().unwrap();
+        let image = load_panel(&panel, "$panel").unwrap().unwrap();
+        assert_eq!(image.omitted_gauges, 4);
+        assert_eq!(image.dll_gauges.len(), 3);
+        let present = &image.dll_gauges[0];
+        assert_eq!(present.reference, "Example!Attitude");
+        assert_eq!(present.module_file, "Example.gau");
+        assert_eq!(
+            present.architecture,
+            Some(esp_formats::pe::Architecture::X86)
+        );
+        match &present.outcome {
+            DllGaugeOutcome::PresentNotExecuted {
+                header,
+                bitmap_count,
+            } => {
+                assert_eq!(header.name, "Attitude");
+                assert_eq!(header.size_x_mm, 80);
+                assert_eq!(*bitmap_count, Some(0));
+            }
+            outcome => panic!("unexpected outcome {outcome:?}"),
+        }
+        match &image.dll_gauges[1].outcome {
+            DllGaugeOutcome::GaugeMissing { available } => {
+                assert_eq!(available, &["Attitude", "Clock"]);
+            }
+            outcome => panic!("unexpected outcome {outcome:?}"),
+        }
+        assert!(matches!(
+            image.dll_gauges[2].outcome,
+            DllGaugeOutcome::Unreadable { .. }
+        ));
     }
 
     struct TestHost(f64);
@@ -2233,6 +2376,7 @@ mod tests {
             image: RgbaImage::new(8, 8),
             omitted_gauges: 0,
             omitted_elements: 0,
+            dll_gauges: Vec::new(),
             mouse_areas: raw
                 .into_iter()
                 .map(|raw| PanelMouseArea {
@@ -2328,7 +2472,7 @@ mod tests {
         }
         let panel = PanelImage {
             image: RgbaImage::new(8, 8),
-            omitted_gauges: 0, omitted_elements: 0,
+            omitted_gauges: 0, omitted_elements: 0, dll_gauges: Vec::new(),
             mouse_areas: vec![PanelMouseArea {
                 x: 1.0, y: 1.0, w: 2.0, h: 2.0,
                 script: Program::compile("(M:Event) 'LeftSingle' scmp 0 == if{ 1 (>L:PRESSED) } (M:Event) 'LeftRelease' scmp 0 == if{ 0 (>L:PRESSED) } (M:Event) 'WheelUp' scmp 0 == if{ 1 (>L:WHEEL) } (M:Event) 'WheelDown' scmp 0 == if{ -1 (>L:WHEEL) }").unwrap(),
@@ -2391,6 +2535,7 @@ mod tests {
             image: RgbaImage::new(2, 2),
             omitted_gauges: 0,
             omitted_elements: 0,
+            dll_gauges: Vec::new(),
             mouse_areas: raw
                 .into_iter()
                 .map(|area| PanelMouseArea {
@@ -2441,6 +2586,7 @@ mod tests {
             image: RgbaImage::new(2, 2),
             omitted_gauges: 0,
             omitted_elements: 0,
+            dll_gauges: Vec::new(),
             mouse_areas: raw
                 .into_iter()
                 .map(|area| PanelMouseArea {
@@ -2622,6 +2768,7 @@ mod tests {
             image: RgbaImage::new(1, 1),
             omitted_gauges: 0,
             omitted_elements: 0,
+            dll_gauges: Vec::new(),
             mouse_areas: vec![],
             gauges: vec![],
             conditions: vec![],
