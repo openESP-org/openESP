@@ -1352,5 +1352,44 @@ mod tests {
             splash_changed > 100,
             "rain splashes missing: {splash_changed}"
         );
+        // Procedural ground detail: the same plane in terrain
+        // mode must carry far more near-ground texture gradient
+        // than in plain mode, at a similar mean luminance.
+        let gradient = |image: &[u8]| {
+            let mut total = 0.0;
+            let mut count = 0usize;
+            for row in 170..255 {
+                for col in 0..240 {
+                    let at = |c: usize| {
+                        let p = &image[(row * 256 + c) * 4..][..3];
+                        (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0
+                    };
+                    total += (at(col + 16) - at(col)).abs();
+                    count += 1;
+                }
+            }
+            total / count as f64
+        };
+        let plain = render(0.0, [0.0; 4], sun_behind, 0.0, 0.0, false);
+        let detailed = render(3.0, [0.16, 0.26, 0.13, 1.0], sun_behind, 0.0, 0.0, false);
+        let (plain_gradient, detail_gradient) = (gradient(&plain), gradient(&detailed));
+        eprintln!(
+            "ground detail gradient plain {plain_gradient:.3} terrain {detail_gradient:.3}; luminance plain {:.1} terrain {:.1}",
+            luminance(&plain),
+            luminance(&detailed)
+        );
+        image::save_buffer(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/ground-detail-headless.png"),
+            &detailed,
+            256,
+            256,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+        assert!(
+            detail_gradient > plain_gradient * 2.0 && detail_gradient > 0.8,
+            "ground detail gradient {detail_gradient} vs plain {plain_gradient}"
+        );
     }
 }
