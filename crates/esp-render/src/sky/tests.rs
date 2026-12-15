@@ -777,3 +777,80 @@ fn high_cloud_layer_is_thin_and_streaked_offscreen() {
     );
     assert!(dy > dx * 1.15, "high layer not streaked: dx {dx} dy {dy}");
 }
+
+#[test]
+fn layer_thickness_towers_only_for_scattered_low_layers() {
+    // FEW, SCT and BKN low layers get the full cumulus slab.
+    for coverage in [0.19, 0.44, 0.75] {
+        assert_eq!(layer_thickness(660.0, coverage), 1400.0);
+    }
+    assert_eq!(layer_thickness(660.0, 1.0), 650.0);
+    assert_eq!(layer_thickness(8000.0, 0.44), 600.0);
+    let near_overcast = layer_thickness(660.0, 0.9);
+    assert!((650.0..1400.0).contains(&near_overcast));
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn cumulus_towers_vary_in_height_offscreen() {
+    let mut offscreen = Offscreen::new(512, 256);
+    offscreen.set_divisor(2);
+    // Camera below the base looking up through the layer, so tower
+    // tops and the gaps between them trace the silhouette.
+    let scene = |clouds: [[f32; 4]; 3]| {
+        sky_uniform(
+            glam::DVec3::new(0.0, 200.0, 0.0),
+            glam::DVec3::new(0.0, 666.0, 1000.0),
+            [0.2, 0.85, 0.48, 200.0],
+            clouds,
+        )
+    };
+    let clear = offscreen.render(&scene([[0.0; 4]; 3]));
+    let scattered = offscreen.render(&scene([[660.0, 1400.0, 0.44, 0.0], [0.0; 4], [0.0; 4]]));
+    let overcast = offscreen.render(&scene([[660.0, 650.0, 1.0, 0.0], [0.0; 4], [0.0; 4]]));
+    // Mean and standard deviation of the silhouette top row over the
+    // columns that have cloud above the horizon rows.
+    let silhouette = |image: &[u8]| {
+        let (clear, pixels) = (clear.as_chunks::<4>().0, image.as_chunks::<4>().0);
+        let mut tops = Vec::new();
+        for x in 0..512 {
+            let top = (0..200).find(|&y| {
+                let (a, b) = (&clear[y * 512 + x], &pixels[y * 512 + x]);
+                (0..3).map(|c| f64::from(a[c].abs_diff(b[c]))).sum::<f64>() / 3.0 > 10.0
+            });
+            if let Some(top) = top {
+                tops.push(top as f64);
+            }
+        }
+        let mean = tops.iter().sum::<f64>() / tops.len() as f64;
+        let variance = tops.iter().map(|top| (top - mean).powi(2)).sum::<f64>() / tops.len() as f64;
+        (mean, variance.sqrt(), tops.len())
+    };
+    let (sct_mean, sct_std, sct_columns) = silhouette(&scattered);
+    let (ovc_mean, ovc_std, ovc_columns) = silhouette(&overcast);
+    eprintln!(
+        "silhouette top row: scattered mean {sct_mean:.1} std {sct_std:.1} columns {sct_columns}; overcast mean {ovc_mean:.1} std {ovc_std:.1} columns {ovc_columns}"
+    );
+    image::save_buffer(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/cloud-towers-headless.png"),
+        &scattered,
+        512,
+        256,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    assert!(
+        sct_std > 10.0,
+        "scattered layer silhouette is a flat slab: std {sct_std}"
+    );
+    assert!(
+        sct_std > ovc_std * 1.5,
+        "towers no rougher than overcast deck: {sct_std} vs {ovc_std}"
+    );
+    // The deck fills the frame top in every column; towers leave gaps.
+    assert!(
+        sct_mean > ovc_mean + 3.0,
+        "scattered layer has no gaps between towers: {sct_mean} vs {ovc_mean}"
+    );
+}

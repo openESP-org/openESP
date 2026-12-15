@@ -32,6 +32,19 @@ pub struct Weather {
     pub simulation_seconds: f64,
 }
 
+/// Vertical extent for a reported layer. METAR gives only the base:
+/// scattered and broken low layers are usually cumulus with real
+/// towers, overcast is a deck, and high layers are cirrus, so only
+/// the first group gets a thick slab for the tower field to fill.
+fn layer_thickness(base_msl: f64, coverage: f64) -> f32 {
+    if base_msl > 5500.0 {
+        return 600.0;
+    }
+    let towering = ((0.98 - coverage) / 0.18).clamp(0.0, 1.0);
+    let towering = towering * towering * (3.0 - 2.0 * towering);
+    (650.0 + 750.0 * towering) as f32
+}
+
 pub(super) fn uniform(
     camera: &crate::Camera,
     matrix: glam::Mat4,
@@ -65,7 +78,7 @@ pub(super) fn uniform(
                 .map_or([0.0; 4], |layer| {
                     [
                         layer.base_msl as f32,
-                        600.0,
+                        layer_thickness(layer.base_msl, layer.coverage.clamp(0.0, 1.0)),
                         layer.coverage.clamp(0.0, 1.0) as f32,
                         0.0,
                     ]

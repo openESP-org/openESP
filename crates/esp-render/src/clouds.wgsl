@@ -32,13 +32,23 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
     // stretched along x, not another cumulus slab. Low layers take the
     // cirrus = 0 path unchanged.
     let cirrus = smoothstep(5500.0, 7500.0, layer.x);
-    let density_scale = mix(1.0, 0.32, cirrus);
+    // Scattered and broken low layers tower; overcast decks do not.
+    let cumulus = (1.0 - cirrus) * (1.0 - smoothstep(0.80, 0.98, layer.z));
+    // A thicker layer is taller, not proportionally more opaque.
+    let density_scale = mix(clamp(sqrt(600.0 / layer.y), 0.6, 1.0), 0.32, cirrus);
     let top_start = mix(0.45, 0.25, cirrus);
     let top_end = mix(1.0, 0.75, cirrus);
     let mean_weight = smoothstep(400.0, 1300.0, filter_m);
     var mean = 0.0;
     if mean_weight > 0.0 {
-        let envelope = smoothstep(0.0, 0.10, local) * (1.0 - smoothstep(top_start, top_end, local));
+        // The mean envelope tops out at the average tower height, so
+        // far-field opacity matches the towers seen up close.
+        let envelope = smoothstep(0.0, 0.10, local)
+            * (1.0 - smoothstep(
+                mix(top_start, 0.27, cumulus),
+                mix(top_end, 0.65, cumulus),
+                local,
+            ));
         mean = envelope * 0.95 * layer.z * (0.55 + 0.45 * layer.z) * density_scale;
         if mean_weight >= 0.999 { return mean; }
     }
@@ -67,9 +77,33 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
     // Overcast keeps a floor so the layer never fully opens.
     shape = max(shape, max((layer.z - 0.9) * 3.0, 0.0));
     if shape <= 0.0 { return mean * mean_weight; }
-    // Flat-ish base, tops that billow higher over dense cores.
+    // Flat-ish base. Cumulus tops follow a coarse per-cell tower height
+    // so scattered layers silhouette as towers instead of a slab, while
+    // overcast decks keep a flatter top. Coarse march steps (far field
+    // and sun rays) use the mean tower height instead of sampling cells
+    // they cannot resolve.
     let base = smoothstep(0.0, 0.10, local + (shape_noise - 0.5) * 0.08);
-    let top = 1.0 - smoothstep(top_start, top_end, local - (shape_noise - 0.5) * 0.55);
+    var top_height = 0.78 + (shape_noise - 0.5) * 0.18;
+    if cumulus > 0.001 {
+        let detail_weight = 1.0 - smoothstep(500.0, 900.0, filter_m);
+        if detail_weight > 0.001 {
+            let cell = cloud_noise(vec3(
+                position.x * 0.00042 + layer.x * 0.013,
+                3.7,
+                position.z * 0.00042 - layer.x * 0.007,
+            ));
+            let tower = 0.34 + 0.62 * smoothstep(0.32, 0.72, cell)
+                + (shape_noise - 0.5) * 0.22;
+            top_height = mix(top_height, tower, cumulus * detail_weight);
+        }
+        top_height = mix(top_height, 0.66, cumulus * (1.0 - detail_weight));
+    }
+    var top = 1.0 - smoothstep(top_height - 0.38, top_height, local);
+    top = mix(
+        top,
+        1.0 - smoothstep(top_start, top_end, local - (shape_noise - 0.5) * 0.55),
+        cirrus,
+    );
     if base * top <= 0.001 { return mean * mean_weight; }
     // Two detail octaves erode edges far more than cores.
     var detail = 0.5;
@@ -122,7 +156,7 @@ fn cloud_light_depth(position: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, inde
     // march toward where the light comes from, not down into the layer.
     let dir = normalize(vec3(sun.x, max(sun.y, 0.04), sun.z));
     let to_top = (layer.x + layer.y - position.y) / dir.y;
-    let reach = clamp(to_top, 80.0, 900.0);
+    let reach = clamp(to_top, 80.0, 1400.0);
     let step = reach / 3.0;
     var depth = 0.0;
     for (var j = 0; j < 3; j += 1) {
