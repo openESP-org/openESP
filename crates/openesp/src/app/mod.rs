@@ -777,16 +777,22 @@ impl App {
         {
             // Keep the loaded airport even if the scan missed it.
             for facility in &self.simconnect_facilities {
-                if !facilities
-                    .iter()
-                    .any(|found| found.ident.eq_ignore_ascii_case(&facility.ident))
+                if facility.kind == esp_simconnect::FacilityKind::Airport
+                    && !facilities.iter().any(|found| {
+                        found.kind == esp_simconnect::FacilityKind::Airport
+                            && found.ident.eq_ignore_ascii_case(&facility.ident)
+                    })
                 {
                     facilities.insert(0, facility.clone());
                 }
             }
+            let count = |kind| facilities.iter().filter(|f| f.kind == kind).count();
             eprintln!(
-                "simconnect: {} airports in facilities list",
-                facilities.len()
+                "simconnect: facilities list {} airports, {} VOR, {} NDB, {} waypoints",
+                count(esp_simconnect::FacilityKind::Airport),
+                count(esp_simconnect::FacilityKind::Vor),
+                count(esp_simconnect::FacilityKind::Ndb),
+                count(esp_simconnect::FacilityKind::Waypoint),
             );
             self.simconnect_facilities = facilities;
             self.simconnect_facilities_scan = None;
@@ -1208,17 +1214,85 @@ fn spawn_facilities_scan(
         arguments.scenery_layers.iter().flatten().cloned().collect();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let facilities =
-            esp_nav::airports::near(root.as_deref(), &extra, centre.0, centre.1, 200.0)
+        let found =
+            esp_nav::airports::facilities_near(root.as_deref(), &extra, centre.0, centre.1, 200.0);
+        let mut facilities: Vec<esp_simconnect::Facility> = found
+            .airports
+            .into_iter()
+            .map(|airport| {
+                esp_simconnect::Facility::airport(
+                    airport.ident,
+                    airport.region,
+                    airport.latitude,
+                    airport.longitude,
+                    airport.elevation_m,
+                )
+            })
+            .collect();
+        facilities.extend(found.vors.into_iter().map(|vor| {
+            // Flags name the fields that are really present: a
+            // localizer or glide slope only with its subrecord,
+            // DME with its subrecord or the DME flag bit, and a
+            // nav signal for VOR types other than ILS.
+            let mut flags = 0;
+            if vor.kind != 4 {
+                flags |= 1;
+            }
+            if vor.localizer.is_some() {
+                flags |= 2;
+            }
+            if vor.glide_slope.is_some() {
+                flags |= 4;
+            }
+            if vor.dme.is_some() || vor.flags & 0x10 != 0 {
+                flags |= 8;
+            }
+            let glide = vor.glide_slope.as_ref();
+            esp_simconnect::Facility {
+                kind: esp_simconnect::FacilityKind::Vor,
+                ident: vor.ident,
+                region: vor.region,
+                latitude: vor.latitude,
+                longitude: vor.longitude,
+                altitude_m: vor.elevation_m,
+                mag_var_deg: vor.mag_var_deg,
+                frequency_hz: vor.frequency_hz,
+                vor_flags: flags,
+                localizer_deg: vor
+                    .localizer
+                    .as_ref()
+                    .map_or(0.0, |localizer| localizer.heading_deg),
+                glide_latitude: glide.map_or(0.0, |glide| glide.latitude),
+                glide_longitude: glide.map_or(0.0, |glide| glide.longitude),
+                glide_altitude_m: glide.map_or(0.0, |glide| glide.elevation_m),
+                glide_slope_deg: glide.map_or(0.0, |glide| glide.pitch_deg),
+            }
+        }));
+        facilities.extend(found.ndbs.into_iter().map(|ndb| esp_simconnect::Facility {
+            kind: esp_simconnect::FacilityKind::Ndb,
+            ident: ndb.ident,
+            region: ndb.region,
+            latitude: ndb.latitude,
+            longitude: ndb.longitude,
+            altitude_m: ndb.elevation_m,
+            mag_var_deg: ndb.mag_var_deg,
+            frequency_hz: ndb.frequency_hz,
+            ..Default::default()
+        }));
+        facilities.extend(
+            found
+                .waypoints
                 .into_iter()
-                .map(|airport| esp_simconnect::Facility {
-                    ident: airport.ident,
-                    region: String::new(),
-                    latitude: airport.latitude,
-                    longitude: airport.longitude,
-                    altitude_m: airport.elevation_m,
-                })
-                .collect();
+                .map(|waypoint| esp_simconnect::Facility {
+                    kind: esp_simconnect::FacilityKind::Waypoint,
+                    ident: waypoint.ident,
+                    region: waypoint.region,
+                    latitude: waypoint.latitude,
+                    longitude: waypoint.longitude,
+                    mag_var_deg: waypoint.mag_var_deg,
+                    ..Default::default()
+                }),
+        );
         let _ = sender.send(facilities);
     });
     receiver
@@ -1508,12 +1582,14 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
     let simconnect_facilities = arguments
         .scenery_airport
         .iter()
-        .map(|airport| esp_simconnect::Facility {
-            ident: airport.ident.clone(),
-            region: String::new(),
-            latitude: airport.latitude,
-            longitude: airport.longitude,
-            altitude_m: airport.elevation_m,
+        .map(|airport| {
+            esp_simconnect::Facility::airport(
+                airport.ident.clone(),
+                airport.region.clone(),
+                airport.latitude,
+                airport.longitude,
+                airport.elevation_m,
+            )
         })
         .collect();
     let (simconnect_facilities_scan, simconnect_facilities_centre) =

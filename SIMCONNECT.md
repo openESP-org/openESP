@@ -71,17 +71,26 @@ naming the send id, never silence or a faked success.
   nobody created yet returns zeros rather than an exception.
   Areas are capped at 8192 bytes.
 - Facilities: `RequestFacilitiesList`, `SubscribeToFacilities`
-  and `UnsubscribeToFacilities`. Airport lists carry the airports
+  and `UnsubscribeToFacilities`. Lists carry the facilities
   within 200 km of a scan centre at the aircraft, found in the
-  installed simulator's stock APX files and the loaded scenery
-  layers (ident, position, elevation; region is empty, because
-  the BGL airport record region is not parsed), nearest first,
-  rescanned in the background after moving 100 km from the
-  centre. Until the first scan lands, and
-  with no install or scenery to scan, the list holds the loaded
-  airport only. Subscribers are sent the full list again when it
-  changes, not only the additions. Waypoint, NDB and VOR lists
-  are empty: those BGL records are not parsed yet.
+  installed simulator's stock APX, NVX and ATX files and the
+  loaded scenery layers, nearest first, rescanned in the
+  background after moving 100 km from the centre. Airports carry
+  ident, region, position and elevation. VOR lists carry VOR and
+  ILS stations (ident, region, position, elevation, magnetic
+  variation, frequency in Hz, and flags for nav signal,
+  localizer, glide slope and DME with the localizer heading and
+  glide slope position and angle when those subrecords exist).
+  NDB lists carry ident, region, position, elevation, magnetic
+  variation and frequency in Hz. Waypoint lists carry enroute
+  and terminal waypoints (ident, region, position, magnetic
+  variation; altitude is zero, the BGL waypoint record has
+  none). Later scenery layers override stock records with the
+  same ident and region. Until the first scan lands, and with no
+  install or scenery to scan, the airport list holds the loaded
+  airport only and the other lists are empty. Subscribers are
+  sent the full list again when it changes, not only the
+  additions.
 - Weather: `WeatherRequestInterpolatedObservation`,
   `WeatherRequestObservationAtStation`,
   `WeatherRequestObservationAtNearestStation`,

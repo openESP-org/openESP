@@ -95,6 +95,7 @@ impl Hub {
         frame
             .facilities
             .iter()
+            .filter(|facility| facility.kind == FacilityKind::Airport)
             .min_by(|a, b| {
                 let distance = |facility: &Facility| {
                     (facility.latitude - latitude).powi(2)

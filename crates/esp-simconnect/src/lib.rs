@@ -51,7 +51,7 @@ pub const SUPPORTED: &[&str] = &[
     "SimConnect_ClearClientDataDefinition",
     "SimConnect_RequestClientData (including on-set period)",
     "SimConnect_SetClientData",
-    "SimConnect_RequestFacilitiesList (airports near the aircraft; other types empty)",
+    "SimConnect_RequestFacilitiesList (airports and navaids near the aircraft)",
     "SimConnect_SubscribeToFacilities",
     "SimConnect_UnsubscribeToFacilities",
     "SimConnect_WeatherRequestInterpolatedObservation (ambient conditions as METAR)",
@@ -119,14 +119,55 @@ const EXCEPTION_WEATHER_UNABLE_TO_GET_OBSERVATION: u32 = 15;
 const EXCEPTION_WEATHER_UNABLE_TO_CREATE_STATION: u32 = 16;
 const EXCEPTION_WEATHER_UNABLE_TO_REMOVE_STATION: u32 = 17;
 
-/// An airport the world knows about, for facilities lists.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FacilityKind {
+    #[default]
+    Airport,
+    Waypoint,
+    Ndb,
+    Vor,
+}
+
+/// A facility the world knows about, for facilities lists. The
+/// navaid fields stay zero for airports; waypoint altitude is
+/// zero because the BGL waypoint record carries none.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Facility {
+    pub kind: FacilityKind,
     pub ident: String,
     pub region: String,
     pub latitude: f64,
     pub longitude: f64,
     pub altitude_m: f64,
+    pub mag_var_deg: f32,
+    pub frequency_hz: u32,
+    /// SIMCONNECT_RECV_ID_VOR_LIST flags: 1 nav signal,
+    /// 2 localizer, 4 glide slope, 8 DME.
+    pub vor_flags: u32,
+    pub localizer_deg: f32,
+    pub glide_latitude: f64,
+    pub glide_longitude: f64,
+    pub glide_altitude_m: f64,
+    pub glide_slope_deg: f32,
+}
+
+impl Facility {
+    pub fn airport(
+        ident: String,
+        region: String,
+        latitude: f64,
+        longitude: f64,
+        altitude_m: f64,
+    ) -> Self {
+        Self {
+            ident,
+            region,
+            latitude,
+            longitude,
+            altitude_m,
+            ..Self::default()
+        }
+    }
 }
 
 /// A weather station observation, for weather requests.
@@ -1926,13 +1967,45 @@ mod tests {
     #[test]
     fn facilities_and_weather_requests() {
         let (mut hub, mut client, mut variables) = connect();
-        let facilities = [Facility {
-            ident: "LTFM".to_owned(),
-            region: String::new(),
-            latitude: 41.275,
-            longitude: 28.751,
-            altitude_m: 99.0,
-        }];
+        let facilities = [
+            Facility::airport("LTFM".into(), "LT".into(), 41.275, 28.751, 99.0),
+            Facility {
+                kind: FacilityKind::Vor,
+                ident: "ILTF".into(),
+                region: "LT".into(),
+                latitude: 41.25,
+                longitude: 28.75,
+                altitude_m: 100.0,
+                mag_var_deg: 5.5,
+                frequency_hz: 110_300_000,
+                vor_flags: 0b1110,
+                localizer_deg: 344.0,
+                glide_latitude: 41.26,
+                glide_longitude: 28.76,
+                glide_altitude_m: 90.0,
+                glide_slope_deg: 3.0,
+            },
+            Facility {
+                kind: FacilityKind::Ndb,
+                ident: "BK".into(),
+                region: "LT".into(),
+                latitude: 41.0,
+                longitude: 29.0,
+                altitude_m: 50.0,
+                mag_var_deg: -4.0,
+                frequency_hz: 362_000,
+                ..Facility::default()
+            },
+            Facility {
+                kind: FacilityKind::Waypoint,
+                ident: "MARNR".into(),
+                region: "LT".into(),
+                latitude: 41.5,
+                longitude: 29.5,
+                mag_var_deg: 4.25,
+                ..Facility::default()
+            },
+        ];
         let stations = [WeatherStation {
             ident: "LTFM".to_owned(),
             latitude: 41.275,
@@ -1957,11 +2030,21 @@ mod tests {
                 &words(&[0, 11]),
             ))
             .unwrap();
+        for (send_id, list_type, request_id) in [(2, 3, 12), (20, 2, 21), (22, 1, 23)] {
+            client
+                .write_all(&packet(
+                    facilities::REQUEST_FACILITIES_LIST,
+                    send_id,
+                    &words(&[list_type, request_id]),
+                ))
+                .unwrap();
+        }
+        // Subscribe to VORs; the same list is sent again at once.
         client
             .write_all(&packet(
-                facilities::REQUEST_FACILITIES_LIST,
-                2,
-                &words(&[3, 12]),
+                facilities::SUBSCRIBE_TO_FACILITIES,
+                24,
+                &words(&[3, 25]),
             ))
             .unwrap();
         let mut at_station = words(&[13]);
@@ -1982,9 +2065,40 @@ mod tests {
         assert_eq!(c_string(&airports[28..34]), "LTFM");
         let latitude = f64::from_le_bytes(airports[37..45].try_into().unwrap());
         assert_eq!(latitude, 41.275);
+        // VOR entry: airport fields, mag var, frequency, flags,
+        // localizer, glide position and angle, packed.
         let vors = read_packet(&mut client);
         assert_eq!(u32_at(&vors, 8), 19);
-        assert_eq!(u32_at(&vors, 16), 0);
+        assert_eq!(u32_at(&vors, 12), 12);
+        assert_eq!(u32_at(&vors, 16), 1);
+        assert_eq!(vors.len(), 28 + 77);
+        assert_eq!(c_string(&vors[28..34]), "ILTF");
+        assert_eq!(c_string(&vors[34..37]), "LT");
+        assert_eq!(f32::from_le_bytes(vors[61..65].try_into().unwrap()), 5.5);
+        assert_eq!(u32_at(&vors, 65), 110_300_000);
+        assert_eq!(u32_at(&vors, 69), 0b1110);
+        assert_eq!(f32::from_le_bytes(vors[73..77].try_into().unwrap()), 344.0);
+        assert_eq!(f64::from_le_bytes(vors[77..85].try_into().unwrap()), 41.26);
+        assert_eq!(f32::from_le_bytes(vors[101..105].try_into().unwrap()), 3.0);
+        let ndbs = read_packet(&mut client);
+        assert_eq!(u32_at(&ndbs, 8), 20);
+        assert_eq!(u32_at(&ndbs, 16), 1);
+        assert_eq!(ndbs.len(), 28 + 41);
+        assert_eq!(c_string(&ndbs[28..34]), "BK");
+        assert_eq!(u32_at(&ndbs, 65), 362_000);
+        let waypoints = read_packet(&mut client);
+        assert_eq!(u32_at(&waypoints, 8), 21);
+        assert_eq!(u32_at(&waypoints, 16), 1);
+        assert_eq!(waypoints.len(), 28 + 37);
+        assert_eq!(c_string(&waypoints[28..34]), "MARNR");
+        assert_eq!(
+            f32::from_le_bytes(waypoints[61..65].try_into().unwrap()),
+            4.25
+        );
+        let subscribed = read_packet(&mut client);
+        assert_eq!(u32_at(&subscribed, 8), 19);
+        assert_eq!(u32_at(&subscribed, 12), 25);
+        assert_eq!(u32_at(&subscribed, 16), 1);
         let observation = read_packet(&mut client);
         assert_eq!(u32_at(&observation, 8), 10);
         assert_eq!(u32_at(&observation, 12), 13);

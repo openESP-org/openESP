@@ -1,8 +1,7 @@
-//! Facilities lists. The app supplies airports near the aircraft
-//! from the stock and scenery BGLs; waypoint, NDB and VOR records
-//! are not parsed from BGL yet, so those lists are honestly
-//! empty. Subscribers get the full list again when it changes,
-//! not only the additions.
+//! Facilities lists. The app supplies airports, VOR/ILS, NDB and
+//! waypoint facilities near the aircraft from the stock and
+//! scenery BGLs. Subscribers get the full list again when it
+//! changes, not only the additions.
 
 use super::*;
 
@@ -90,8 +89,17 @@ impl Hub {
         request_id: u32,
         facilities: &[Facility],
     ) {
-        let entries: &[Facility] = if list_type == 0 { facilities } else { &[] };
-        let chunks: Vec<&[Facility]> = if entries.is_empty() {
+        let kind = match list_type {
+            0 => FacilityKind::Airport,
+            1 => FacilityKind::Waypoint,
+            2 => FacilityKind::Ndb,
+            _ => FacilityKind::Vor,
+        };
+        let entries: Vec<&Facility> = facilities
+            .iter()
+            .filter(|facility| facility.kind == kind)
+            .collect();
+        let chunks: Vec<&[&Facility]> = if entries.is_empty() {
             vec![&[]]
         } else {
             entries.chunks(100).collect()
@@ -103,12 +111,29 @@ impl Hub {
                 packet.extend(value.to_le_bytes());
             }
             for facility in chunk {
-                // SIMCONNECT_DATA_FACILITY_AIRPORT, packed.
+                // SIMCONNECT_DATA_FACILITY_AIRPORT, packed, then the
+                // fields each derived structure adds in declaration
+                // order: waypoint mag var, NDB frequency, VOR flags,
+                // localizer, glide slope position and angle.
                 packet.extend(fixed_string(&facility.ident, 6));
                 packet.extend(fixed_string(&facility.region, 3));
                 packet.extend(facility.latitude.to_le_bytes());
                 packet.extend(facility.longitude.to_le_bytes());
                 packet.extend(facility.altitude_m.to_le_bytes());
+                if kind != FacilityKind::Airport {
+                    packet.extend(facility.mag_var_deg.to_le_bytes());
+                }
+                if matches!(kind, FacilityKind::Ndb | FacilityKind::Vor) {
+                    packet.extend(facility.frequency_hz.to_le_bytes());
+                }
+                if kind == FacilityKind::Vor {
+                    packet.extend(facility.vor_flags.to_le_bytes());
+                    packet.extend(facility.localizer_deg.to_le_bytes());
+                    packet.extend(facility.glide_latitude.to_le_bytes());
+                    packet.extend(facility.glide_longitude.to_le_bytes());
+                    packet.extend(facility.glide_altitude_m.to_le_bytes());
+                    packet.extend(facility.glide_slope_deg.to_le_bytes());
+                }
             }
             self.send(client, finish(packet));
         }
