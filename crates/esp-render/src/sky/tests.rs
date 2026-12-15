@@ -39,6 +39,17 @@ fn sky_shader_is_valid_wgsl() {
 }
 
 #[test]
+fn aircraft_shader_is_valid_wgsl() {
+    let shader = naga::front::wgsl::parse_str(crate::AIRCRAFT_SHADER).unwrap();
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&shader)
+    .unwrap();
+}
+
+#[test]
 #[ignore = "requires a GPU adapter"]
 fn renders_reported_cloud_layer_offscreen() {
     pollster::block_on(async {
@@ -126,7 +137,7 @@ fn renders_reported_cloud_layer_offscreen() {
             mapped_at_creation: false,
         });
         let mut images = Vec::new();
-        for phase in 0..5 {
+        for phase in 0..9 {
             if phase > 0 {
                 uniform.clouds[0] = [660.0, 600.0, 0.75, 0.0];
             }
@@ -139,6 +150,21 @@ fn renders_reported_cloud_layer_offscreen() {
             if phase == 4 {
                 uniform.lighting[2] = 0.0;
                 uniform.lighting[3] = 1.0;
+            }
+            // Same sun elevation toward and away from the view direction,
+            // each with and without the cloud layer, so the cloud
+            // contribution can be separated from the sky behind it.
+            match phase {
+                5 => {
+                    uniform.lighting[3] = 0.0;
+                    uniform.sun = [0.55, 0.45, 0.70, 50.0];
+                }
+                6 | 8 => uniform.clouds[0] = [0.0; 4],
+                7 => {
+                    uniform.clouds[0] = [660.0, 600.0, 0.75, 0.0];
+                    uniform.sun = [0.55, 0.45, -0.70, 50.0];
+                }
+                _ => {}
             }
             queue.write_buffer(&buffer, 0, bytemuck::bytes_of(&uniform));
             let mut encoder = device.create_command_encoder(&Default::default());
@@ -240,10 +266,47 @@ fn renders_reported_cloud_layer_offscreen() {
             )
             .unwrap();
         }
+        let luminance = |image: &[u8]| {
+            image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|pixel| {
+                    (f64::from(pixel[0]) + f64::from(pixel[1]) + f64::from(pixel[2])) / 3.0
+                })
+                .sum::<f64>()
+                / f64::from(256 * 128)
+        };
+        let toward = luminance(&images[5]) - luminance(&images[6]);
+        let away = luminance(&images[7]) - luminance(&images[8]);
+        assert!(
+            toward > away + 2.0,
+            "forward scattering did not brighten clouds: toward {toward}, away {away}"
+        );
+        let covered = images[5]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(images[6].as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a[..3].iter().zip(&b[..3]).any(|(a, b)| a.abs_diff(*b) > 10))
+            .count();
+        assert!(
+            (2_000..30_000).contains(&covered),
+            "cloud coverage out of range: {covered} pixels"
+        );
         image::save_buffer(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../target/metar-clouds-headless.png"),
             &images[1],
+            256,
+            128,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+        image::save_buffer(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/metar-clouds-toward-sun-headless.png"),
+            &images[5],
             256,
             128,
             image::ColorType::Rgba8,
