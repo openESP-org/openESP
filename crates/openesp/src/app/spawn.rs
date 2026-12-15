@@ -8,20 +8,28 @@ pub(super) fn configure(arguments: &mut Arguments) -> Result<()> {
     if arguments.runway.is_none() && arguments.parking.is_none() {
         return Ok(());
     }
-    let path = arguments
-        .scenery_bgl
-        .as_ref()
-        .context("airport BGL is required for spawning")?;
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let airports = Bgl::parse(&bytes)?.airports()?;
     let ident = arguments
         .airport
         .as_deref()
         .context("airport ICAO is required")?;
-    let airport = airports
-        .iter()
-        .find(|airport| airport.ident.eq_ignore_ascii_case(ident))
-        .with_context(|| format!("airport {ident} not found in {}", path.display()))?;
+    // Discovery merges the airport across layers; a runway or stand may
+    // come from a lower folder than the winning airport record.
+    let merged;
+    let airport = if let Some(airport) = &arguments.scenery_airport {
+        airport
+    } else {
+        let path = arguments
+            .scenery_bgl
+            .as_ref()
+            .context("airport BGL is required for spawning")?;
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let airports = Bgl::parse(&bytes)?.airports()?;
+        merged = airports
+            .into_iter()
+            .find(|airport| airport.ident.eq_ignore_ascii_case(ident))
+            .with_context(|| format!("airport {ident} not found in {}", path.display()))?;
+        &merged
+    };
     let (latitude, longitude, heading) =
         location(airport, arguments.runway.as_deref(), arguments.parking)?;
     arguments.latitude = latitude;

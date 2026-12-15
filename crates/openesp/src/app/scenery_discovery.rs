@@ -41,14 +41,42 @@ pub(super) fn configure(arguments: &mut Arguments) -> Result<()> {
         scans.push((folder, scan));
     }
     let ident = arguments.airport.as_deref();
-    let selected = scans.iter().find_map(|(folder, scan)| {
-        scan.airports
+    // Candidate airports in priority order, merged across folders with
+    // delete records applied to lower folders.
+    let mut idents: Vec<String> = Vec::new();
+    for (_, scan) in &scans {
+        for (_, airport) in &scan.airports {
+            if ident.is_none_or(|ident| airport.ident.eq_ignore_ascii_case(ident))
+                && !idents
+                    .iter()
+                    .any(|seen| seen.eq_ignore_ascii_case(&airport.ident))
+            {
+                idents.push(airport.ident.clone());
+            }
+        }
+    }
+    let selected = idents.iter().find_map(|ident| {
+        let layers: Vec<Vec<_>> = scans
             .iter()
-            .find(|(_, airport)| {
-                (!airport.runways.is_empty() || !airport.helipads.is_empty())
-                    && ident.is_none_or(|ident| airport.ident.eq_ignore_ascii_case(ident))
+            .map(|(_, scan)| {
+                scan.airports
+                    .iter()
+                    .filter(|(_, airport)| airport.ident.eq_ignore_ascii_case(ident))
+                    .map(|(_, airport)| airport.clone())
+                    .collect()
             })
-            .map(|(path, airport)| (*folder, path, airport))
+            .collect();
+        let merged = scenery_folder::merge_airports(&layers)?;
+        if merged.runways.is_empty() && merged.helipads.is_empty() {
+            return None;
+        }
+        let (folder, airport_path) = scans.iter().find_map(|(folder, scan)| {
+            scan.airports
+                .iter()
+                .find(|(_, airport)| airport.ident.eq_ignore_ascii_case(ident))
+                .map(|(path, _)| (*folder, path.clone()))
+        })?;
+        Some((folder, airport_path, merged))
     });
     let Some((folder, airport_path, airport)) = selected else {
         bail!(
@@ -64,25 +92,36 @@ pub(super) fn configure(arguments: &mut Arguments) -> Result<()> {
         airport_path.display(),
         scans.len()
     );
-    arguments.scenery_bgl = Some(airport_path.clone());
+    arguments.scenery_bgl = Some(airport_path);
     arguments.airport = Some(airport.ident.clone());
     arguments.latitude = airport.latitude;
     arguments.longitude = airport.longitude;
-    // Lowest priority first: the object loader lets later libraries replace
-    // a model GUID, so the highest priority folder must come last.
-    let mut objects: Vec<PathBuf> = Vec::new();
+    arguments.scenery_airport = Some(airport);
+    // Lowest priority first, one layer per folder. Files whose header
+    // bounds are all far from the selected airport are dropped here so
+    // their placements are never parsed.
+    let mut layers: Vec<Vec<PathBuf>> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (_, scan) in scans.iter().rev() {
-        for path in &scan.objects {
-            let identity = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let mut layer = Vec::new();
+        for file in &scan.objects {
+            if !file.near(arguments.latitude, arguments.longitude) {
+                continue;
+            }
+            let identity = std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone());
             if seen.insert(identity) {
-                objects.push(path.clone());
+                layer.push(file.path.clone());
             }
         }
+        if !layer.is_empty() {
+            layers.push(layer);
+        }
     }
+    let objects: Vec<PathBuf> = layers.iter().flatten().cloned().collect();
     if let Some(first) = objects.first() {
         arguments.scenery_objects = Some(first.clone());
         arguments.scenery_library = objects.into_iter().skip(1).collect();
+        arguments.scenery_layers = layers;
     }
     Ok(())
 }
@@ -393,6 +432,19 @@ mod tests {
     }
 
     fn write_bgl(path: &Path, kind: u32, records: &[u8]) {
+        write_bgl_at(path, kind, records, 0);
+    }
+
+    fn qmid(level: u32, u: u32, v: u32) -> u32 {
+        let mut packed = 1u32 << (2 * level + 1);
+        for bit in 0..level {
+            packed |= ((u >> bit) & 1) << (2 * bit);
+            packed |= ((v >> bit) & 1) << (2 * bit + 1);
+        }
+        packed
+    }
+
+    fn write_bgl_at(path: &Path, kind: u32, records: &[u8], qmid: u32) {
         let mut bytes = vec![0u8; 92];
         let put = |bytes: &mut [u8], offset: usize, value: u32| {
             bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -401,6 +453,7 @@ mod tests {
         put(&mut bytes, 4, 56);
         put(&mut bytes, 16, 0x08051803);
         put(&mut bytes, 20, 1);
+        put(&mut bytes, 24, qmid);
         put(&mut bytes, 56, kind);
         put(&mut bytes, 60, 1);
         put(&mut bytes, 64, 1);
@@ -494,6 +547,55 @@ mod tests {
         // An airport in neither is an error, not a stock fallback.
         let mut args = parse("ZZZZ");
         assert!(configure(&mut args).is_err());
+    }
+
+    #[test]
+    fn discovery_culls_distant_object_files_by_header_bounds() {
+        let root = tempfile::tempdir().unwrap();
+        let area = mkdir(&root.path().join("Addon Scenery/Area/Scenery"));
+        write_bgl(
+            &area.join("area.bgl"),
+            3,
+            &airport_record("AAAA", 10.0, 20.0),
+        );
+        // Level 8 cell containing 10,20 and one on another continent.
+        let near = qmid(8, 106, 56);
+        let far = qmid(8, 56, 30);
+        write_bgl_at(&area.join("near_objects.bgl"), 0x25, &[], near);
+        write_bgl_at(&area.join("far_objects.bgl"), 0x25, &[], far);
+        write_bgl_at(&area.join("far_library.bgl"), 0x2b, &[], far);
+        write_bgl(&area.join("exclusions.bgl"), 0x2e, &[]);
+        write_bgl(&area.join("terrain.bgl"), 0x67, &[]);
+        let cfg = root.path().join("scenery.cfg");
+        std::fs::write(
+            &cfg,
+            "[Area.001]\nTitle=Area\nLocal=Addon Scenery\\Area\nLayer=10\nActive=TRUE\n",
+        )
+        .unwrap();
+        let mut args = Arguments::parse_from([
+            "openesp",
+            "--aircraft",
+            "test",
+            "--scenery-cfg",
+            cfg.to_str().unwrap(),
+            "--airport",
+            "AAAA",
+            "--runway",
+            "09",
+        ]);
+        configure(&mut args).unwrap();
+        let mut objects = vec![args.scenery_objects.clone().unwrap()];
+        objects.extend(args.scenery_library.iter().cloned());
+        assert_eq!(
+            objects,
+            [
+                area.join("exclusions.bgl"),
+                area.join("far_library.bgl"),
+                area.join("near_objects.bgl"),
+            ]
+        );
+        assert_eq!(args.scenery_layers, [objects]);
+        assert_eq!(args.scenery_airport.unwrap().runways.len(), 1);
     }
 
     #[test]
