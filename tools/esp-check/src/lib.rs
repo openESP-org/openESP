@@ -11,7 +11,8 @@ use std::{io::Write, path::PathBuf};
 const USAGE: &str = "\
 usage: esp-check [--fsx-root <path>] <path>...
 
-Check aircraft folders, scenery add-on folders, and BGL files. A folder
+Check aircraft folders, scenery folders, Prepar3D add-on.xml packages,
+and BGL files. A folder
 with aircraft.cfg or sim.cfg is checked as an aircraft (every variant);
 any other folder is checked as scenery, using its Scenery directory when
 present, matching the simulator's discovery.
@@ -110,11 +111,18 @@ fn check_path(report: &mut Report, path: &std::path::Path, fsx_root: Option<&std
     if path.is_dir() {
         if esp_assets::aircraft_config_path(path).is_ok() {
             aircraft::check(report, path, fsx_root);
+        } else if esp_assets::resolve_path(path, "add-on.xml").is_ok_and(|xml| xml.is_file()) {
+            scenery::check_addon(report, path, fsx_root);
         } else {
             scenery::check_folder(report, path, fsx_root);
         }
     } else if path.is_file() {
         if path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("add-on.xml"))
+        {
+            scenery::check_addon(report, path, fsx_root);
+        } else if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("bgl"))
         {

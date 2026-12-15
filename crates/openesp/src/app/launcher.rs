@@ -139,6 +139,7 @@ fn install_choices(arguments: &Arguments) -> Vec<InstallChoice> {
             esp_installs::Simulator::Prepar3d6 => "Prepar3D v6",
             esp_installs::Simulator::Prepar3d5 => "Prepar3D v5",
             esp_installs::Simulator::Prepar3d4 => "Prepar3D v4",
+            esp_installs::Simulator::Prepar3d3 => "Prepar3D v3",
             esp_installs::Simulator::FsxSteam => "FSX Steam Edition",
             esp_installs::Simulator::Fsx => "Flight Simulator X",
         };

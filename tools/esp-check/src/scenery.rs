@@ -61,6 +61,145 @@ pub fn check_folder(report: &mut Report, folder: &Path, fsx_root: Option<&Path>)
     check_files(report, &files, fsx_root);
 }
 
+/// Check a Prepar3D add-on.xml package: report every component and
+/// whether openESP consumes it, then check scenery components as
+/// scenery folders and SimObjects components as aircraft.
+pub fn check_addon(report: &mut Report, package: &Path, fsx_root: Option<&Path>) {
+    let xml = if package.is_dir() {
+        match esp_assets::resolve_path(package, "add-on.xml") {
+            Ok(path) => path,
+            Err(error) => {
+                report.line("", &format!("add-on package: {}", package.display()));
+                report.failure("  ", &format!("add-on.xml: {error}"));
+                return;
+            }
+        }
+    } else {
+        package.to_path_buf()
+    };
+    let root = xml.parent().unwrap_or(Path::new("."));
+    report.line("", &format!("add-on package: {}", root.display()));
+    let text = match std::fs::read_to_string(&xml) {
+        Ok(text) => text,
+        Err(error) => {
+            report.failure("  ", &format!("reading {}: {error}", xml.display()));
+            return;
+        }
+    };
+    let addon = match esp_formats::addon::AddOn::parse(&text) {
+        Ok(addon) => addon,
+        Err(error) => {
+            report.failure("  ", &format!("{}: {error}", xml.display()));
+            return;
+        }
+    };
+    report.line(
+        "  ",
+        &format!(
+            "name: {}, document version: {}, {} component(s)",
+            addon.name,
+            addon.version.as_deref().unwrap_or("unspecified"),
+            addon.components.len()
+        ),
+    );
+    for component in &addon.components {
+        let path = root.join(component.path.replace('\\', "/"));
+        let state = if component.active {
+            "active"
+        } else {
+            "inactive"
+        };
+        report.line(
+            "  ",
+            &format!(
+                "component {}: {} ({state})",
+                component.category,
+                path.display()
+            ),
+        );
+        if !esp_formats::addon::AddOn::category_known(&component.category) {
+            report.warning(
+                "    ",
+                &format!("unknown add-on component category {}", component.category),
+            );
+            continue;
+        }
+        if !component.active {
+            continue;
+        }
+        if !path.exists() {
+            let message = format!("component path does not exist: {}", path.display());
+            if component.required {
+                report.failure("    ", &message);
+            } else {
+                report.warning("    ", &message);
+            }
+            continue;
+        }
+        match component.category.to_ascii_lowercase().as_str() {
+            "scenery" => check_folder(report, &path, fsx_root),
+            "simobjects" => check_simobjects(report, &path, fsx_root),
+            "effects" => {
+                let count = std::fs::read_dir(&path)
+                    .map(|entries| {
+                        entries
+                            .filter_map(Result::ok)
+                            .filter(|entry| {
+                                entry
+                                    .path()
+                                    .extension()
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("fx"))
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                report.line(
+                    "    ",
+                    &format!(
+                        "{count} effect file(s); placed static particles render, moving particles do not"
+                    ),
+                );
+            }
+            "dll" | "exe" => report.warning(
+                "    ",
+                "native module components are not loaded in-process; external programs can connect over SimConnect TCP when it is enabled",
+            ),
+            other => report.warning(
+                "    ",
+                &format!("{other} components are not consumed by openESP yet"),
+            ),
+        }
+    }
+}
+
+fn check_simobjects(report: &mut Report, root: &Path, fsx_root: Option<&Path>) {
+    let mut aircraft = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((directory, depth)) = stack.pop() {
+        if esp_assets::aircraft_config_path(&directory).is_ok() {
+            aircraft.push(directory);
+            continue;
+        }
+        if depth >= 2 {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&directory) {
+            for entry in entries.filter_map(Result::ok) {
+                if entry.path().is_dir() {
+                    stack.push((entry.path(), depth + 1));
+                }
+            }
+        }
+    }
+    aircraft.sort();
+    if aircraft.is_empty() {
+        report.warning("    ", "no aircraft folders found in SimObjects component");
+    }
+    for folder in aircraft {
+        crate::aircraft::check(report, &folder, fsx_root);
+    }
+}
+
 pub fn check_file(report: &mut Report, path: &Path, fsx_root: Option<&Path>) {
     report.line("", &format!("scenery file: {}", path.display()));
     check_files(report, std::slice::from_ref(&path.to_path_buf()), fsx_root);

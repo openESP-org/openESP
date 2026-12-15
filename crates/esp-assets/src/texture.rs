@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use ddsfile::{D3DFormat, FourCC};
+use ddsfile::{D3DFormat, DxgiFormat};
 use esp_formats::texture::{bmp, dds};
 use std::path::Path;
 
@@ -9,6 +9,9 @@ pub enum Format {
     Bc1,
     Bc2,
     Bc3,
+    Bc4,
+    Bc5,
+    Bc7,
 }
 
 pub struct Mip {
@@ -56,11 +59,32 @@ impl Texture {
             if texture.layer_count() != 1 || texture.header().depth.unwrap_or(1) != 1 {
                 bail!("expected a 2D texture");
             }
-            let format = match texture.header().spf.fourcc.as_ref().map(|f| f.0) {
-                Some(FourCC::DXT1) => Some(Format::Bc1),
-                Some(FourCC::DXT3) => Some(Format::Bc2),
-                Some(FourCC::DXT5) => Some(Format::Bc3),
-                _ => None,
+            // Legacy FourCC block formats plus the DX10 header forms
+            // Prepar3D v4.4 and later PBR content uses (BC7 colour,
+            // BC5 normals, BC4 masks). BC6H HDR stays unsupported.
+            let fourcc = texture
+                .header()
+                .spf
+                .fourcc
+                .as_ref()
+                .map(|f| f.0.to_le_bytes());
+            let format = match fourcc.as_ref() {
+                Some(b"DXT1") => Some(Format::Bc1),
+                Some(b"DXT3") => Some(Format::Bc2),
+                Some(b"DXT5") => Some(Format::Bc3),
+                Some(b"ATI1" | b"BC4U") => Some(Format::Bc4),
+                Some(b"ATI2" | b"BC5U") => Some(Format::Bc5),
+                _ => texture
+                    .header10()
+                    .and_then(|header| match header.dxgi_format {
+                        DxgiFormat::BC1_UNorm | DxgiFormat::BC1_UNorm_sRGB => Some(Format::Bc1),
+                        DxgiFormat::BC2_UNorm | DxgiFormat::BC2_UNorm_sRGB => Some(Format::Bc2),
+                        DxgiFormat::BC3_UNorm | DxgiFormat::BC3_UNorm_sRGB => Some(Format::Bc3),
+                        DxgiFormat::BC4_UNorm => Some(Format::Bc4),
+                        DxgiFormat::BC5_UNorm => Some(Format::Bc5),
+                        DxgiFormat::BC7_UNorm | DxgiFormat::BC7_UNorm_sRGB => Some(Format::Bc7),
+                        _ => None,
+                    }),
             };
             if compressed && let Some(format) = format {
                 let mips = (0..texture.mip_count())
@@ -174,6 +198,26 @@ mod tests {
         for end in 0..bytes.len() {
             assert!(Texture::from_bytes(&bytes[..end], true).is_err());
         }
+    }
+
+    #[test]
+    fn keeps_dx10_bc7_and_legacy_bc5_compressed() {
+        // DX10 header naming BC7, as Prepar3D PBR textures ship.
+        let mut bytes = bytes(&dds(D3DFormat::DXT5, 4, 4));
+        bytes[84..88].copy_from_slice(b"DX10");
+        let mut header10 = vec![0u8; 20];
+        header10[..4].copy_from_slice(&98u32.to_le_bytes());
+        header10[4..8].copy_from_slice(&3u32.to_le_bytes());
+        header10[12..16].copy_from_slice(&1u32.to_le_bytes());
+        bytes.splice(128..128, header10);
+        let texture = Texture::from_bytes(&bytes, true).unwrap();
+        assert_eq!(texture.format, Format::Bc7);
+        assert_eq!(texture.mips[0].data.len(), 16);
+        // Legacy ATI2 FourCC is BC5.
+        let mut bytes = self::bytes(&dds(D3DFormat::DXT5, 4, 4));
+        bytes[84..88].copy_from_slice(b"ATI2");
+        let texture = Texture::from_bytes(&bytes, true).unwrap();
+        assert_eq!(texture.format, Format::Bc5);
     }
 
     #[test]

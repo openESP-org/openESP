@@ -276,3 +276,31 @@ fn usage_errors_and_missing_paths() {
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("path does not exist"), "{text}");
 }
+
+#[test]
+fn addon_package_reports_components_and_checks_scenery() {
+    let temp = tempfile::tempdir().unwrap();
+    let package = temp.path().join("package");
+    write(&package.join("Content/Airport/Scenery/airport.bgl"), good_bgl());
+    std::fs::create_dir_all(package.join("Content/Airport/Texture")).unwrap();
+    write(&package.join("Content/Effects/fx_test.fx"), "[Emitter.0]\n");
+    write(
+        &package.join("add-on.xml"),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<SimBase.Document Type=\"AddOnXml\" version=\"5,0\" id=\"add-on\">\n  <AddOn.Name>Example</AddOn.Name>\n  <AddOn.Component><Category>Scenery</Category><Path>Content\\Airport</Path></AddOn.Component>\n  <AddOn.Component><Category>Effects</Category><Path>Content\\Effects</Path></AddOn.Component>\n  <AddOn.Component><Category>DLL</Category><Path>Content\\module.dll</Path></AddOn.Component>\n  <AddOn.Component><Category>Banana</Category><Path>Content\\Banana</Path></AddOn.Component>\n</SimBase.Document>\n",
+    );
+    write(&package.join("Content/module.dll"), b"MZ".as_slice());
+    let (code, text) = run(&[&package]);
+    assert_eq!(code, 0, "{text}");
+    for expected in [
+        "add-on package:",
+        "name: Example, document version: 5,0, 4 component(s)",
+        "component Scenery:",
+        "airports: 1",
+        "1 effect file(s)",
+        "native module components are not loaded in-process",
+        "unknown add-on component category Banana",
+        "result: ok",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+}

@@ -16,6 +16,10 @@ pub struct Component {
 #[derive(Debug, PartialEq, Eq)]
 pub struct AddOn {
     pub name: String,
+    /// Document version attribute, such as "4,0" from a Prepar3D v4
+    /// package. Recorded for compatibility reporting; component
+    /// handling does not depend on it yet.
+    pub version: Option<String>,
     pub description: Option<String>,
     pub components: Vec<Component>,
 }
@@ -87,9 +91,34 @@ impl AddOn {
         }
         Ok(Self {
             name,
+            version: root.attribute("version").map(str::to_owned),
             description,
             components,
         })
+    }
+
+    /// Whether the category is one Prepar3D defines for add-on
+    /// components. Unknown categories are reported, not guessed at.
+    pub fn category_known(category: &str) -> bool {
+        [
+            "autogen",
+            "dll",
+            "effects",
+            "exe",
+            "fonts",
+            "gauges",
+            "missionobjects",
+            "scaleform",
+            "scenery",
+            "scripts",
+            "shadershlsl",
+            "simobjects",
+            "sounds",
+            "textures",
+            "weather",
+        ]
+        .iter()
+        .any(|known| category.eq_ignore_ascii_case(known))
     }
 
     /// Scenery components in priority order, highest layer first.
@@ -141,6 +170,9 @@ mod tests {
         let addon = AddOn::parse(SAMPLE).unwrap();
         assert_eq!(addon.name, "Example Airport");
         assert_eq!(addon.description.as_deref(), Some("Scenery and effects"));
+        assert_eq!(addon.version.as_deref(), Some("4,0"));
+        assert!(AddOn::category_known("SimObjects"));
+        assert!(!AddOn::category_known("Banana"));
         assert_eq!(addon.components.len(), 4);
         assert!(addon.components[3].required);
         let scenery = addon.scenery();

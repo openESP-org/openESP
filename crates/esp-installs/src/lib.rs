@@ -7,6 +7,7 @@ pub enum Simulator {
     Prepar3d6,
     Prepar3d5,
     Prepar3d4,
+    Prepar3d3,
     FsxSteam,
     Fsx,
 }
@@ -40,6 +41,13 @@ pub fn discover() -> Vec<Install> {
             Simulator::Prepar3d4,
             r"SOFTWARE\Lockheed Martin\Prepar3D v4",
             KEY_WOW64_64KEY,
+        ),
+        (
+            // Prepar3D v3 is the last 32-bit release, so its registry
+            // entry lives in the 32-bit view like FSX.
+            Simulator::Prepar3d3,
+            r"SOFTWARE\Lockheed Martin\Prepar3D v3",
+            KEY_WOW64_32KEY,
         ),
         (
             Simulator::FsxSteam,

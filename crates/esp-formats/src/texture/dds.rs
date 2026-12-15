@@ -131,6 +131,11 @@ impl<'a> Texture<'a> {
         let layer_count = arrays
             .checked_mul(if cube { faces.len() as u32 } else { 1 })
             .ok_or(Error::SizeOverflow)?;
+        let fourcc = header
+            .spf
+            .fourcc
+            .as_ref()
+            .map(|fourcc| fourcc.0.to_le_bytes());
         let layout = if let Some(h) = &header10 {
             match h.dxgi_format {
                 DxgiFormat::R8G8_B8G8_UNorm | DxgiFormat::G8R8_G8B8_UNorm | DxgiFormat::YUY2 => {
@@ -139,6 +144,17 @@ impl<'a> Texture<'a> {
                 DxgiFormat::Y210 | DxgiFormat::Y216 => Layout::Packed(8),
                 format => Layout::from_format(&format)?,
             }
+        } else if matches!(
+            fourcc.as_ref().map(|bytes| bytes.as_slice()),
+            Some(b"ATI1" | b"BC4U")
+        ) {
+            // Legacy BC4 FourCC forms the D3D format table omits.
+            Layout::Block(8)
+        } else if matches!(
+            fourcc.as_ref().map(|bytes| bytes.as_slice()),
+            Some(b"ATI2" | b"BC5U")
+        ) {
+            Layout::Block(16)
         } else {
             match D3DFormat::try_from_pixel_format(&header.spf).ok_or(Error::UnsupportedFormat)? {
                 D3DFormat::R8G8_B8G8 | D3DFormat::G8R8_G8B8 | D3DFormat::UYVY | D3DFormat::YUY2 => {

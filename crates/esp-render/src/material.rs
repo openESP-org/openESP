@@ -88,10 +88,14 @@ pub(super) fn texture_format(format: texture::Format, srgb: bool) -> wgpu::Textu
         (texture::Format::Bc1, true) => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
         (texture::Format::Bc2, true) => wgpu::TextureFormat::Bc2RgbaUnormSrgb,
         (texture::Format::Bc3, true) => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
+        (texture::Format::Bc4, _) => wgpu::TextureFormat::Bc4RUnorm,
+        (texture::Format::Bc5, _) => wgpu::TextureFormat::Bc5RgUnorm,
+        (texture::Format::Bc7, true) => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
         (texture::Format::Rgba8, false) => wgpu::TextureFormat::Rgba8Unorm,
         (texture::Format::Bc1, false) => wgpu::TextureFormat::Bc1RgbaUnorm,
         (texture::Format::Bc2, false) => wgpu::TextureFormat::Bc2RgbaUnorm,
         (texture::Format::Bc3, false) => wgpu::TextureFormat::Bc3RgbaUnorm,
+        (texture::Format::Bc7, false) => wgpu::TextureFormat::Bc7RgbaUnorm,
     }
 }
 
