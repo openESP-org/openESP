@@ -26,8 +26,17 @@ that every section renders: terrain elevation, photoreal terrain and CVX
 polygons still require the terrain pipeline; raster imagery and masks decode
 but are not yet drawn by that pipeline. PBR models are reported as
 unsupported. Supported MDL ground polygons load as placed library models.
-Placed windsocks, beacons and effects parse and are counted in the startup
-log, but do not render yet. All content access is read-only.
+Placed windsocks render with their authored pole height, sock length and
+colours; the sock points downwind, droops in light air and extends at
+about 15 knots, and a lighted windsock glows after dark. Placed beacons
+render as a rotating lens fixture with the colour sequence for their
+type (civilian or military airport, heliport or sea base), running at
+night and in low visibility. Placed effects render only their static
+particles, as coloured glow proxies sized and timed from the effect
+definition in the simulator `Effects` folder and gated by the placement
+`DAY`/`NIGHT`/`DAWN`/`DUSK` parameters; effects that cannot be resolved,
+or whose particles all move, are counted in the startup log as not
+rendered instead of being approximated. All content access is read-only.
 
 ## Discovering installed scenery
 

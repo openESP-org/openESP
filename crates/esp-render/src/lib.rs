@@ -13,6 +13,7 @@ mod effects;
 mod ground;
 mod material;
 mod overlay;
+mod placements;
 mod sky;
 mod tangent;
 pub use camera::Camera;
@@ -33,6 +34,7 @@ const SKY_SHADER: &str = concat!(
     include_str!("precipitation.wgsl")
 );
 pub use overlay::Overlay;
+pub use placements::{Beacon, EffectParticle, EffectPlacement, Placements, Windsock};
 pub use sky::{CloudLayer, Weather};
 
 #[repr(C)]
@@ -107,6 +109,8 @@ pub struct Renderer {
     photos: Vec<Draw>,
     runway: Vec<Draw>,
     objects: Vec<Draw>,
+    placement_statics: Vec<Draw>,
+    placement_dynamics: Vec<placements::Dynamic>,
     effects: Option<effects::Effects>,
     pub centre: Vec3,
     pub radius: f32,
@@ -168,6 +172,7 @@ pub struct Scene<'a> {
     pub taxiways: &'a [Taxiway],
     pub aprons: &'a [Apron],
     pub objects: &'a [SceneryObject],
+    pub placements: &'a Placements,
     pub photos: &'a [PhotoTile],
     pub terrain: Option<&'a TerrainMesh>,
 }
@@ -283,6 +288,7 @@ impl Renderer {
             taxiways,
             aprons,
             objects,
+            placements,
             photos,
             terrain,
         } = scene;
@@ -806,8 +812,33 @@ impl Renderer {
         } else {
             let index = pipelines.len();
             pipelines.push(pipeline(photo_key)?);
+            pipeline_indices.insert(photo_key, index);
             index
         };
+        let additive_key = PipelineKey {
+            source: 5,
+            destination: 2,
+            depth_write: false,
+            double_sided: true,
+        };
+        let additive_pipeline = if let Some(&index) = pipeline_indices.get(&additive_key) {
+            index
+        } else {
+            let index = pipelines.len();
+            pipelines.push(pipeline(additive_key)?);
+            pipeline_indices.insert(additive_key, index);
+            index
+        };
+        let (placement_statics, placement_dynamics) = placements::build(
+            &device,
+            &draw_layout,
+            &sampler,
+            &white,
+            0,
+            photo_pipeline,
+            additive_pipeline,
+            placements,
+        )?;
         let terrain_draws = terrain.map_or(Ok(Vec::new()), |terrain| {
             ground::textured_draws(
                 &device,
@@ -1047,6 +1078,8 @@ impl Renderer {
             photos: photo_draws,
             runway: runway_draws,
             objects: scenery_draws,
+            placement_statics,
+            placement_dynamics,
             effects: None,
             centre,
             radius,
@@ -1171,6 +1204,7 @@ impl Renderer {
                 self.aircraft_rotation,
             );
         }
+        placements::update(&mut self.placement_dynamics, camera.position, sun, weather);
         let draws = if cockpit {
             &mut self.interior
         } else {
@@ -1190,6 +1224,8 @@ impl Renderer {
             .chain(self.photos.iter_mut())
             .chain(self.runway.iter_mut())
             .chain(self.objects.iter_mut())
+            .chain(self.placement_statics.iter_mut())
+            .chain(self.placement_dynamics.iter_mut().map(|d| &mut d.draw))
         {
             let (origin, rotation) = if draw.uniform.settings[1] > 0.0 {
                 (DVec3::ZERO, Mat4::IDENTITY)
@@ -1275,11 +1311,19 @@ impl Renderer {
             for draw in &self.objects {
                 draw_one(&mut pass, draw);
             }
+            for draw in &self.placement_statics {
+                draw_one(&mut pass, draw);
+            }
             for draw in draws.iter().filter(|d| d.visible && !d.blended) {
                 draw_one(&mut pass, draw);
             }
             for draw in transparent {
                 draw_one(&mut pass, draw);
+            }
+            for dynamic in &self.placement_dynamics {
+                if dynamic.draw.visible {
+                    draw_one(&mut pass, &dynamic.draw);
+                }
             }
             if let Some(effects) = &self.effects {
                 effects.draw(&mut pass, weather.simulation_seconds, cockpit);

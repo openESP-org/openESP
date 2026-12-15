@@ -30,6 +30,8 @@ pub struct Weather {
     pub cloud_offset: [f64; 2],
     pub precipitation: [f64; 2],
     pub simulation_seconds: f64,
+    /// Wind the air moves with, east and north metres per second.
+    pub wind: [f64; 2],
 }
 
 pub(super) fn uniform(

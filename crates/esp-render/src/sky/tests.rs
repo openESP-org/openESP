@@ -13,6 +13,7 @@ fn camera_samples_clouds_relative_to_advected_world() {
         cloud_offset: [70.0, -60.0],
         precipitation: [0.0; 2],
         simulation_seconds: 0.0,
+        wind: [0.0; 2],
     };
     let uniforms = uniform(
         &camera,

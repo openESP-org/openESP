@@ -41,6 +41,13 @@ pub(super) fn render_state(
             .and_then(|value| value.number().ok())
             .filter(|value| value.is_finite())
             .unwrap_or(0.0),
+        wind: {
+            let direction = read(variables, "AMBIENT WIND DIRECTION", "degrees").unwrap_or(0.0);
+            let speed = read(variables, "AMBIENT WIND VELOCITY", "knots").unwrap_or(0.0);
+            weather::vector(direction, speed.max(0.0))
+                .map(|wind| [wind.y, wind.x])
+                .unwrap_or([0.0; 2])
+        },
     }
 }
 

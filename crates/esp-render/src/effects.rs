@@ -623,6 +623,7 @@ mod tests {
                 cloud_offset: [0.0; 2],
                 precipitation: [0.0; 2],
                 simulation_seconds: 0.0,
+                wind: [0.0; 2],
             };
             let uniforms = crate::sky::uniform(&camera, matrix, Vec3::Y, false, weather, false);
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

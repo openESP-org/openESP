@@ -375,7 +375,8 @@ impl App {
                                     .as_ref()
                                     .map(|_| scene.elevation_m)
                             });
-                    let objects = if let Some(path) = &self.arguments.scenery_objects {
+                    let (objects, placements) = if let Some(path) = &self.arguments.scenery_objects
+                    {
                         let installed = self.arguments.fsx_root.clone().or_else(|| {
                             esp_installs::discover()
                                 .into_iter()
@@ -401,7 +402,7 @@ impl App {
                             self.arguments.scenery_radius_km * 1000.0,
                         )?
                     } else {
-                        Vec::new()
+                        (Vec::new(), esp_render::Placements::default())
                     };
                     if let Some(flight) = &mut self.flight {
                         flight.set_origin_elevation(scene.elevation_m)?;
@@ -417,6 +418,7 @@ impl App {
                             taxiways: &scene.taxiways,
                             aprons: &scene.aprons,
                             objects: &objects,
+                            placements: &placements,
                             photos: &photos,
                             terrain: render_terrain.as_ref(),
                         },

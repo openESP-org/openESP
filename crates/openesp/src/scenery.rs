@@ -216,7 +216,7 @@ pub fn objects(
     reference_msl: Option<f64>,
     simulator_root: Option<&Path>,
 ) -> Result<Vec<esp_render::SceneryObject>> {
-    objects_with_radius(
+    Ok(objects_with_radius(
         layers,
         texture_directory,
         latitude,
@@ -225,7 +225,8 @@ pub fn objects(
         reference_msl,
         simulator_root,
         OBJECT_RADIUS_M,
-    )
+    )?
+    .0)
 }
 
 /// As [`objects`], culling placements farther than `radius_m` from the
@@ -240,8 +241,8 @@ pub(crate) fn objects_with_radius(
     reference_msl: Option<f64>,
     simulator_root: Option<&Path>,
     radius_m: f64,
-) -> Result<Vec<esp_render::SceneryObject>> {
-    let (objects, unrendered) = load_objects(
+) -> Result<(Vec<esp_render::SceneryObject>, esp_render::Placements)> {
+    let (objects, placements, report) = load_objects(
         layers,
         texture_directory,
         latitude,
@@ -251,36 +252,43 @@ pub(crate) fn objects_with_radius(
         simulator_root,
         radius_m,
     )?;
-    if unrendered.total() > 0 {
+    if report.total() > 0 {
         eprintln!(
-            "scenery: {} windsock, {} beacon and {} effect placement(s) parsed but not rendered yet",
-            unrendered.windsocks, unrendered.beacons, unrendered.effects
+            "scenery: rendering {} windsock(s), {} beacon(s) and {} static effect placement(s); {} effect placement(s) not rendered (unresolved or no static particles), {} invalid placement(s) skipped",
+            report.windsocks,
+            report.beacons,
+            report.effects,
+            report.effects_not_rendered,
+            report.invalid
         );
     }
-    Ok(objects)
+    Ok((objects, placements))
 }
 
-/// Placed windsocks, beacons and effects inside the cull radius that no
-/// higher layer excludes. They parse but do not render yet, so loading
-/// reports them instead of dropping them silently.
+/// What became of the windsock, beacon and effect placements inside
+/// the cull radius that no higher layer excludes.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Unrendered {
+pub(crate) struct PlacementReport {
     pub(crate) windsocks: usize,
     pub(crate) beacons: usize,
+    /// Effect placements rendered as their static particles.
     pub(crate) effects: usize,
+    /// Effect placements with no resolvable definition or no static
+    /// particles to draw. Moving particles are never faked.
+    pub(crate) effects_not_rendered: usize,
+    pub(crate) invalid: usize,
 }
 
-impl Unrendered {
+impl PlacementReport {
     fn total(&self) -> usize {
-        self.windsocks + self.beacons + self.effects
+        self.windsocks + self.beacons + self.effects + self.effects_not_rendered + self.invalid
     }
 }
 
-#[derive(Clone, Copy)]
 enum OtherKind {
-    Windsock,
-    Beacon,
-    Effect,
+    Windsock(esp_formats::bgl::scenery::Windsock),
+    Beacon { kind: u8 },
+    Effect { name: String, parameters: String },
 }
 
 struct OtherPlaced {
@@ -288,6 +296,9 @@ struct OtherPlaced {
     kind: OtherKind,
     latitude: f64,
     longitude: f64,
+    altitude_m: f64,
+    flags: u16,
+    heading_deg: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -300,7 +311,11 @@ fn load_objects(
     reference_msl: Option<f64>,
     simulator_root: Option<&Path>,
     radius_m: f64,
-) -> Result<(Vec<esp_render::SceneryObject>, Unrendered)> {
+) -> Result<(
+    Vec<esp_render::SceneryObject>,
+    esp_render::Placements,
+    PlacementReport,
+)> {
     use std::{
         collections::{HashMap, HashSet},
         sync::Arc,
@@ -387,23 +402,35 @@ fn load_objects(
                                     orientation: object.placement.orientation_degrees(),
                                 });
                             }
-                            Definition::Windsock(_) => other.push(OtherPlaced {
+                            Definition::Windsock(sock) => other.push(OtherPlaced {
                                 layer,
-                                kind: OtherKind::Windsock,
+                                kind: OtherKind::Windsock(sock),
                                 latitude,
                                 longitude,
+                                altitude_m: object.placement.altitude_meters(),
+                                flags: object.placement.flags,
+                                heading_deg: object.placement.orientation_degrees()[2],
                             }),
-                            Definition::Beacon { .. } => other.push(OtherPlaced {
+                            Definition::Beacon { kind, .. } => other.push(OtherPlaced {
                                 layer,
-                                kind: OtherKind::Beacon,
+                                kind: OtherKind::Beacon { kind },
                                 latitude,
                                 longitude,
+                                altitude_m: object.placement.altitude_meters(),
+                                flags: object.placement.flags,
+                                heading_deg: object.placement.orientation_degrees()[2],
                             }),
-                            Definition::Effect { .. } => other.push(OtherPlaced {
+                            Definition::Effect { name, parameters } => other.push(OtherPlaced {
                                 layer,
-                                kind: OtherKind::Effect,
+                                kind: OtherKind::Effect {
+                                    name: String::from_utf8_lossy(name).into_owned(),
+                                    parameters: String::from_utf8_lossy(parameters).into_owned(),
+                                },
                                 latitude,
                                 longitude,
+                                altitude_m: object.placement.altitude_meters(),
+                                flags: object.placement.flags,
+                                heading_deg: object.placement.orientation_degrees()[2],
                             }),
                         }
                     }
@@ -429,28 +456,21 @@ fn load_objects(
             total - placed.len()
         );
     }
-    let mut unrendered = Unrendered::default();
-    for object in &other {
+    other.retain(|object| {
         let Ok((north, east)) = origin.local_position(object.latitude, object.longitude) else {
-            continue;
+            return false;
         };
-        let excluded = exclusions.iter().any(|(layer, exclusion)| {
-            *layer > object.layer
-                && exclusion.contains(object.latitude, object.longitude)
-                && match object.kind {
-                    OtherKind::Windsock => exclusion.excludes_windsock(),
-                    OtherKind::Beacon => exclusion.excludes_beacon(),
-                    OtherKind::Effect => exclusion.excludes_effect(),
-                }
-        });
-        if north.hypot(east) <= radius_m && !excluded {
-            match object.kind {
-                OtherKind::Windsock => unrendered.windsocks += 1,
-                OtherKind::Beacon => unrendered.beacons += 1,
-                OtherKind::Effect => unrendered.effects += 1,
-            }
-        }
-    }
+        north.hypot(east) <= radius_m
+            && !exclusions.iter().any(|(layer, exclusion)| {
+                *layer > object.layer
+                    && exclusion.contains(object.latitude, object.longitude)
+                    && match object.kind {
+                        OtherKind::Windsock(_) => exclusion.excludes_windsock(),
+                        OtherKind::Beacon { .. } => exclusion.excludes_beacon(),
+                        OtherKind::Effect { .. } => exclusion.excludes_effect(),
+                    }
+            })
+    });
     // Only models a retained placement references are decoded, so distant
     // and excluded scenery does not force its libraries to load.
     let needed: HashSet<[u8; 16]> = placed.iter().map(|object| object.guid).collect();
@@ -489,6 +509,8 @@ fn load_objects(
     // elevation. Object-only libraries do not contain a terrain datum.
     let airport_elevation =
         reference_msl.or_else(|| airport_elevation.map(|(_, elevation)| elevation));
+    let (placements, report) =
+        build_placements(&other, &origin, ground, airport_elevation, simulator_root);
     let mut result = Vec::new();
     for object in &placed {
         let Some((model, textures)) = models.get(&object.guid) else {
@@ -516,7 +538,165 @@ fn load_objects(
         });
     }
     eprintln!("scenery: loaded {} placed model(s)", result.len());
-    Ok((result, unrendered))
+    Ok((result, placements, report))
+}
+
+fn build_placements(
+    other: &[OtherPlaced],
+    origin: &Origin,
+    ground: Option<&esp_sim::flight::ground::Ground>,
+    airport_elevation: Option<f64>,
+    simulator_root: Option<&Path>,
+) -> (esp_render::Placements, PlacementReport) {
+    use std::collections::HashMap;
+    let mut placements = esp_render::Placements::default();
+    let mut report = PlacementReport::default();
+    let mut effect_cache: HashMap<String, Option<Vec<esp_render::EffectParticle>>> = HashMap::new();
+    for object in other {
+        let Ok((north, east)) = origin.local_position(object.latitude, object.longitude) else {
+            report.invalid += 1;
+            continue;
+        };
+        let local_ground = ground.map(|ground| ground.surface(north, east).elevation);
+        let height = placement_height(
+            object.flags,
+            object.altitude_m,
+            airport_elevation,
+            local_ground,
+        );
+        if !height.is_finite() {
+            report.invalid += 1;
+            continue;
+        }
+        let position = DVec3::new(east, height, north);
+        let heading = object.heading_deg.to_radians();
+        match &object.kind {
+            OtherKind::Windsock(sock) => {
+                if !sock.pole_height.is_finite()
+                    || !(0.1..=30.0).contains(&sock.pole_height)
+                    || !sock.sock_length.is_finite()
+                    || !(0.1..=20.0).contains(&sock.sock_length)
+                {
+                    report.invalid += 1;
+                    continue;
+                }
+                placements.windsocks.push(esp_render::Windsock {
+                    position,
+                    pole_height: sock.pole_height,
+                    sock_length: sock.sock_length,
+                    pole_color: sock.pole_color,
+                    sock_color: sock.sock_color,
+                    lighted: sock.flags & 1 != 0,
+                    heading,
+                });
+                report.windsocks += 1;
+            }
+            OtherKind::Beacon { kind } => {
+                placements.beacons.push(esp_render::Beacon {
+                    position,
+                    kind: *kind,
+                    heading,
+                });
+                report.beacons += 1;
+            }
+            OtherKind::Effect { name, parameters } => {
+                let particles = effect_cache
+                    .entry(name.to_ascii_lowercase())
+                    .or_insert_with(|| static_effect_particles(simulator_root, name));
+                match particles {
+                    Some(particles) if !particles.is_empty() => {
+                        placements.effects.push(esp_render::EffectPlacement {
+                            position,
+                            heading,
+                            gates: effect_gates(parameters),
+                            particles: particles.clone(),
+                        });
+                        report.effects += 1;
+                    }
+                    _ => report.effects_not_rendered += 1,
+                }
+            }
+        }
+    }
+    (placements, report)
+}
+
+/// DAY, NIGHT, DAWN and DUSK gates from an effect placement parameter
+/// string such as `DAY=1;NIGHT=1;`.
+fn effect_gates(parameters: &str) -> [bool; 4] {
+    let mut gates = [false; 4];
+    for pair in parameters.split(';') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let enabled = matches!(value.trim(), "1" | "true" | "TRUE" | "True");
+        match key.trim().to_ascii_uppercase().as_str() {
+            "DAY" => gates[0] = enabled,
+            "NIGHT" => gates[1] = enabled,
+            "DAWN" => gates[2] = enabled,
+            "DUSK" => gates[3] = enabled,
+            _ => {}
+        }
+    }
+    gates
+}
+
+/// Static particles of a named effect from the simulator Effects
+/// folder, or None when the name is unsafe, the file is missing or
+/// the definition does not parse. Only static type 19 particles with
+/// a known blend mode become render proxies; everything else in the
+/// definition is left unrendered rather than approximated.
+fn static_effect_particles(
+    simulator_root: Option<&Path>,
+    name: &str,
+) -> Option<Vec<esp_render::EffectParticle>> {
+    let root = simulator_root?;
+    let stem = name.trim();
+    let stem = stem
+        .strip_suffix(".fx")
+        .or_else(|| stem.strip_suffix(".FX"))
+        .unwrap_or(stem);
+    if stem.is_empty() || stem.contains(['/', '\\', ':']) || stem == "." || stem == ".." {
+        return None;
+    }
+    let path = esp_assets::resolve_path(root, "Effects")
+        .and_then(|dir| esp_assets::resolve_path(&dir, &format!("{stem}.fx")))
+        .ok()?;
+    let bytes = std::fs::read(&path).ok()?;
+    let config = esp_formats::cfg::Config::from_bytes(&bytes, encoding_rs::WINDOWS_1252).ok()?;
+    let particles = esp_formats::cfg::effect::particles(&config).ok()?;
+    let average = |values: [f64; 2]| (values[0] + values[1]) * 0.5;
+    Some(
+        particles
+            .iter()
+            .filter(|particle| {
+                particle.is_static && particle.kind == 19 && matches!(particle.blend_mode, 1 | 2)
+            })
+            .filter_map(|particle| {
+                let size = [
+                    average(particle.scale[0]) as f32,
+                    average(particle.scale[1]) as f32,
+                ];
+                let offset = glam::Vec3::new(
+                    average(particle.emitter_offset[0]) as f32,
+                    average(particle.emitter_offset[1]) as f32,
+                    average(particle.emitter_offset[2]) as f32,
+                );
+                (size.iter().all(|value| value.is_finite() && *value > 0.0) && offset.is_finite())
+                    .then_some(esp_render::EffectParticle {
+                        offset,
+                        size,
+                        colour: particle
+                            .color_start
+                            .map(|value| (value / 255.0).clamp(0.0, 1.0) as f32),
+                        additive: particle.blend_mode == 2,
+                        delay: average(particle.delay).max(0.0),
+                        rate: average(particle.rate).max(0.0),
+                        lifetime: average(particle.lifetime).max(0.0),
+                    })
+            })
+            .collect(),
+    )
 }
 
 mod global_models;
@@ -812,6 +992,7 @@ mod object_tests {
                 radius_m,
             )
             .unwrap()
+            .0
             .len()
         };
         // Placements sit at the origin, about 16 km and about 314 km away.
@@ -821,7 +1002,7 @@ mod object_tests {
     }
 
     #[test]
-    fn unrendered_placements_are_counted_after_culling_and_exclusions() {
+    fn placements_render_after_culling_and_exclusions() {
         let root = tempfile::tempdir().unwrap();
         let guid = [7u8; 16];
         let mut windsock_payload = [3.0f32.to_le_bytes(), 2.0f32.to_le_bytes()].concat();
@@ -839,32 +1020,92 @@ mod object_tests {
         let load = |layers: &[Vec<PathBuf>]| {
             load_objects(layers, None, 0.0, 0.0, None, None, None, OBJECT_RADIUS_M).unwrap()
         };
-        // The far windsock is culled; the near one, the beacon and the
-        // effect are counted, and the library model still renders.
-        let (models, unrendered) = load(&[vec![low.clone()]]);
+        // The far windsock is culled; the near one and the beacon
+        // render, the effect has no simulator root to resolve against
+        // so it is reported not rendered, and the model still loads.
+        let (models, placements, report) = load(&[vec![low.clone()]]);
         assert_eq!(models.len(), 1);
+        assert_eq!(placements.windsocks.len(), 1);
+        assert_eq!(placements.windsocks[0].pole_height, 3.0);
+        assert_eq!(placements.windsocks[0].sock_length, 2.0);
+        assert!(placements.windsocks[0].lighted);
+        assert_eq!(placements.beacons.len(), 1);
+        assert_eq!(placements.beacons[0].kind, 0xf5);
+        assert!(placements.effects.is_empty());
         assert_eq!(
-            unrendered,
-            Unrendered {
+            report,
+            PlacementReport {
                 windsocks: 1,
                 beacons: 1,
-                effects: 1
+                effects: 0,
+                effects_not_rendered: 1,
+                invalid: 0
             }
         );
         // A higher windsock-only exclusion removes the near windsock
         // from the count and leaves the rest alone.
         let high = root.path().join("high.bgl");
         write_bgl(&high, &[(0x2e, 1, exclusion(1 << 10))]);
-        let (models, unrendered) = load(&[vec![low], vec![high]]);
+        let (models, placements, report) = load(&[vec![low], vec![high]]);
         assert_eq!(models.len(), 1);
+        assert!(placements.windsocks.is_empty());
         assert_eq!(
-            unrendered,
-            Unrendered {
+            report,
+            PlacementReport {
                 windsocks: 0,
                 beacons: 1,
-                effects: 1
+                effects: 0,
+                effects_not_rendered: 1,
+                invalid: 0
             }
         );
+    }
+
+    #[test]
+    fn static_effect_particles_resolve_from_simulator_root() {
+        let root = tempfile::tempdir().unwrap();
+        let effects = root.path().join("Effects");
+        std::fs::create_dir_all(&effects).unwrap();
+        std::fs::write(
+            effects.join("fx_nav.fx"),
+            "[Emitter.0]\nRate=1,1\n[Particle.0]\nStatic=1\nType=19\nX Scale=0.5,0.5\nY Scale=0.4,0.4\n[ParticleAttributes.0]\nBlend Mode=2\nColor Start=255,0,0,200\n[Emitter.1]\nRate=5,5\n[Particle.1]\nStatic=0\nType=19\n[ParticleAttributes.1]\nBlend Mode=2\n",
+        )
+        .unwrap();
+        let particles = static_effect_particles(Some(root.path()), "fx_nav").unwrap();
+        assert_eq!(particles.len(), 1, "only the static particle renders");
+        assert_eq!(particles[0].size, [0.5, 0.4]);
+        assert!(particles[0].additive);
+        assert!((particles[0].colour[3] - 200.0 / 255.0).abs() < 0.01);
+        assert!(static_effect_particles(Some(root.path()), "../fx_nav").is_none());
+        assert!(static_effect_particles(Some(root.path()), "fx_missing").is_none());
+        assert!(static_effect_particles(None, "fx_nav").is_none());
+        assert_eq!(
+            effect_gates("DAY=1;NIGHT=0;DAWN=1;"),
+            [true, false, true, false]
+        );
+        assert_eq!(effect_gates(""), [false; 4]);
+    }
+
+    #[test]
+    fn invalid_windsock_geometry_is_skipped_not_fatal() {
+        let root = tempfile::tempdir().unwrap();
+        let mut payload = [f32::NAN.to_le_bytes(), 2.0f32.to_le_bytes()].concat();
+        payload.extend([10, 20, 30, 255, 40, 50, 60, 255, 1, 0]);
+        let low = root.path().join("low.bgl");
+        write_bgl(&low, &[(0x25, 1, placed_other(0x0c, 0.0, 0.0, &payload))]);
+        let (_, placements, report) = load_objects(
+            &[vec![low]],
+            None,
+            0.0,
+            0.0,
+            None,
+            None,
+            None,
+            OBJECT_RADIUS_M,
+        )
+        .unwrap();
+        assert!(placements.windsocks.is_empty());
+        assert_eq!(report.invalid, 1);
     }
 
     #[test]

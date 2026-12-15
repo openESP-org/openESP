@@ -38,8 +38,8 @@ What is missing, in roughly the order it hurts:
 
 - DLL gauges (`.gau` / `.dll`) are inspected, not executed. Running them
   needs a Windows PE host with the panel interface.
-- Windsock, beacon and effect placements are counted and reported during
-  scenery loading but not rendered yet.
+- Placed effects render only their static particles; moving particle
+  systems are reported during scenery loading, not approximated.
 - Plenty of simulator variables, events and model features are still
   unimplemented and are reported as unsupported rather than faked.
 

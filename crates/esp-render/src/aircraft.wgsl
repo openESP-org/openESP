@@ -95,6 +95,13 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         let fogged = weather_fog(weather_volume(colour.rgb, input.camera_relative_position), length(input.camera_relative_position));
         return vec4(precipitation(fogged, input.position.xy), colour.a);
     }
+    if draw.settings.y > 5.5 && draw.settings.y < 6.5 {
+        // Unlit vertex colour for lamps and effect proxies; alpha is
+        // the per-frame intensity the renderer writes into diffuse.
+        let lamp = vec4(input.tangent.xyz, colour.a);
+        let fogged = weather_fog(weather_volume(lamp.rgb, input.camera_relative_position), length(input.camera_relative_position));
+        return vec4(precipitation(fogged, input.position.xy), lamp.a);
+    }
     if draw.settings.y > 2.5 && draw.settings.y < 3.5 {
         colour = vec4(input.tangent.xyz, 1.0);
     }
