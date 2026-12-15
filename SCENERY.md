@@ -26,7 +26,8 @@ that every section renders: terrain elevation, photoreal terrain and CVX
 polygons still require the terrain pipeline; raster imagery and masks decode
 but are not yet drawn by that pipeline. PBR models are reported as
 unsupported. Supported MDL ground polygons load as placed library models.
-All content access is read-only.
+Placed windsocks, beacons and effects parse and are counted in the startup
+log, but do not render yet. All content access is read-only.
 
 ## Discovering installed scenery
 

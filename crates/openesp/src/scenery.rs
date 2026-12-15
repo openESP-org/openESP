@@ -240,6 +240,66 @@ pub(crate) fn objects_with_radius(
     simulator_root: Option<&Path>,
     radius_m: f64,
 ) -> Result<Vec<esp_render::SceneryObject>> {
+    let (objects, unrendered) = load_objects(
+        layers,
+        texture_directory,
+        latitude,
+        longitude,
+        ground,
+        reference_msl,
+        simulator_root,
+        radius_m,
+    )?;
+    if unrendered.total() > 0 {
+        eprintln!(
+            "scenery: {} windsock, {} beacon and {} effect placement(s) parsed but not rendered yet",
+            unrendered.windsocks, unrendered.beacons, unrendered.effects
+        );
+    }
+    Ok(objects)
+}
+
+/// Placed windsocks, beacons and effects inside the cull radius that no
+/// higher layer excludes. They parse but do not render yet, so loading
+/// reports them instead of dropping them silently.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Unrendered {
+    pub(crate) windsocks: usize,
+    pub(crate) beacons: usize,
+    pub(crate) effects: usize,
+}
+
+impl Unrendered {
+    fn total(&self) -> usize {
+        self.windsocks + self.beacons + self.effects
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OtherKind {
+    Windsock,
+    Beacon,
+    Effect,
+}
+
+struct OtherPlaced {
+    layer: usize,
+    kind: OtherKind,
+    latitude: f64,
+    longitude: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_objects(
+    layers: &[Vec<PathBuf>],
+    texture_directory: Option<&Path>,
+    latitude: f64,
+    longitude: f64,
+    ground: Option<&esp_sim::flight::ground::Ground>,
+    reference_msl: Option<f64>,
+    simulator_root: Option<&Path>,
+    radius_m: f64,
+) -> Result<(Vec<esp_render::SceneryObject>, Unrendered)> {
     use std::{
         collections::{HashMap, HashSet},
         sync::Arc,
@@ -247,6 +307,7 @@ pub(crate) fn objects_with_radius(
     let origin = Origin::new(latitude, longitude)?;
     let mut seen = HashSet::new();
     let mut placed = Vec::new();
+    let mut other = Vec::new();
     let mut exclusions = Vec::new();
     let mut libraries = Vec::new();
     let mut airport_elevation: Option<(f64, f64)> = None;
@@ -305,25 +366,45 @@ pub(crate) fn objects_with_radius(
                         let Some(object) = record.decode()? else {
                             continue;
                         };
-                        let esp_formats::bgl::scenery::Definition::Library { guid, scale } =
-                            object.definition
-                        else {
-                            continue;
-                        };
-                        ensure!(
-                            scale.is_finite() && scale > 0.0,
-                            "invalid scenery object scale"
-                        );
-                        placed.push(Placed {
-                            layer,
-                            guid: *guid.as_bytes(),
-                            scale,
-                            latitude: object.placement.latitude_degrees(),
-                            longitude: object.placement.longitude_degrees(),
-                            altitude_m: object.placement.altitude_meters(),
-                            flags: object.placement.flags,
-                            orientation: object.placement.orientation_degrees(),
-                        });
+                        use esp_formats::bgl::scenery::Definition;
+                        let latitude = object.placement.latitude_degrees();
+                        let longitude = object.placement.longitude_degrees();
+                        match object.definition {
+                            Definition::Library { guid, scale } => {
+                                ensure!(
+                                    scale.is_finite() && scale > 0.0,
+                                    "invalid scenery object scale"
+                                );
+                                placed.push(Placed {
+                                    layer,
+                                    guid: *guid.as_bytes(),
+                                    scale,
+                                    latitude,
+                                    longitude,
+                                    altitude_m: object.placement.altitude_meters(),
+                                    flags: object.placement.flags,
+                                    orientation: object.placement.orientation_degrees(),
+                                });
+                            }
+                            Definition::Windsock(_) => other.push(OtherPlaced {
+                                layer,
+                                kind: OtherKind::Windsock,
+                                latitude,
+                                longitude,
+                            }),
+                            Definition::Beacon { .. } => other.push(OtherPlaced {
+                                layer,
+                                kind: OtherKind::Beacon,
+                                latitude,
+                                longitude,
+                            }),
+                            Definition::Effect { .. } => other.push(OtherPlaced {
+                                layer,
+                                kind: OtherKind::Effect,
+                                latitude,
+                                longitude,
+                            }),
+                        }
                     }
                 }
             }
@@ -346,6 +427,28 @@ pub(crate) fn objects_with_radius(
             "scenery: excluded or culled {} of {total} placed model(s)",
             total - placed.len()
         );
+    }
+    let mut unrendered = Unrendered::default();
+    for object in &other {
+        let Ok((north, east)) = origin.local_position(object.latitude, object.longitude) else {
+            continue;
+        };
+        let excluded = exclusions.iter().any(|(layer, exclusion)| {
+            *layer > object.layer
+                && exclusion.contains(object.latitude, object.longitude)
+                && match object.kind {
+                    OtherKind::Windsock => exclusion.excludes_windsock(),
+                    OtherKind::Beacon => exclusion.excludes_beacon(),
+                    OtherKind::Effect => exclusion.excludes_effect(),
+                }
+        });
+        if north.hypot(east) <= radius_m && !excluded {
+            match object.kind {
+                OtherKind::Windsock => unrendered.windsocks += 1,
+                OtherKind::Beacon => unrendered.beacons += 1,
+                OtherKind::Effect => unrendered.effects += 1,
+            }
+        }
     }
     // Only models a retained placement references are decoded, so distant
     // and excluded scenery does not force its libraries to load.
@@ -412,7 +515,7 @@ pub(crate) fn objects_with_radius(
         });
     }
     eprintln!("scenery: loaded {} placed model(s)", result.len());
-    Ok(result)
+    Ok((result, unrendered))
 }
 
 mod global_models;
@@ -592,6 +695,15 @@ mod object_tests {
         record
     }
 
+    fn placed_other(kind: u16, latitude: f64, longitude: f64, payload: &[u8]) -> Vec<u8> {
+        let mut record = vec![0u8; 44 + payload.len()];
+        record[..2].copy_from_slice(&kind.to_le_bytes());
+        record[2..4].copy_from_slice(&((44 + payload.len()) as u16).to_le_bytes());
+        position(&mut record, 4, latitude, longitude);
+        record[44..].copy_from_slice(payload);
+        record
+    }
+
     fn library(guid: [u8; 16]) -> Vec<u8> {
         let mut body = b"MDLXMDLD".to_vec();
         body.extend(0u32.to_le_bytes());
@@ -705,6 +817,53 @@ mod object_tests {
         assert_eq!(load(10_000.0), 1);
         assert_eq!(load(OBJECT_RADIUS_M), 2);
         assert_eq!(load(400_000.0), 3);
+    }
+
+    #[test]
+    fn unrendered_placements_are_counted_after_culling_and_exclusions() {
+        let root = tempfile::tempdir().unwrap();
+        let guid = [7u8; 16];
+        let mut windsock_payload = [3.0f32.to_le_bytes(), 2.0f32.to_le_bytes()].concat();
+        windsock_payload.extend([10, 20, 30, 255, 40, 50, 60, 255, 1, 0]);
+        let mut effect_payload = vec![0u8; 80];
+        effect_payload[..6].copy_from_slice(b"fx_nav");
+        effect_payload.extend(b"DAY=1\0");
+        let mut placements = placed(0.0, 0.0, guid);
+        placements.extend(placed_other(0x0c, 0.1, 0.1, &windsock_payload));
+        placements.extend(placed_other(0x0c, 2.0, 2.0, &windsock_payload));
+        placements.extend(placed_other(0x11, 0.0, 0.0, &[0xf5, 1, 0, 0]));
+        placements.extend(placed_other(0x0d, 0.0, 0.0, &effect_payload));
+        let low = root.path().join("low.bgl");
+        write_bgl(&low, &[(0x25, 1, placements), (0x2b, 5, library(guid))]);
+        let load = |layers: &[Vec<PathBuf>]| {
+            load_objects(layers, None, 0.0, 0.0, None, None, None, OBJECT_RADIUS_M).unwrap()
+        };
+        // The far windsock is culled; the near one, the beacon and the
+        // effect are counted, and the library model still renders.
+        let (models, unrendered) = load(&[vec![low.clone()]]);
+        assert_eq!(models.len(), 1);
+        assert_eq!(
+            unrendered,
+            Unrendered {
+                windsocks: 1,
+                beacons: 1,
+                effects: 1
+            }
+        );
+        // A higher windsock-only exclusion removes the near windsock
+        // from the count and leaves the rest alone.
+        let high = root.path().join("high.bgl");
+        write_bgl(&high, &[(0x2e, 1, exclusion(1 << 10))]);
+        let (models, unrendered) = load(&[vec![low], vec![high]]);
+        assert_eq!(models.len(), 1);
+        assert_eq!(
+            unrendered,
+            Unrendered {
+                windsocks: 0,
+                beacons: 1,
+                effects: 1
+            }
+        );
     }
 
     #[test]
