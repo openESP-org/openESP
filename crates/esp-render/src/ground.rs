@@ -696,7 +696,15 @@ mod tests {
                             diffuse: [1.0; 4],
                             settings: [0.0; 4],
                             pbr: [0.0; 4],
-                            normal_settings: [1.0, -1.0, f32::from(image.normal_x_in_alpha), 0.0],
+                            normal_settings: [
+                                1.0,
+                                -1.0,
+                                crate::material::normal_encoding(
+                                    image.normal_x_in_alpha,
+                                    image.signed,
+                                ),
+                                0.0,
+                            ],
                         },
                         blended: false,
                         node: None,

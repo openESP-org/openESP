@@ -600,7 +600,7 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let mut textures: HashMap<String, (wgpu::TextureView, bool, bool)> = HashMap::new();
+        let mut textures: HashMap<String, (wgpu::TextureView, bool, bool, bool)> = HashMap::new();
         let mut panels = HashMap::new();
         let mut upload = |model: &Model,
                           texture_root: Option<&std::path::Path>|
@@ -637,7 +637,7 @@ impl Renderer {
                         "{}|{name}",
                         texture_root.map_or_else(String::new, |p| p.to_string_lossy().into_owned())
                     );
-                    if let Some((view, flip, _)) = textures.get(&cache_key) {
+                    if let Some((view, flip, _, _)) = textures.get(&cache_key) {
                         flip_v = *flip;
                         view.clone()
                     } else {
@@ -680,7 +680,7 @@ impl Renderer {
                         if is_panel {
                             panels.insert(name.to_ascii_uppercase(), uploaded);
                         }
-                        textures.insert(cache_key, (view.clone(), flip_v, false));
+                        textures.insert(cache_key, (view.clone(), flip_v, false, false));
                         view
                     }
                 } else {
@@ -758,7 +758,7 @@ impl Renderer {
                             pbr.metallic.clamp(0.0, 1.0),
                             1.0 - pbr.smoothness.clamp(0.0, 1.0),
                             1.0,
-                            if let Some((_, metallic_flip, _)) = &metallic {
+                            if let Some((_, metallic_flip, _, _)) = &metallic {
                                 if *metallic_flip == flip_v { 1.0 } else { 2.0 }
                             } else {
                                 0.0
@@ -766,30 +766,30 @@ impl Renderer {
                         ]
                     }),
                     normal_settings: {
-                        let mut settings =
-                            normal_map
-                                .as_ref()
-                                .map_or([0.0; 4], |(_, normal_flip, alpha)| {
-                                    let scale = if material.pbr.is_none()
-                                        && material.source.bump_scale.is_finite()
-                                        && material.source.bump_scale > 0.0
-                                    {
-                                        material.source.bump_scale
+                        let mut settings = normal_map.as_ref().map_or(
+                            [0.0; 4],
+                            |(_, normal_flip, alpha, signed)| {
+                                let scale = if material.pbr.is_none()
+                                    && material.source.bump_scale.is_finite()
+                                    && material.source.bump_scale > 0.0
+                                {
+                                    material.source.bump_scale
+                                } else {
+                                    1.0
+                                };
+                                [
+                                    1.0,
+                                    if *normal_flip == flip_v {
+                                        -scale
                                     } else {
-                                        1.0
-                                    };
-                                    [
-                                        1.0,
-                                        if *normal_flip == flip_v {
-                                            -scale
-                                        } else {
-                                            scale
-                                        },
-                                        if *alpha { 1.0 } else { 0.0 },
-                                        0.0,
-                                    ]
-                                });
-                        settings[3] = emissive.as_ref().map_or(0.0, |(_, emissive_flip, _)| {
+                                        scale
+                                    },
+                                    material::normal_encoding(*alpha, *signed),
+                                    0.0,
+                                ]
+                            },
+                        );
+                        settings[3] = emissive.as_ref().map_or(0.0, |(_, emissive_flip, _, _)| {
                             material::emissive_mode(
                                 material.source.flags,
                                 material.source.flags2,
@@ -814,9 +814,9 @@ impl Renderer {
                             || material.source.destination_blend != 1,
                         node: Some(mesh.node),
                         pipeline: pipeline_index,
-                        metallic_map: metallic.as_ref().map(|(view, _, _)| view),
-                        normal_map: normal_map.as_ref().map(|(view, _, _)| view),
-                        emissive_map: emissive.as_ref().map(|(view, _, _)| view),
+                        metallic_map: metallic.as_ref().map(|(view, _, _, _)| view),
+                        normal_map: normal_map.as_ref().map(|(view, _, _, _)| view),
+                        emissive_map: emissive.as_ref().map(|(view, _, _, _)| view),
                     },
                 ));
             }

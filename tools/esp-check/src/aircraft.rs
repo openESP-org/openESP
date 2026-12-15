@@ -210,7 +210,11 @@ fn check_textures(report: &mut Report, aircraft: &Aircraft, cache: &mut PathCach
                             Format::Bc2 => "BC2",
                             Format::Bc3 => "BC3",
                             Format::Bc4 => "BC4",
+                            Format::Bc4Snorm => "BC4 SNORM",
                             Format::Bc5 => "BC5",
+                            Format::Bc5Snorm => "BC5 SNORM",
+                            Format::Bc6hUf16 => "BC6H UF16",
+                            Format::Bc6hSf16 => "BC6H SF16",
                             Format::Bc7 => "BC7",
                         }
                         .into(),

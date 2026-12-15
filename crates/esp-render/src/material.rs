@@ -32,9 +32,9 @@ pub(super) fn linear_texture(
     aircraft: &esp_assets::Aircraft,
     root: Option<&Path>,
     compressed: bool,
-    cache: &mut HashMap<String, (wgpu::TextureView, bool, bool)>,
+    cache: &mut HashMap<String, (wgpu::TextureView, bool, bool, bool)>,
     name: Option<&str>,
-) -> Result<Option<(wgpu::TextureView, bool, bool)>> {
+) -> Result<Option<(wgpu::TextureView, bool, bool, bool)>> {
     texture(
         device, queue, aircraft, root, compressed, cache, name, false,
     )
@@ -47,17 +47,17 @@ pub(super) fn texture(
     aircraft: &esp_assets::Aircraft,
     root: Option<&Path>,
     compressed: bool,
-    cache: &mut HashMap<String, (wgpu::TextureView, bool, bool)>,
+    cache: &mut HashMap<String, (wgpu::TextureView, bool, bool, bool)>,
     name: Option<&str>,
     srgb: bool,
-) -> Result<Option<(wgpu::TextureView, bool, bool)>> {
+) -> Result<Option<(wgpu::TextureView, bool, bool, bool)>> {
     let Some(name) = name else { return Ok(None) };
     let key = format!(
         "{srgb}|{}|{name}",
         root.map_or_else(String::new, |p| p.to_string_lossy().into_owned())
     );
-    if let Some((view, flip, alpha)) = cache.get(&key) {
-        return Ok(Some((view.clone(), *flip, *alpha)));
+    if let Some((view, flip, alpha, signed)) = cache.get(&key) {
+        return Ok(Some((view.clone(), *flip, *alpha, *signed)));
     }
     let resolved = if let Some(root) = root {
         esp_assets::resolve_texture(root, name).map(Some)
@@ -69,16 +69,29 @@ pub(super) fn texture(
             let image = texture::Texture::load(&path, compressed)?;
             let flip = image.flip_v;
             let alpha = image.normal_x_in_alpha;
+            let signed = image.signed;
             let view = super::upload_texture_with_color_space(device, queue, &image, srgb)?
                 .create_view(&Default::default());
-            cache.insert(key, (view.clone(), flip, alpha));
-            Ok(Some((view, flip, alpha)))
+            cache.insert(key, (view.clone(), flip, alpha, signed));
+            Ok(Some((view, flip, alpha, signed)))
         }
         Ok(None) => Ok(None),
         Err(error) => {
             eprintln!("material data texture: {error}");
             Ok(None)
         }
+    }
+}
+
+/// Normal map encoding for the shader: 0 is XY in RG expanded
+/// from 0..1, 1 is X in alpha, 2 is signed XY already in -1..1.
+pub(super) fn normal_encoding(x_in_alpha: bool, signed: bool) -> f32 {
+    if signed {
+        2.0
+    } else if x_in_alpha {
+        1.0
+    } else {
+        0.0
     }
 }
 
@@ -89,7 +102,11 @@ pub(super) fn texture_format(format: texture::Format, srgb: bool) -> wgpu::Textu
         (texture::Format::Bc2, true) => wgpu::TextureFormat::Bc2RgbaUnormSrgb,
         (texture::Format::Bc3, true) => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
         (texture::Format::Bc4, _) => wgpu::TextureFormat::Bc4RUnorm,
+        (texture::Format::Bc4Snorm, _) => wgpu::TextureFormat::Bc4RSnorm,
         (texture::Format::Bc5, _) => wgpu::TextureFormat::Bc5RgUnorm,
+        (texture::Format::Bc5Snorm, _) => wgpu::TextureFormat::Bc5RgSnorm,
+        (texture::Format::Bc6hUf16, _) => wgpu::TextureFormat::Bc6hRgbUfloat,
+        (texture::Format::Bc6hSf16, _) => wgpu::TextureFormat::Bc6hRgbFloat,
         (texture::Format::Bc7, true) => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
         (texture::Format::Rgba8, false) => wgpu::TextureFormat::Rgba8Unorm,
         (texture::Format::Bc1, false) => wgpu::TextureFormat::Bc1RgbaUnorm,
