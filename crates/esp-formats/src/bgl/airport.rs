@@ -4,6 +4,7 @@ use super::{Bgl, Directory, Error, range};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Airport {
     pub ident: String,
+    pub region: String,
     pub latitude: f64,
     pub longitude: f64,
     pub elevation_m: f64,
@@ -13,6 +14,8 @@ pub struct Airport {
     pub taxi_parkings: Vec<TaxiParking>,
     pub taxi_paths: Vec<TaxiPath>,
     pub aprons: Vec<Apron>,
+    /// Terminal waypoints defined inside the airport record.
+    pub waypoints: Vec<super::nav::Waypoint>,
     pub delete: Option<DeleteAirport>,
     /// A Prepar3D v5 airport or taxi record (0xab to 0xb0) was present.
     pub uses_v5_records: bool,
@@ -159,16 +162,34 @@ fn u32_at(data: &[u8], offset: usize) -> Result<u32, Error> {
 fn f32_at(data: &[u8], offset: usize) -> Result<f32, Error> {
     Ok(f32::from_bits(u32_at(data, offset)?))
 }
-fn position(data: &[u8], offset: usize) -> Result<(f64, f64, f64), Error> {
+pub(super) fn position(data: &[u8], offset: usize) -> Result<(f64, f64, f64), Error> {
     let longitude = f64::from(u32_at(data, offset)?) * (360.0 / 805_306_368.0) - 180.0;
     let latitude = 90.0 - f64::from(u32_at(data, offset + 4)?) * (180.0 / 536_870_912.0);
     let altitude = i32::from_le_bytes(range(data, (offset + 8) as u64, 4)?.try_into().unwrap());
     Ok((latitude, longitude, f64::from(altitude) / 1000.0))
 }
-fn ident(encoded: u32) -> String {
+pub(super) fn ident(encoded: u32) -> String {
     let mut value = encoded >> 5;
     let mut bytes = Vec::new();
     while value != 0 && bytes.len() < 5 {
+        let digit = value % 38;
+        match digit {
+            2..=11 => bytes.push(b'0' + (digit - 2) as u8),
+            12..=37 => bytes.push(b'A' + (digit - 12) as u8),
+            _ => break,
+        }
+        value /= 38;
+    }
+    bytes.reverse();
+    String::from_utf8(bytes).unwrap()
+}
+
+/// A two-character region code, coded like an ident but not
+/// shifted left by five.
+pub(super) fn region(encoded: u32) -> String {
+    let mut value = encoded;
+    let mut bytes = Vec::new();
+    while value != 0 && bytes.len() < 2 {
         let digit = value % 38;
         match digit {
             2..=11 => bytes.push(b'0' + (digit - 2) as u8),
@@ -330,6 +351,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Airport>, Error> {
             let (latitude, longitude, elevation_m) = position(record, 12)?;
             let mut airport = Airport {
                 ident: ident(u32_at(record, 40)?),
+                region: region(u32_at(record, 44)?),
                 latitude,
                 longitude,
                 elevation_m,
@@ -339,6 +361,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Airport>, Error> {
                 taxi_parkings: Vec::new(),
                 taxi_paths: Vec::new(),
                 aprons: Vec::new(),
+                waypoints: Vec::new(),
                 delete: None,
                 uses_v5_records: kind == 0x00ab,
             };
@@ -371,6 +394,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Airport>, Error> {
                     0x0041 => airport.aprons.push(apron(child, 24)?),
                     0x00b0 => airport.aprons.push(apron(child, 28)?),
                     0x0033 => airport.delete = Some(delete_airport(child)?),
+                    0x0022 => airport.waypoints.push(super::nav::waypoint(child)?),
                     _ => {}
                 }
                 suboffset += child_size;

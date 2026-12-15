@@ -258,6 +258,7 @@ pub(super) fn merge_airports(layers: &[Vec<Airport>]) -> Option<Airport> {
     let first = layers.iter().find_map(|layer| layer.first())?;
     let mut merged = Airport {
         ident: first.ident.clone(),
+        region: first.region.clone(),
         latitude: first.latitude,
         longitude: first.longitude,
         elevation_m: first.elevation_m,
@@ -267,6 +268,7 @@ pub(super) fn merge_airports(layers: &[Vec<Airport>]) -> Option<Airport> {
         taxi_parkings: Vec::new(),
         taxi_paths: Vec::new(),
         aprons: Vec::new(),
+        waypoints: Vec::new(),
         delete: None,
         uses_v5_records: layers.iter().flatten().any(|a| a.uses_v5_records),
     };
@@ -545,6 +547,7 @@ mod tests {
         use esp_formats::bgl::airport::{Apron, Helipad, Runway, TaxiParking, TaxiPath, TaxiPoint};
         Airport {
             ident: "TEST".into(),
+            region: String::new(),
             latitude: 0.0,
             longitude: 0.0,
             elevation_m: 0.0,
@@ -595,6 +598,7 @@ mod tests {
                 draw_surface: true,
                 centerline: false,
             }],
+            waypoints: Vec::new(),
             aprons: vec![Apron {
                 surface: 0,
                 draw_surface: true,

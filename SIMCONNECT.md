@@ -71,17 +71,26 @@ naming the send id, never silence or a faked success.
   nobody created yet returns zeros rather than an exception.
   Areas are capped at 8192 bytes.
 - Facilities: `RequestFacilitiesList`, `SubscribeToFacilities`
-  and `UnsubscribeToFacilities`. Airport lists carry the airports
+  and `UnsubscribeToFacilities`. Lists carry the facilities
   within 200 km of a scan centre at the aircraft, found in the
-  installed simulator's stock APX files and the loaded scenery
-  layers (ident, position, elevation; region is empty, because
-  the BGL airport record region is not parsed), nearest first,
-  rescanned in the background after moving 100 km from the
-  centre. Until the first scan lands, and
-  with no install or scenery to scan, the list holds the loaded
-  airport only. Subscribers are sent the full list again when it
-  changes, not only the additions. Waypoint, NDB and VOR lists
-  are empty: those BGL records are not parsed yet.
+  installed simulator's stock APX, NVX and ATX files and the
+  loaded scenery layers, nearest first, rescanned in the
+  background after moving 100 km from the centre. Airports carry
+  ident, region, position and elevation. VOR lists carry VOR and
+  ILS stations (ident, region, position, elevation, magnetic
+  variation, frequency in Hz, and flags for nav signal,
+  localizer, glide slope and DME with the localizer heading and
+  glide slope position and angle when those subrecords exist).
+  NDB lists carry ident, region, position, elevation, magnetic
+  variation and frequency in Hz. Waypoint lists carry enroute
+  and terminal waypoints (ident, region, position, magnetic
+  variation; altitude is zero, the BGL waypoint record has
+  none). Later scenery layers override stock records with the
+  same ident and region. Until the first scan lands, and with no
+  install or scenery to scan, the airport list holds the loaded
+  airport only and the other lists are empty. Subscribers are
+  sent the full list again when it changes, not only the
+  additions.
 - Weather: `WeatherRequestInterpolatedObservation`,
   `WeatherRequestObservationAtStation`,
   `WeatherRequestObservationAtNearestStation`,
@@ -101,6 +110,20 @@ naming the send id, never silence or a faked success.
   DialogMode, FlightLoaded and FlightPlan
 - `SimConnect_RequestNotificationGroup` is accepted; dialog mode
   never happens here, so there is nothing to deliver
+- Menus and text: `MenuAddItem`, `MenuDeleteItem`,
+  `MenuAddSubItem` and `MenuDeleteSubItem` put items in a menu
+  bar drawn over the scene; clicking an item sends its event id
+  with its data value, and clicking a parent opens its
+  sub-items. Re-adding an event id replaces the item; deleting
+  an unknown id returns UNRECOGNIZED_ID. `SimConnect_Text`
+  draws print, scroll and menu text over the scene in the
+  requested colour for the requested duration (zero stays until
+  replaced or removed with empty text), sends DISPLAYED, and
+  sends REPLACED, REMOVED or TIMEOUT as the text comes down.
+  Scroll text is shown as a static block, not scrolled. While
+  menu text is up, the digit keys pick a choice and the client
+  gets MENU_SELECT_1 to MENU_SELECT_10 as event data. Items and
+  text are removed when their client closes or disconnects.
 - `SimConnect_CameraSetRelative6DOF`: the offset from the eyepoint
   (delta in meters, clamped to 5 m per axis; pitch, bank and
   heading in degrees, clamped to the SDK ranges) moves and turns
@@ -143,16 +166,20 @@ add-on test has to check.
 
 - FSUIPC offsets and its shared-memory IPC.
 - AI object creation, control and data requests on objects other
-  than the user aircraft. There is no AI traffic and no renderer
-  support for extra objects, so the four create calls return
+  than the user aircraft. The renderer builds its draw list once
+  at load (user aircraft, scenery placements, terrain) and
+  cannot add a model at runtime, and there is no lookup from a
+  container title to a model in the install, so a created
+  object could not be rendered or simulated; state-only objects
+  would be faked traffic. The four create calls return
   CREATE_OBJECT_FAILED and no assigned object id is ever sent;
   release, remove and set-flight-plan return UNRECOGNIZED_ID, or
   ILLEGAL_OPERATION for the user aircraft.
-- Menus, text, mission calls, flight load/save and flight plan
-  load, input mapping, `SetSystemState`, weather thermals and
-  weather mode calls, the EX1 event calls, and reserved keys. These are parsed and return exceptions
-  (LOAD_FLIGHTPLAN_FAILED for a flight plan load); there is no
-  menu or text overlay to show them on.
+- Mission calls, flight load/save and flight plan load, input
+  mapping, `SetSystemState`, weather thermals and weather mode
+  calls, the EX1 event calls, and reserved keys. These are
+  parsed and return exceptions (LOAD_FLIGHTPLAN_FAILED for a
+  flight plan load).
 - Waypoint, init-position and marker-state datum types, and
   variable-length strings.
 - Loading `dll.xml` modules in-process or launching `exe.xml`

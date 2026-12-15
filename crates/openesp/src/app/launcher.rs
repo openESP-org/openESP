@@ -812,7 +812,7 @@ impl Painter<'_> {
     }
 }
 
-fn load_fonts() -> (Option<FontArc>, Option<FontArc>) {
+pub(super) fn load_fonts() -> (Option<FontArc>, Option<FontArc>) {
     let mut database = fontdb::Database::new();
     database.load_system_fonts();
     let face = |bold: bool| {

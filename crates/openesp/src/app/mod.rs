@@ -59,6 +59,8 @@ struct App {
     simconnect_camera: esp_simconnect::CameraOffset,
     simconnect_facilities_scan: Option<mpsc::Receiver<Vec<esp_simconnect::Facility>>>,
     simconnect_facilities_centre: Option<(f64, f64)>,
+    simconnect_overlay: simconnect_overlay::Painter,
+    simconnect_open_menu: Option<u32>,
     live_weather: Option<LiveWeatherReceiver>,
     weather_position: Option<Arc<std::sync::Mutex<(f64, f64)>>>,
     weather_stations: Vec<esp_weather::StationObservation>,
@@ -126,6 +128,34 @@ impl App {
     /// offset since the last frame, in aircraft axes. The offset
     /// is absolute from the eyepoint, so only the difference
     /// moves the camera; a disconnect returns it to zero.
+    /// A left click on the SimConnect menu bar or an open
+    /// dropdown. Parents toggle their dropdown; other items
+    /// deliver their event to the owning client.
+    fn simconnect_menu_click(&mut self) -> bool {
+        let Some((x, y)) = self.cursor else {
+            return false;
+        };
+        let Some(hit) = self.simconnect_overlay.hit(x, y) else {
+            if self.simconnect_open_menu.take().is_some() {
+                return true;
+            }
+            return false;
+        };
+        if hit.parent {
+            self.simconnect_open_menu = if self.simconnect_open_menu == Some(hit.event_id) {
+                None
+            } else {
+                Some(hit.event_id)
+            };
+        } else {
+            self.simconnect_open_menu = None;
+            if let Some(hub) = &mut self.simconnect {
+                hub.select_menu_item(hit.event_id);
+            }
+        }
+        true
+    }
+
     fn apply_simconnect_camera(&mut self, offset: esp_simconnect::CameraOffset) {
         let applied = self.simconnect_camera;
         if offset == applied {
@@ -813,16 +843,22 @@ impl App {
         {
             // Keep the loaded airport even if the scan missed it.
             for facility in &self.simconnect_facilities {
-                if !facilities
-                    .iter()
-                    .any(|found| found.ident.eq_ignore_ascii_case(&facility.ident))
+                if facility.kind == esp_simconnect::FacilityKind::Airport
+                    && !facilities.iter().any(|found| {
+                        found.kind == esp_simconnect::FacilityKind::Airport
+                            && found.ident.eq_ignore_ascii_case(&facility.ident)
+                    })
                 {
                     facilities.insert(0, facility.clone());
                 }
             }
+            let count = |kind| facilities.iter().filter(|f| f.kind == kind).count();
             eprintln!(
-                "simconnect: {} airports in facilities list",
-                facilities.len()
+                "simconnect: facilities list {} airports, {} VOR, {} NDB, {} waypoints",
+                count(esp_simconnect::FacilityKind::Airport),
+                count(esp_simconnect::FacilityKind::Vor),
+                count(esp_simconnect::FacilityKind::Ndb),
+                count(esp_simconnect::FacilityKind::Waypoint),
             );
             self.simconnect_facilities = facilities;
             self.simconnect_facilities_scan = None;
@@ -897,6 +933,32 @@ impl App {
         }
         if let Some(offset) = simconnect_camera {
             self.apply_simconnect_camera(offset);
+        }
+        if let (Some(hub), Some(window)) = (&self.simconnect, &self.window) {
+            let overlay = hub.overlay();
+            if self.simconnect_open_menu.is_some_and(|open| {
+                !overlay
+                    .menu_items
+                    .iter()
+                    .any(|item| item.event_id == open && !item.sub_items.is_empty())
+            }) {
+                self.simconnect_open_menu = None;
+            }
+            let size = window.inner_size();
+            if let Some(image) = self.simconnect_overlay.image(
+                &overlay,
+                self.simconnect_open_menu,
+                size.width,
+                size.height,
+            ) && let Some(renderer) = &mut self.renderer
+            {
+                let image = image
+                    .as_ref()
+                    .map(|image| (image.width(), image.height(), image.as_raw().as_slice()));
+                if let Err(error) = renderer.set_overlay(image) {
+                    eprintln!("simconnect overlay: {error}");
+                }
+            }
         }
         if let Some(renderer) = &mut self.renderer {
             if let Some(state) = &self.exterior_state {
@@ -1018,6 +1080,8 @@ impl ApplicationHandler for App {
                     if let Err(error) = self.cockpit_mouse(MouseEvent::LeftRelease) {
                         eprintln!("cockpit release: {error}");
                     }
+                } else if self.simconnect_menu_click() {
+                    // Picked a SimConnect menu item; not a cockpit click.
                 } else if self.arguments.cockpit
                     && !self.mouse_look
                     && let Err(error) = self.cockpit_mouse(MouseEvent::LeftSingle)
@@ -1171,6 +1235,32 @@ impl ApplicationHandler for App {
                                         eprintln!("gear input: {error}");
                                     }
                                 }
+                                KeyCode::Digit1
+                                | KeyCode::Digit2
+                                | KeyCode::Digit3
+                                | KeyCode::Digit4
+                                | KeyCode::Digit5
+                                | KeyCode::Digit6
+                                | KeyCode::Digit7
+                                | KeyCode::Digit8
+                                | KeyCode::Digit9
+                                | KeyCode::Digit0 => {
+                                    let choice = match key {
+                                        KeyCode::Digit1 => 1,
+                                        KeyCode::Digit2 => 2,
+                                        KeyCode::Digit3 => 3,
+                                        KeyCode::Digit4 => 4,
+                                        KeyCode::Digit5 => 5,
+                                        KeyCode::Digit6 => 6,
+                                        KeyCode::Digit7 => 7,
+                                        KeyCode::Digit8 => 8,
+                                        KeyCode::Digit9 => 9,
+                                        _ => 10,
+                                    };
+                                    if let Some(hub) = &mut self.simconnect {
+                                        hub.select_text_menu(choice);
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -1225,12 +1315,14 @@ mod live_weather;
 mod scenery_cache;
 mod scenery_discovery;
 mod scenery_folder;
+mod simconnect_overlay;
 mod spawn;
 mod terrain;
 
-/// Scan stock and scenery-layer BGLs for airports within 200 km
-/// of a centre on a background thread, for SimConnect facilities
-/// lists. The loaded airport list stays in place until it lands.
+/// Scan stock and scenery-layer BGLs for airports and navaids
+/// within 200 km of a centre on a background thread, for
+/// SimConnect facilities lists. The loaded airport list stays in
+/// place until it lands.
 fn spawn_facilities_scan(
     arguments: &Arguments,
     centre: (f64, f64),
@@ -1245,17 +1337,85 @@ fn spawn_facilities_scan(
         arguments.scenery_layers.iter().flatten().cloned().collect();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let facilities =
-            esp_nav::airports::near(root.as_deref(), &extra, centre.0, centre.1, 200.0)
+        let found =
+            esp_nav::airports::facilities_near(root.as_deref(), &extra, centre.0, centre.1, 200.0);
+        let mut facilities: Vec<esp_simconnect::Facility> = found
+            .airports
+            .into_iter()
+            .map(|airport| {
+                esp_simconnect::Facility::airport(
+                    airport.ident,
+                    airport.region,
+                    airport.latitude,
+                    airport.longitude,
+                    airport.elevation_m,
+                )
+            })
+            .collect();
+        facilities.extend(found.vors.into_iter().map(|vor| {
+            // Flags name the fields that are really present: a
+            // localizer or glide slope only with its subrecord,
+            // DME with its subrecord or the DME flag bit, and a
+            // nav signal for VOR types other than ILS.
+            let mut flags = 0;
+            if vor.kind != 4 {
+                flags |= 1;
+            }
+            if vor.localizer.is_some() {
+                flags |= 2;
+            }
+            if vor.glide_slope.is_some() {
+                flags |= 4;
+            }
+            if vor.dme.is_some() || vor.flags & 0x10 != 0 {
+                flags |= 8;
+            }
+            let glide = vor.glide_slope.as_ref();
+            esp_simconnect::Facility {
+                kind: esp_simconnect::FacilityKind::Vor,
+                ident: vor.ident,
+                region: vor.region,
+                latitude: vor.latitude,
+                longitude: vor.longitude,
+                altitude_m: vor.elevation_m,
+                mag_var_deg: vor.mag_var_deg,
+                frequency_hz: vor.frequency_hz,
+                vor_flags: flags,
+                localizer_deg: vor
+                    .localizer
+                    .as_ref()
+                    .map_or(0.0, |localizer| localizer.heading_deg),
+                glide_latitude: glide.map_or(0.0, |glide| glide.latitude),
+                glide_longitude: glide.map_or(0.0, |glide| glide.longitude),
+                glide_altitude_m: glide.map_or(0.0, |glide| glide.elevation_m),
+                glide_slope_deg: glide.map_or(0.0, |glide| glide.pitch_deg),
+            }
+        }));
+        facilities.extend(found.ndbs.into_iter().map(|ndb| esp_simconnect::Facility {
+            kind: esp_simconnect::FacilityKind::Ndb,
+            ident: ndb.ident,
+            region: ndb.region,
+            latitude: ndb.latitude,
+            longitude: ndb.longitude,
+            altitude_m: ndb.elevation_m,
+            mag_var_deg: ndb.mag_var_deg,
+            frequency_hz: ndb.frequency_hz,
+            ..Default::default()
+        }));
+        facilities.extend(
+            found
+                .waypoints
                 .into_iter()
-                .map(|airport| esp_simconnect::Facility {
-                    ident: airport.ident,
-                    region: String::new(),
-                    latitude: airport.latitude,
-                    longitude: airport.longitude,
-                    altitude_m: airport.elevation_m,
-                })
-                .collect();
+                .map(|waypoint| esp_simconnect::Facility {
+                    kind: esp_simconnect::FacilityKind::Waypoint,
+                    ident: waypoint.ident,
+                    region: waypoint.region,
+                    latitude: waypoint.latitude,
+                    longitude: waypoint.longitude,
+                    mag_var_deg: waypoint.mag_var_deg,
+                    ..Default::default()
+                }),
+        );
         let _ = sender.send(facilities);
     });
     receiver
@@ -1549,12 +1709,14 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
     let simconnect_facilities = arguments
         .scenery_airport
         .iter()
-        .map(|airport| esp_simconnect::Facility {
-            ident: airport.ident.clone(),
-            region: String::new(),
-            latitude: airport.latitude,
-            longitude: airport.longitude,
-            altitude_m: airport.elevation_m,
+        .map(|airport| {
+            esp_simconnect::Facility::airport(
+                airport.ident.clone(),
+                airport.region.clone(),
+                airport.latitude,
+                airport.longitude,
+                airport.elevation_m,
+            )
         })
         .collect();
     let (simconnect_facilities_scan, simconnect_facilities_centre) =
@@ -1611,6 +1773,8 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         simconnect_camera: esp_simconnect::CameraOffset::default(),
         simconnect_facilities_scan,
         simconnect_facilities_centre,
+        simconnect_overlay: simconnect_overlay::Painter::new(),
+        simconnect_open_menu: None,
         live_weather,
         weather_position,
         weather_stations: Vec::new(),
@@ -2044,6 +2208,8 @@ mod tests {
             simconnect_camera: esp_simconnect::CameraOffset::default(),
             simconnect_facilities_scan: None,
             simconnect_facilities_centre: None,
+            simconnect_overlay: simconnect_overlay::Painter::new(),
+            simconnect_open_menu: None,
             live_weather: None,
             weather_position: None,
             weather_stations: Vec::new(),

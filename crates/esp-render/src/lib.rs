@@ -128,6 +128,7 @@ pub struct Renderer {
     pub aircraft_origin: DVec3,
     pub aircraft_rotation: Mat4,
     pub cockpit_eye: Option<DVec3>,
+    scene_overlay: overlay::SceneOverlay,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1138,6 +1139,7 @@ impl Renderer {
         let cockpit_eye = aircraft
             .eyepoint
             .map(|eye| aircraft_origin + eye.as_dvec3());
+        let scene_overlay = overlay::SceneOverlay::new(&device, config.format);
         let depth = depth_target(&device, &config, sample_count);
         let multisampled_color = color_target(&device, &config, sample_count);
         Ok(Self {
@@ -1179,6 +1181,7 @@ impl Renderer {
             aircraft_origin,
             aircraft_rotation: Mat4::IDENTITY,
             cockpit_eye,
+            scene_overlay,
         })
     }
 
@@ -1253,6 +1256,13 @@ impl Renderer {
             effects.update_model(cockpit, transforms, visible)?;
         }
         Ok(())
+    }
+
+    /// Set the RGBA image composited over the scene (client menu
+    /// and text), or clear it with None. Drawn after the scene
+    /// pass, so screenshots include it.
+    pub fn set_overlay(&mut self, image: Option<(u32, u32, &[u8])>) -> Result<()> {
+        self.scene_overlay.set(&self.device, &self.queue, image)
     }
 
     pub fn render(
@@ -1466,6 +1476,7 @@ impl Renderer {
                 effects.draw(&mut pass, weather.simulation_seconds, cockpit);
             }
         }
+        self.scene_overlay.draw(&mut encoder, &view);
         let capture = if screenshot.is_some() {
             anyhow::ensure!(
                 self.config.usage.contains(wgpu::TextureUsages::COPY_SRC),

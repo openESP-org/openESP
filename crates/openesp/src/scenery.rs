@@ -783,6 +783,7 @@ mod tests {
         };
         let mut airport = Airport {
             ident: "HEL1".into(),
+            region: String::new(),
             latitude: 0.0,
             longitude: 0.0,
             elevation_m: 0.0,
@@ -792,6 +793,7 @@ mod tests {
             taxi_parkings: vec![],
             taxi_paths: vec![],
             aprons: vec![],
+            waypoints: vec![],
             delete: None,
             uses_v5_records: false,
         };
