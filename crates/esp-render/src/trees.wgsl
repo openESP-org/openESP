@@ -211,7 +211,7 @@ fn tree_hash(p: vec2<f32>) -> f32 {
         colour = select(vec3(0.16, 0.11, 0.07), vec3(0.62, 0.60, 0.55),
             input.species > 1.5) * input.shade;
     }
-    colour *= mix(0.05, 1.0, daylight);
+    colour *= mix(0.010, 1.0, daylight);
     if camera.moon.w > 0.01 {
         let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
         colour += colour * vec3(0.55, 0.65, 0.85) * camera.moon.w * night * 0.6;

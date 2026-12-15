@@ -58,7 +58,9 @@ fn photo_grade(colour_in: vec3<f32>) -> vec3<f32> {
 fn haze_colour(ray: vec3<f32>) -> vec3<f32> {
     let sun = normalize(camera.sun.xyz);
     let daylight = smoothstep(-0.105, 0.087, sun.y);
-    var colour = mix(vec3(0.012, 0.016, 0.026), vec3(0.50, 0.58, 0.66), daylight);
+    var colour = mix(vec3(0.0025, 0.0035, 0.0060), vec3(0.50, 0.58, 0.66), daylight);
+    let night = 1.0 - smoothstep(-0.14, -0.02, sun.y);
+    colour += vec3(0.030, 0.017, 0.007) * night * exp(-max(ray.y, 0.0) * 7.0);
     let mu = dot(ray, sun);
     // Henyey-Greenstein forward lobe, g 0.65, scaled to a glow
     // rather than a second sun.
