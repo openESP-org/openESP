@@ -212,11 +212,19 @@ pub fn place(
     height: &dyn Fn(f64, f64) -> f64,
 ) -> Result<Placed> {
     place_with_descriptions(
-        annotation, cell, latitude, longitude, radius_m, height, None,
+        annotation,
+        cell,
+        latitude,
+        longitude,
+        [0.0, 0.0],
+        radius_m,
+        height,
+        None,
     )
 }
 
-/// As `place`, with tree sizes scaled by the autogen
+/// As `place`, culling around an east/north centre instead of
+/// the local origin, with tree sizes scaled by the autogen
 /// description grouping for each vegetation class where one
 /// resolves. The base size stays the fallback documented at
 /// the top of this module; only the relative scale is real.
@@ -225,6 +233,7 @@ pub fn place_with_descriptions(
     cell: Qmid,
     latitude: f64,
     longitude: f64,
+    centre: [f64; 2],
     radius_m: f64,
     height: &dyn Fn(f64, f64) -> f64,
     descriptions: Option<&Descriptions>,
@@ -234,7 +243,7 @@ pub fn place_with_descriptions(
         bounds: cell.bounds(),
     };
     let mut placed = Placed::default();
-    let near = |east: f64, north: f64| east.hypot(north) <= radius_m;
+    let near = |east: f64, north: f64| (east - centre[0]).hypot(north - centre[1]) <= radius_m;
 
     let mut add_building = |centre: [f64; 2], size: [f32; 2], axis: [f32; 2], height_m: f32| {
         if !near(centre[0], centre[1]) {
@@ -592,6 +601,7 @@ mod tests {
             cell,
             latitude,
             longitude,
+            [0.0, 0.0],
             50_000.0,
             &flat,
             Some(&descriptions),
@@ -605,5 +615,32 @@ mod tests {
             assert!((after.size[1] - (before.size[1] * 2.0).clamp(2.0, 60.0)).abs() < 0.01);
         }
         assert_eq!(plain.buildings, scaled.buildings);
+        // Culling follows the given centre, not the origin, so a
+        // streamed tile far from the start position still places.
+        let building = plain.buildings[0].centre;
+        let centred = place_with_descriptions(
+            &annotation(),
+            cell,
+            latitude,
+            longitude,
+            [building[0], building[2]],
+            100.0,
+            &flat,
+            None,
+        )
+        .unwrap();
+        assert_eq!(centred.buildings.len(), 1);
+        let away = place_with_descriptions(
+            &annotation(),
+            cell,
+            latitude,
+            longitude,
+            [building[0] + 10_000.0, building[2]],
+            100.0,
+            &flat,
+            None,
+        )
+        .unwrap();
+        assert!(away.buildings.is_empty());
     }
 }
