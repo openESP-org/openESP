@@ -708,3 +708,72 @@ fn cloud_resolution_error_and_cost_offscreen() {
         cost[1]
     );
 }
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn high_cloud_layer_is_thin_and_streaked_offscreen() {
+    let mut offscreen = Offscreen::new(512, 256);
+    offscreen.set_divisor(2);
+    let scene = |clouds: [[f32; 4]; 3]| {
+        sky_uniform(
+            glam::DVec3::new(0.0, 50.0, 0.0),
+            glam::DVec3::new(0.0, 50.3, 1.0),
+            [0.2, 0.85, 0.48, 50.0],
+            clouds,
+        )
+    };
+    let clear = offscreen.render(&scene([[0.0; 4]; 3]));
+    let low = offscreen.render(&scene([[660.0, 600.0, 0.75, 0.0], [0.0; 4], [0.0; 4]]));
+    let high = offscreen.render(&scene([[8000.0, 600.0, 0.75, 0.0], [0.0; 4], [0.0; 4]]));
+    let stats = |image: &[u8]| {
+        let mut mean = 0.0;
+        let mut covered = 0usize;
+        for (a, b) in clear
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(image.as_chunks::<4>().0.iter())
+        {
+            let diff = (0..3).map(|c| f64::from(a[c].abs_diff(b[c]))).sum::<f64>() / 3.0;
+            mean += diff;
+            covered += usize::from(diff > 10.0);
+        }
+        (mean / (512.0 * 256.0), covered as f64 / (512.0 * 256.0))
+    };
+    let (low_mean, low_covered) = stats(&low);
+    let (high_mean, high_covered) = stats(&high);
+    // Fibres stretched along x vary faster across y than along x.
+    let pixels = high.as_chunks::<4>().0;
+    let lum = |x: usize, y: usize| {
+        let p = &pixels[y * 512 + x];
+        (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0
+    };
+    let (mut dx, mut dy) = (0.0, 0.0);
+    for y in 0..127 {
+        for x in 0..511 {
+            dx += (lum(x, y) - lum(x + 1, y)).abs();
+            dy += (lum(x, y) - lum(x, y + 1)).abs();
+        }
+    }
+    eprintln!(
+        "low layer: mean diff {low_mean:.3}, covered {low_covered:.3}; high layer: mean diff {high_mean:.3}, covered {high_covered:.3}, gradient dx {dx:.0} dy {dy:.0}"
+    );
+    image::save_buffer(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/cloud-cirrus-headless.png"),
+        &high,
+        512,
+        256,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    assert!(
+        high_mean > 1.0 && high_mean < low_mean * 0.7,
+        "high layer not thinner than low: {high_mean} vs {low_mean}"
+    );
+    assert!(
+        high_covered > 0.03 && high_covered < low_covered,
+        "high layer coverage {high_covered} vs low {low_covered}"
+    );
+    assert!(dy > dx * 1.15, "high layer not streaked: dx {dx} dy {dy}");
+}
