@@ -306,8 +306,76 @@ pub fn fetch(station: &str) -> Result<Observation> {
 
 fn distance_km(latitude: f64, longitude: f64, other_lat: f64, other_lon: f64) -> f64 {
     let lat = (latitude - other_lat).to_radians();
-    let lon = (longitude - other_lon).to_radians() * latitude.to_radians().cos();
+    let lon_delta = (longitude - other_lon + 180.0).rem_euclid(360.0) - 180.0;
+    let lon = lon_delta.to_radians() * latitude.to_radians().cos();
     (lat * lat + lon * lon).sqrt() * 6371.0
+}
+
+/// Decides when live weather must be refetched so the station set
+/// follows the aircraft on a long flight instead of staying centred on
+/// the departure airport. Times are seconds on any monotonic clock the
+/// caller chooses, which keeps the policy testable without a network.
+#[derive(Clone, Copy, Debug)]
+pub struct Follow {
+    radius_degrees: f64,
+    refresh_seconds: f64,
+    retry_seconds: f64,
+    center: Option<(f64, f64)>,
+    fetched_at: Option<f64>,
+    failed_at: Option<f64>,
+}
+
+impl Follow {
+    pub fn new(radius_degrees: f64, refresh_seconds: f64) -> Self {
+        Self {
+            radius_degrees,
+            refresh_seconds,
+            retry_seconds: 60.0,
+            center: None,
+            fetched_at: None,
+            failed_at: None,
+        }
+    }
+
+    pub fn radius_degrees(&self) -> f64 {
+        self.radius_degrees
+    }
+
+    pub fn center(&self) -> Option<(f64, f64)> {
+        self.center
+    }
+
+    pub fn should_fetch(&self, latitude: f64, longitude: f64, now: f64) -> bool {
+        if !latitude.is_finite() || !longitude.is_finite() || !now.is_finite() {
+            return false;
+        }
+        if self
+            .failed_at
+            .is_some_and(|failed| now - failed < self.retry_seconds)
+        {
+            return false;
+        }
+        match (self.center, self.fetched_at) {
+            (Some((center_lat, center_lon)), Some(fetched)) => {
+                // Refetch once the aircraft is halfway to the edge of
+                // the fetched box, or when the reports go stale.
+                distance_km(latitude, longitude, center_lat, center_lon)
+                    > self.radius_degrees * 55.5
+                    || now - fetched >= self.refresh_seconds
+            }
+            _ => true,
+        }
+    }
+
+    pub fn record_success(&mut self, latitude: f64, longitude: f64, now: f64) {
+        self.center = Some((latitude, longitude));
+        self.fetched_at = Some(now);
+        self.failed_at = None;
+    }
+
+    pub fn record_failure(&mut self, now: f64) {
+        self.failed_at = Some(now);
+    }
 }
 
 /// Blend station reports at a position with inverse-distance-squared
@@ -426,8 +494,28 @@ pub fn parse_area_json(text: &str) -> Result<Vec<StationObservation>> {
     Ok(stations)
 }
 
+fn area_boxes(latitude: f64, longitude: f64, radius_degrees: f64) -> Vec<String> {
+    let south = (latitude - radius_degrees).max(-90.0);
+    let north = (latitude + radius_degrees).min(90.0);
+    let longitude = (longitude + 180.0).rem_euclid(360.0) - 180.0;
+    let west = longitude - radius_degrees;
+    let east = longitude + radius_degrees;
+    let ranges = if west < -180.0 {
+        vec![(west + 360.0, 180.0), (-180.0, east)]
+    } else if east > 180.0 {
+        vec![(west, 180.0), (-180.0, east - 360.0)]
+    } else {
+        vec![(west, east)]
+    };
+    ranges
+        .into_iter()
+        .map(|(west, east)| format!("{south:.3},{west:.3},{north:.3},{east:.3}"))
+        .collect()
+}
+
 /// Fetch every reporting station in a box around a position, for
-/// interpolation as the aircraft moves between stations.
+/// interpolation as the aircraft moves between stations. A box that
+/// crosses the antimeridian is fetched as two boxes and merged.
 pub fn fetch_area(
     latitude: f64,
     longitude: f64,
@@ -440,28 +528,45 @@ pub fn fetch_area(
             && radius_degrees > 0.0,
         "invalid METAR area"
     );
-    let bbox = format!(
-        "{:.3},{:.3},{:.3},{:.3}",
-        (latitude - radius_degrees).max(-90.0),
-        (longitude - radius_degrees).max(-180.0),
-        (latitude + radius_degrees).min(90.0),
-        (longitude + radius_degrees).min(180.0)
-    );
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .build()
         .into();
-    let text = agent
-        .get("https://aviationweather.gov/api/data/metar")
-        .query("bbox", &bbox)
-        .query("format", "json")
-        .header("User-Agent", "openESP/0.1 (flight simulator)")
-        .call()
-        .context("fetching area METAR")?
-        .body_mut()
-        .read_to_string()
-        .context("reading area METAR")?;
-    parse_area_json(&text)
+    let mut stations: Vec<StationObservation> = Vec::new();
+    let mut last_error = None;
+    for bbox in area_boxes(latitude, longitude, radius_degrees) {
+        let fetched = agent
+            .get("https://aviationweather.gov/api/data/metar")
+            .query("bbox", &bbox)
+            .query("format", "json")
+            .header("User-Agent", "openESP/0.1 (flight simulator)")
+            .call()
+            .context("fetching area METAR")
+            .and_then(|mut response| {
+                response
+                    .body_mut()
+                    .read_to_string()
+                    .context("reading area METAR")
+            })
+            .and_then(|text| parse_area_json(&text));
+        match fetched {
+            Ok(found) => {
+                for station in found {
+                    if !stations
+                        .iter()
+                        .any(|kept| kept.observation.station == station.observation.station)
+                    {
+                        stations.push(station);
+                    }
+                }
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if stations.is_empty() {
+        return Err(last_error.context("no usable METAR stations in area")?);
+    }
+    Ok(stations)
 }
 
 #[cfg(test)]
@@ -629,6 +734,92 @@ mod tests {
         assert_eq!(stations[1].observation.gust_knots, Some(22.0));
         assert!(parse_area_json("[]").is_err());
         assert!(parse_area_json("not json").is_err());
+    }
+
+    #[test]
+    fn follow_refetches_as_the_aircraft_leaves_the_station_box() {
+        // Mock area fetch: two stations near the requested centre, with
+        // temperature rising to the east so interpolation shows movement.
+        let fetch = |latitude: f64, longitude: f64| -> Result<Vec<StationObservation>> {
+            let station = |id: &str, lon: f64| {
+                let temperature = (lon * 2.0).round() as i32;
+                StationObservation {
+                    observation: parse(
+                        &format!("{id} 081020Z 27010KT 9999 SCT040 {temperature:02}/05 Q1013"),
+                        id,
+                    )
+                    .unwrap(),
+                    latitude,
+                    longitude: lon,
+                }
+            };
+            Ok(vec![
+                station("AAAA", longitude - 0.5),
+                station("BBBB", longitude + 0.5),
+            ])
+        };
+        let mut follow = Follow::new(1.5, 600.0);
+        let mut stations = Vec::new();
+        let mut fetches = Vec::new();
+        // Three hours eastbound at about 200 knots from longitude 0.
+        for step in 0..=36 {
+            let now = f64::from(step) * 300.0;
+            let longitude = f64::from(step) * 0.28;
+            if follow.should_fetch(50.0, longitude, now) {
+                stations = fetch(50.0, longitude).unwrap();
+                follow.record_success(50.0, longitude, now);
+                fetches.push(longitude);
+            }
+        }
+        assert!(fetches.len() >= 6, "fetches at {fetches:?}");
+        assert!(fetches[0] == 0.0 && *fetches.last().unwrap() > 8.0);
+        let report = interpolate(&stations, 50.0, 10.08).unwrap();
+        assert!(
+            report.temperature_c.unwrap() > 15.0,
+            "weather stayed at departure: {:?}",
+            report.temperature_c
+        );
+        // A fresh fetch is not due immediately, a stale one is.
+        let (lat, lon) = follow.center().unwrap();
+        assert!(!follow.should_fetch(lat, lon, 10_800.0 + 60.0));
+        assert!(follow.should_fetch(lat, lon, 10_800.0 + 601.0));
+    }
+
+    #[test]
+    fn follow_backs_off_after_failure_and_keeps_the_old_centre() {
+        let mut follow = Follow::new(1.5, 600.0);
+        assert!(follow.should_fetch(50.0, 0.0, 0.0));
+        follow.record_success(50.0, 0.0, 0.0);
+        // Far away, but the failed refetch gates retries for a minute.
+        assert!(follow.should_fetch(50.0, 5.0, 300.0));
+        follow.record_failure(300.0);
+        assert!(!follow.should_fetch(50.0, 5.0, 330.0));
+        assert!(follow.should_fetch(50.0, 5.0, 361.0));
+        assert_eq!(follow.center(), Some((50.0, 0.0)));
+        assert!(!follow.should_fetch(f64::NAN, 0.0, 1000.0));
+    }
+
+    #[test]
+    fn interpolation_and_area_boxes_cross_the_antimeridian() {
+        let station = |raw: &str, id: &str, longitude: f64| StationObservation {
+            observation: parse(raw, id).unwrap(),
+            latitude: -40.0,
+            longitude,
+        };
+        let stations = vec![
+            station("AAAA 081020Z 27010KT 9999 10/05 Q1013", "AAAA", 179.5),
+            station("BBBB 081020Z 27010KT 9999 20/05 Q1013", "BBBB", -179.5),
+        ];
+        let middle = interpolate(&stations, -40.0, 180.0).unwrap();
+        assert!(
+            (middle.temperature_c.unwrap() - 15.0).abs() < 1.0,
+            "{:?}",
+            middle.temperature_c
+        );
+        assert_eq!(area_boxes(50.0, 0.0, 1.5).len(), 1);
+        let boxes = area_boxes(-40.0, 179.5, 1.5);
+        assert_eq!(boxes.len(), 2, "{boxes:?}");
+        assert!(boxes[0].contains("180.000") && boxes[1].starts_with("-41.500,-180.000"));
     }
 
     #[test]
