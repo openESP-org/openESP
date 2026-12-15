@@ -30,16 +30,16 @@ exists today:
   simulator, with seasonal texture selection.
 - Weather from live METAR or manual settings: wind, pressure, temperature,
   visibility, precipitation, and ray-marched volumetric cloud layers with
-  cloud shadows.
+  cloud shadows. Clouds march at half resolution by default
+  (`--cloud-resolution full|half|quarter`); high layers render as cirrus.
 - Navigation: airports, VOR, ILS and DME facilities, magnetic variation.
 
 What is missing, in roughly the order it hurts:
 
-- No launcher or menus yet. Everything is command line.
 - DLL gauges (`.gau` / `.dll`) are inspected, not executed. Running them
   needs a Windows PE host with the panel interface.
-- Scenery discovery has no persistent index or geographic culling yet;
-  every discovered folder is scanned at startup. See `SCENERY.md`.
+- Windsock, beacon and effect placements are counted and reported during
+  scenery loading but not rendered yet.
 - Plenty of simulator variables, events and model features are still
   unimplemented and are reported as unsupported rather than faked.
 
@@ -67,7 +67,12 @@ by default. Point `OPENESP_FSX_ROOT` at an installation, or
 
 ## Running
 
-An aircraft folder is the one required argument:
+With no arguments, openESP opens a free-flight menu: pick an installed
+simulator (or pass `--fsx-root` once), an aircraft and variant, an airport
+and runway or parking stand, weather and time of day, then fly. Aircraft
+are listed from the install's `SimObjects` folders.
+
+An aircraft folder can also be given directly:
 
 ```sh
 cargo run --release -p openesp -- --aircraft /path/to/SimObjects/Airplanes/B737_800 --cockpit --airspeed 0 --engines-running
@@ -86,6 +91,8 @@ Useful options:
 - `--addon <path>` load a Prepar3D add-on package (an `add-on.xml` file
   or its folder); may be repeated and combined with `--scenery-cfg`.
 - `--live-weather` fetch METAR weather for the selected airport.
+- `--scenery-radius-km <km>` scenery cull radius, default 50. Folder scans
+  are cached in a persistent index, see `SCENERY.md`.
 - `--utc-time 14:30` set the starting time of day.
 - `--screenshot frame.png --frames 120` render a fixed number of frames,
   save the last one and exit. Handy for checking graphics changes.
