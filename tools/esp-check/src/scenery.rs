@@ -386,6 +386,7 @@ fn check_bgl(report: &mut Report, path: &Path) -> (BTreeSet<uuid::Uuid>, BTreeSe
     for kind in &section_kinds {
         report.record(match *kind {
             3 => Feature::BglAirport,
+            0x25 => Feature::BglPlacedObjects,
             0x2b => Feature::BglLibrary,
             0x2e => Feature::BglExclusion,
             0x65 | 0x67..=0x6a | 0x6c | 0x6e..=0x6f | 0x78..=0x83 | 0x8c..=0x98 => {
