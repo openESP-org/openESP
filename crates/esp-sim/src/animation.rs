@@ -290,6 +290,7 @@ mod tests {
     #[test]
     fn maps_stream_ids_and_propagates_parent_visibility() {
         let model = Model {
+            compat: Default::default(),
             nodes: vec![
                 esp_assets::Node {
                     parent: Some(1),

@@ -29,6 +29,7 @@ pub struct Aircraft {
 }
 
 pub struct Model {
+    pub compat: ModelCompat,
     pub nodes: Vec<Node>,
     pub materials: Vec<Material>,
     pub lods: Vec<Lod>,
@@ -36,6 +37,23 @@ pub struct Model {
     pub visibility: Vec<animation::Visibility>,
     pub mouse_rectangles: Vec<ModelMouseRectangle>,
     pub effects: Vec<ModelEffect>,
+}
+
+/// What a model file uses that decides which simulator versions it
+/// belongs to. Recorded at load so tools can report it without
+/// re-reading the file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelCompat {
+    /// RIFF form: MDLX, PV20 or PV44. Zeroed for synthetic models.
+    pub form: [u8; 4],
+    pub pbr_materials: usize,
+    /// A PBR material carries trailing data this loader drops, as
+    /// Prepar3D v6 extra PBR options do.
+    pub pbr_extra_data: bool,
+    pub material3: bool,
+    pub index32: bool,
+    /// Section ids preserved by the parser but not consumed.
+    pub unknown_sections: Vec<[u8; 4]>,
 }
 
 pub struct ModelEffect {
@@ -81,26 +99,52 @@ pub struct Mesh {
     pub bones: Option<Vec<usize>>,
 }
 
+/// Directory listings cached across lookups. Resolving many textures
+/// from one folder otherwise re-reads the whole directory per name.
+/// Listings are a snapshot: files added after the first lookup in a
+/// directory are not seen.
+#[derive(Default)]
+pub struct PathCache {
+    listings: HashMap<PathBuf, Vec<(String, PathBuf)>>,
+}
+
+impl PathCache {
+    fn listing(&mut self, directory: &Path) -> Result<&[(String, PathBuf)]> {
+        if !self.listings.contains_key(directory) {
+            let mut entries = Vec::new();
+            for entry in std::fs::read_dir(directory)
+                .with_context(|| format!("reading {}", directory.display()))?
+            {
+                let entry = entry?;
+                entries.push((
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.path(),
+                ));
+            }
+            self.listings.insert(directory.to_path_buf(), entries);
+        }
+        Ok(&self.listings[directory])
+    }
+}
+
 pub fn resolve_path(base: &Path, name: &str) -> Result<PathBuf> {
+    resolve_path_with(base, name, &mut PathCache::default())
+}
+
+pub fn resolve_path_with(base: &Path, name: &str, cache: &mut PathCache) -> Result<PathBuf> {
     let normalized = name.replace('\\', "/");
     let mut path = base.to_path_buf();
     for component in Path::new(&normalized).components() {
         match component {
             Component::Normal(name) => {
+                let wanted = name.to_string_lossy();
                 let mut found = None;
-                for entry in std::fs::read_dir(&path)
-                    .with_context(|| format!("reading {}", path.display()))?
-                {
-                    let entry = entry?;
-                    if entry
-                        .file_name()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&name.to_string_lossy())
-                    {
+                for (entry_name, entry_path) in cache.listing(&path)? {
+                    if entry_name.eq_ignore_ascii_case(&wanted) {
                         if found.is_some() {
                             bail!("ambiguous path {} in {}", name.display(), path.display());
                         }
-                        found = Some(entry.path());
+                        found = Some(entry_path.clone());
                     }
                 }
                 path = found
@@ -291,11 +335,15 @@ impl Aircraft {
     }
 
     pub fn texture_path(&self, name: &str) -> Result<Option<PathBuf>> {
+        self.texture_path_with(name, &mut PathCache::default())
+    }
+
+    pub fn texture_path_with(&self, name: &str, cache: &mut PathCache) -> Result<Option<PathBuf>> {
         if name.starts_with('$') {
             return Ok(None);
         }
         for directory in &self.texture_directories {
-            if let Ok(path) = resolve_path(directory, name) {
+            if let Ok(path) = resolve_path_with(directory, name, cache) {
                 return Ok(Some(path));
             }
             let alternative =
@@ -304,7 +352,7 @@ impl Aircraft {
                 } else {
                     "dds"
                 });
-            if let Ok(path) = resolve_path(directory, &alternative.to_string_lossy()) {
+            if let Ok(path) = resolve_path_with(directory, &alternative.to_string_lossy(), cache) {
                 return Ok(Some(path));
             }
         }
@@ -320,7 +368,34 @@ impl Model {
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let decoded = mdl::Model::parse(bytes)?.decode()?;
+        let form = decoded.form;
+        let mut unknown_sections: Vec<[u8; 4]> = Vec::new();
+        for chunk in &decoded.unknown {
+            if !unknown_sections.contains(&chunk.id) {
+                unknown_sections.push(chunk.id);
+            }
+        }
         let data = decoded.exterior.context("model has no MDLD data")?;
+        for id in data.unknown_sections() {
+            if !unknown_sections.contains(&id) {
+                unknown_sections.push(id);
+            }
+        }
+        if let Some(shadow) = &decoded.shadow {
+            for id in shadow.unknown_sections() {
+                if !unknown_sections.contains(&id) {
+                    unknown_sections.push(id);
+                }
+            }
+        }
+        let compat = ModelCompat {
+            form,
+            pbr_materials: data.pbr_materials.len(),
+            pbr_extra_data: data.pbr_materials.iter().any(|m| m.extra_nonzero()),
+            material3: data.material3,
+            index32: data.index32,
+            unknown_sections,
+        };
         let parents = mdl::scene::parents(&data.nodes)?;
         let animations = animation::animations(&data)?;
         let visibility = animation::visibility(&data)?;
@@ -428,6 +503,9 @@ impl Model {
             materials.push(pbr::load(material, &data.textures)?);
         }
         let mut lods = Vec::new();
+        // Parts sharing a vertex buffer share its bone map. Rebuilding
+        // it per part revalidates every skin weight in the buffer.
+        let mut bone_cache: HashMap<i32, Option<Vec<usize>>> = HashMap::new();
         for lod in &data.lods {
             let mut meshes = Vec::new();
             for part in &lod.parts {
@@ -463,7 +541,14 @@ impl Model {
                     material: part.material as usize,
                     mouse_rectangle: part.mouse_rectangle,
                     skin_weights: geometry.skin_weights.map(<[_]>::to_vec),
-                    bones: data.bone_nodes(part.vertex_buffer)?,
+                    bones: match bone_cache.get(&part.vertex_buffer) {
+                        Some(bones) => bones.clone(),
+                        None => {
+                            let bones = data.bone_nodes(part.vertex_buffer)?;
+                            bone_cache.insert(part.vertex_buffer, bones.clone());
+                            bones
+                        }
+                    },
                 });
             }
             lods.push(Lod {
@@ -473,6 +558,7 @@ impl Model {
         }
         lods.sort_by_key(|lod| std::cmp::Reverse(lod.level));
         Ok(Self {
+            compat,
             nodes,
             materials,
             lods,
@@ -538,6 +624,27 @@ mod tests {
     }
 
     #[test]
+    fn cached_resolution_matches_uncached_and_snapshots_listings() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("Texture")).unwrap();
+        std::fs::write(temp.path().join("Texture/a.dds"), []).unwrap();
+        std::fs::write(temp.path().join("Texture/b.dds"), []).unwrap();
+        let mut cache = PathCache::default();
+        for name in ["texture\\A.DDS", "texture\\b.dds"] {
+            assert_eq!(
+                resolve_path_with(temp.path(), name, &mut cache).unwrap(),
+                resolve_path(temp.path(), name).unwrap()
+            );
+        }
+        assert!(resolve_path_with(temp.path(), "texture\\missing.dds", &mut cache).is_err());
+        // A file added after the listing was cached is not seen until
+        // a fresh cache is used.
+        std::fs::write(temp.path().join("Texture/c.dds"), []).unwrap();
+        assert!(resolve_path_with(temp.path(), "texture\\c.dds", &mut cache).is_err());
+        assert!(resolve_path(temp.path(), "texture\\c.dds").is_ok());
+    }
+
+    #[test]
     fn resolves_model_aliases_across_objects_and_simulator_root() {
         let temp = tempfile::tempdir().unwrap();
         let category = temp.path().join("SimObjects/Airplanes");
@@ -575,6 +682,7 @@ mod tests {
     #[test]
     fn composes_out_of_order_node_hierarchy() {
         let mut model = Model {
+            compat: ModelCompat::default(),
             nodes: vec![
                 Node {
                     parent: Some(1),

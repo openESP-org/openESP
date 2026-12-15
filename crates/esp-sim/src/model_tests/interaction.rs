@@ -8,6 +8,7 @@ use esp_script::{Host, Reference};
 #[test]
 fn filters_mouse_flags_and_rejects_unsupported_callbacks() {
     let mut model = Model {
+        compat: Default::default(),
         nodes: vec![],
         materials: vec![],
         lods: vec![],

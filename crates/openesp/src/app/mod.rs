@@ -1697,6 +1697,7 @@ mod tests {
             .mouse_event(MouseEvent::LeftSingle, &areas, [0.5, 0.5], &mut variables)
             .unwrap();
         let empty_model = || esp_assets::Model {
+            compat: Default::default(),
             nodes: vec![],
             materials: vec![],
             lods: vec![],
