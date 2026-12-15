@@ -134,7 +134,7 @@ fn history_compatible(previous: &PreviousFrame, uniform: &CameraUniform) -> bool
         + uniform.sun[2] * previous.sun[2])
         / (uniform.sun[..3].iter().map(|c| c * c).sum::<f32>().sqrt()
             * previous.sun.iter().map(|c| c * c).sum::<f32>().sqrt());
-    if !(sun_dot >= 0.998) {
+    if sun_dot < 0.998 || sun_dot.is_nan() {
         return false;
     }
     // Layer changes are discrete weather updates, not motion.
