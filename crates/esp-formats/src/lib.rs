@@ -2,6 +2,7 @@
 pub mod addon;
 pub mod air;
 pub mod autogen;
+pub mod autogen_descriptions;
 pub mod bgl;
 pub mod cabinet;
 pub mod cfg;
