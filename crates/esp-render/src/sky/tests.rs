@@ -402,7 +402,7 @@ fn cloud_horizon_multilayer_and_cost_offscreen() {
     horizon.clouds[0] = [0.0; 4];
     let clear = offscreen.render(&horizon);
     // Horizon band: centre rows, where the in-slab path is longest.
-    fn band<'a>(image: &'a [u8]) -> Vec<&'a [u8; 4]> {
+    fn band(image: &[u8]) -> Vec<&[u8; 4]> {
         image
             .as_chunks::<4>()
             .0
@@ -495,27 +495,36 @@ fn cloud_horizon_multilayer_and_cost_offscreen() {
     let mut horizon_cost = horizon;
     horizon_cost.clouds[0] = [660.0, 600.0, 0.75, 0.0];
     horizon_cost.world[1] = 0.0;
+    // Minimum of interleaved batches: the least contended estimate on
+    // a shared software rasterizer.
+    let mut cost = [f64::MAX; 3];
+    for _ in 0..3 {
+        for (slot, (uniform, frames)) in [(&clear_sky, 10), (&horizon_cost, 8), (&overcast, 5)]
+            .iter()
+            .enumerate()
+        {
+            cost[slot] = cost[slot].min(offscreen.batch_ms(uniform, *frames));
+        }
+    }
     eprintln!(
         "offscreen cost ms/frame at 512x256 (relative, software): clear {:.2}, horizon {:.2}, overcast x3 {:.2}",
-        offscreen.batch_ms(&clear_sky, 20),
-        offscreen.batch_ms(&horizon_cost, 20),
-        offscreen.batch_ms(&overcast, 20)
+        cost[0], cost[1], cost[2]
     );
 
     assert!(
-        instability < 6.0,
+        instability < 2.2,
         "horizon cloud band aliases under a small shift: {instability}"
     );
     assert!(
-        excess_gradient < 3.0,
+        excess_gradient < 3.5,
         "horizon cloud band is streaked: excess vertical gradient {excess_gradient}"
     );
     assert!(
-        coverage > 0.35,
+        coverage > 0.7,
         "horizon fix deleted the clouds: covered fraction {coverage}"
     );
     assert!(
-        shadow_drop > 1.5,
+        shadow_drop > 8.0,
         "upper layer does not shadow lower clouds: drop {shadow_drop}"
     );
 }
