@@ -832,7 +832,11 @@ impl Host for Variables {
                 });
             }
         }
-        let local = reference.category == 'L' || reference.category == 'G';
+        // C: variables belong to gauge modules such as the stock GPS
+        // (C:fs9gps:...). No module runs here, so they behave like local
+        // variables: writes are stored, unwritten reads default to
+        // 0 or empty text depending on the requested unit.
+        let local = matches!(reference.category, 'L' | 'G' | 'C');
         let Some(variable) = self.values.get(&(
             reference.category,
             variable_name(reference.category, &reference.name).into_owned(),
@@ -856,7 +860,11 @@ impl Host for Variables {
                     });
             }
             if local {
-                return Ok(Value::Number(0.0));
+                return Ok(if reference.unit.as_deref() == Some("string") {
+                    Value::Text(String::new())
+                } else {
+                    Value::Number(0.0)
+                });
             }
             return Err(Error::Variable(format!(
                 "{}:{}, {}",
@@ -866,7 +874,17 @@ impl Host for Variables {
             )));
         };
         if local || variable.unit == reference.unit {
-            return Ok(variable.value.clone());
+            return Ok(match (&variable.value, reference.unit.as_deref()) {
+                (Value::Number(value), Some("string")) => Value::Text(if *value == 0.0 {
+                    String::new()
+                } else {
+                    value.to_string()
+                }),
+                (Value::Text(text), Some(unit)) if unit != "string" => {
+                    Value::Number(text.trim().parse().unwrap_or(0.0))
+                }
+                _ => variable.value.clone(),
+            });
         }
         super::units::convert(
             &variable.value,
@@ -884,7 +902,7 @@ impl Host for Variables {
         })
     }
     fn write(&mut self, reference: &Reference, value: Value) -> Result<(), Error> {
-        if reference.category == 'L' || reference.category == 'G' {
+        if matches!(reference.category, 'L' | 'G' | 'C') {
             self.set(
                 reference.category,
                 &reference.name,

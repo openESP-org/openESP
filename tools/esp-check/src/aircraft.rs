@@ -314,7 +314,21 @@ fn check_panel(report: &mut Report, aircraft: &Aircraft) {
         }
     }
     for texture in textures {
-        match gauge::load_panel(panel, texture) {
+        // The aircraft load already built panel images for the interior
+        // model's $ textures; rebuilding them doubles the gauge work.
+        let owned;
+        let loaded = match aircraft.panel_images.get(&texture.to_ascii_uppercase()) {
+            Some(image) => Ok(Some(image)),
+            None => match gauge::load_panel(panel, texture) {
+                Ok(Some(image)) => {
+                    owned = image;
+                    Ok(Some(&owned))
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            },
+        };
+        match loaded {
             Ok(Some(image)) => {
                 report.line(
                     "      ",

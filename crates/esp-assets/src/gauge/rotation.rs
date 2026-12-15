@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use esp_script::{Host, Program, Reference};
+use esp_script::{Host, Macros, Program, Reference};
 use glam::{DAffine2, DMat2, DVec2};
 use image::{Rgba, RgbaImage, imageops::overlay};
 use imageproc::geometric_transformations::{Border, Interpolation, Projection, warp_into};
@@ -188,16 +188,17 @@ impl Motion {
         centre: (f64, f64),
         offset: (f64, f64),
         conditions: &mut Vec<Condition>,
+        macros: &Macros,
     ) -> Result<Self> {
         let rotation = node
             .children()
             .find(|c| c.has_tag_name("Rotation"))
-            .map(|node| Rotation::parse(node, DVec2::from(centre), conditions))
+            .map(|node| Rotation::parse(node, DVec2::from(centre), conditions, macros))
             .transpose()?;
         let shift = node
             .children()
             .find(|c| c.has_tag_name("Shift"))
-            .map(|node| Shift::parse(node, DVec2::from(offset), conditions))
+            .map(|node| Shift::parse(node, DVec2::from(offset), conditions, macros))
             .transpose()?;
         Ok(Self {
             offset: DVec2::from(offset),
@@ -250,10 +251,14 @@ pub(super) fn axis(node: Node<'_, '_>) -> Result<DVec2> {
         .map(|p| p.unwrap_or(DVec2::ZERO))
 }
 
-fn expression(node: Node<'_, '_>, conditions: &mut Vec<Condition>) -> Result<usize> {
+fn expression(
+    node: Node<'_, '_>,
+    conditions: &mut Vec<Condition>,
+    macros: &Macros,
+) -> Result<usize> {
     let source = child_text(node, "Script").context("missing motion expression")?;
     anyhow::ensure!(!source.trim().is_empty(), "empty motion expression");
-    let program = Program::compile(source.trim())?;
+    let program = Program::compile_with_macros(source.trim(), macros)?;
     let minimum = number(node, "Minimum")?.filter(|v| *v != -9_999_999.0);
     let maximum = number(node, "Maximum")?.filter(|v| *v != -9_999_999.0);
     anyhow::ensure!(
@@ -272,7 +277,12 @@ fn expression(node: Node<'_, '_>, conditions: &mut Vec<Condition>) -> Result<usi
 }
 
 impl Shift {
-    fn parse(node: Node<'_, '_>, origin: DVec2, conditions: &mut Vec<Condition>) -> Result<Self> {
+    fn parse(
+        node: Node<'_, '_>,
+        origin: DVec2,
+        conditions: &mut Vec<Condition>,
+        macros: &Macros,
+    ) -> Result<Self> {
         let failure = FailureState::parse(node)?;
         let scale = node
             .children()
@@ -320,6 +330,7 @@ impl Shift {
                 .find(|c| c.has_tag_name("Expression"))
                 .context("missing shift expression")?,
             conditions,
+            macros,
         )?;
         let delay = Delay::parse(node, false)?;
         Ok(Self {
@@ -425,7 +436,12 @@ impl Shift {
 }
 
 impl Rotation {
-    fn parse(node: Node<'_, '_>, centre: DVec2, conditions: &mut Vec<Condition>) -> Result<Self> {
+    fn parse(
+        node: Node<'_, '_>,
+        centre: DVec2,
+        conditions: &mut Vec<Condition>,
+        macros: &Macros,
+    ) -> Result<Self> {
         let failure = FailureState::parse(node)?;
         let points_to = if let Some(direction) = child_text(node, "PointsTo") {
             match direction.trim().to_ascii_uppercase().as_str() {
@@ -493,7 +509,7 @@ impl Rotation {
         let expression = node
             .children()
             .find(|c| c.has_tag_name("Expression"))
-            .map(|node| expression(node, conditions))
+            .map(|node| expression(node, conditions, macros))
             .transpose()?;
         Ok(Self {
             expression,
@@ -793,7 +809,13 @@ mod tests {
         }
         let doc = roxmltree::Document::parse(r#"<Shift><Scale>2,0</Scale><Expression><Script>0</Script></Expression><FailureTable><Failure><Fail_Key>SYSTEM_ELECTRICAL_PANELS</Fail_Key><Fail_Action>Zero</Fail_Action></Failure></FailureTable></Shift>"#).unwrap();
         let mut conditions = Vec::new();
-        let mut shift = Shift::parse(doc.root_element(), DVec2::ZERO, &mut conditions).unwrap();
+        let mut shift = Shift::parse(
+            doc.root_element(),
+            DVec2::ZERO,
+            &mut conditions,
+            &Macros::default(),
+        )
+        .unwrap();
         let mut host = PowerHost(1.0);
         conditions[0].value = Some(3.0);
         shift.advance(&conditions, 0.0, &mut host);
@@ -833,7 +855,7 @@ mod tests {
     fn rotation(text: &str) -> Result<(Rotation, Vec<Condition>)> {
         let document = roxmltree::Document::parse(text).unwrap();
         let mut conditions = Vec::new();
-        let rotation = Rotation::parse(document.root_element(), DVec2::ZERO, &mut conditions)?;
+        let rotation = Rotation::parse(document.root_element(), DVec2::ZERO, &mut conditions, &esp_script::Macros::default())?;
         Ok((rotation, conditions))
     }
 
@@ -863,7 +885,13 @@ mod tests {
     fn delay_limits_shift_speed_in_pixels() {
         let doc = roxmltree::Document::parse(r#"<Shift><Scale>3,4</Scale><Delay><DelayValue>10</DelayValue><DelayUnits>PIXELS_PER_SECOND</DelayUnits></Delay><Expression><Script>0</Script></Expression></Shift>"#).unwrap();
         let mut conditions = Vec::new();
-        let mut shift = Shift::parse(doc.root_element(), DVec2::ZERO, &mut conditions).unwrap();
+        let mut shift = Shift::parse(
+            doc.root_element(),
+            DVec2::ZERO,
+            &mut conditions,
+            &Macros::default(),
+        )
+        .unwrap();
         conditions[0].value = Some(0.0);
         shift.advance(&conditions, 0.0, &mut NoHost);
         conditions[0].value = Some(10.0);
@@ -880,7 +908,13 @@ mod tests {
     fn nonlinear_shift_interpolates_positions_and_limits_pixel_speed() {
         let doc = roxmltree::Document::parse(r#"<Shift><Scale>-1,0</Scale><Delay><DelayValue>10</DelayValue><DelayUnits>PIXELS_PER_SECOND</DelayUnits></Delay><Expression><Script>0</Script></Expression><NonlinearityTable><NonlinearityEntry><ExpressionResult>0</ExpressionResult><FloatPosition>40,0</FloatPosition></NonlinearityEntry><NonlinearityEntry><ExpressionResult>60</ExpressionResult><FloatPosition>100,0</FloatPosition></NonlinearityEntry><NonlinearityEntry><ExpressionResult>100</ExpressionResult><FloatPosition>180,0</FloatPosition></NonlinearityEntry></NonlinearityTable></Shift>"#).unwrap();
         let mut conditions = Vec::new();
-        let mut shift = Shift::parse(doc.root_element(), DVec2::ZERO, &mut conditions).unwrap();
+        let mut shift = Shift::parse(
+            doc.root_element(),
+            DVec2::ZERO,
+            &mut conditions,
+            &Macros::default(),
+        )
+        .unwrap();
         conditions[0].value = Some(30.0);
         shift.advance(&conditions, 0.0, &mut NoHost);
         assert_eq!(shift.offset(&conditions), Some(DVec2::new(-70.0, 0.0)));
@@ -896,6 +930,7 @@ mod tests {
             doc.root_element(),
             DVec2::new(245.0, 123.0),
             &mut conditions,
+            &Macros::default(),
         )
         .unwrap();
         for (value, expected) in [
@@ -945,6 +980,7 @@ mod tests {
             (10.0, 20.0),
             (10.0, 20.0),
             &mut conditions,
+            &Macros::default(),
         )
         .unwrap();
         assert!(transform(std::slice::from_ref(&motion), &conditions).is_none());

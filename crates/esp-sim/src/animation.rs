@@ -22,6 +22,7 @@ struct Parameter {
     lag: Option<f64>,
     value: Option<f64>,
     reported: bool,
+    failure: Option<String>,
 }
 
 impl Parameter {
@@ -66,7 +67,21 @@ impl Parameter {
             lag,
             value: None,
             reported: false,
+            failure: None,
         })
+    }
+
+    /// A parameter whose expression does not compile (unsupported token,
+    /// malformed script) holds its bind pose instead of failing the
+    /// whole model load.
+    fn failed(error: anyhow::Error) -> Self {
+        Self {
+            driver: None,
+            lag: None,
+            value: None,
+            reported: false,
+            failure: Some(format!("animation parameter omitted: {error:#}")),
+        }
     }
 
     fn evaluate(&mut self, host: &mut impl Host, dt: f64) -> Result<Option<f64>> {
@@ -99,6 +114,9 @@ impl Parameter {
         dt: f64,
         diagnostics: &mut Vec<String>,
     ) -> Option<f64> {
+        if let Some(failure) = self.failure.take() {
+            diagnostics.push(failure);
+        }
         match self.evaluate(host, dt) {
             Ok(value) => value,
             Err(error) => {
@@ -147,13 +165,13 @@ impl ModelState {
         let parameters = model
             .animations
             .iter()
-            .map(|a| Parameter::new(a.source.as_ref()))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|a| Parameter::new(a.source.as_ref()).unwrap_or_else(Parameter::failed))
+            .collect::<Vec<_>>();
         let conditions = model
             .visibility
             .iter()
-            .map(|v| Parameter::new(v.source.as_ref()))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|v| Parameter::new(v.source.as_ref()).unwrap_or_else(Parameter::failed))
+            .collect::<Vec<_>>();
         for node in &model.nodes {
             anyhow::ensure!(
                 node.animation
@@ -350,6 +368,46 @@ mod tests {
                 .abs_diff_eq(Vec3::new(0.0, 0.0, -6.0), 1e-5)
         );
         assert_eq!(state.visible, [false, false]);
+    }
+    #[test]
+    fn unsupported_animation_expression_degrades_instead_of_failing() {
+        let model = Model {
+            compat: Default::default(),
+            nodes: vec![esp_assets::Node {
+                parent: None,
+                transform: Mat4::IDENTITY,
+                animation: Some(7),
+                visibility: None,
+            }],
+            materials: vec![],
+            lods: vec![],
+            animations: vec![esp_assets::animation::Animation {
+                length: 10.0,
+                kind: "Sim".into(),
+                parameters: String::new(),
+                source: Some(Source::Code {
+                    expression: "1 nosuchtoken".into(),
+                    lag: None,
+                }),
+                tracks: vec![Track {
+                    id: 7,
+                    kind: 2,
+                    keys: vec![Key {
+                        time: 0.0,
+                        value: Vec4::ZERO,
+                    }],
+                }],
+            }],
+            mouse_rectangles: vec![],
+            effects: vec![],
+            visibility: vec![],
+        };
+        let mut state = ModelState::new(&model).unwrap();
+        state
+            .update(&model, &mut crate::variables::Variables::default(), 0.0)
+            .unwrap();
+        assert_eq!(state.diagnostics.len(), 1);
+        assert!(state.diagnostics[0].contains("nosuchtoken"));
     }
     #[test]
     fn interpolates_rotations_and_clamps_translation_endpoints() {
