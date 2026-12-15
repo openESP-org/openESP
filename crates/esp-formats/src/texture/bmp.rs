@@ -17,6 +17,10 @@ pub enum Error {
     Dimensions,
     #[error("explicit gauge alpha requires an 8-bit indexed or 32-bit uncompressed BMP")]
     AlphaFormat,
+    #[error("unsupported BMP bit depth {0}")]
+    UnsupportedBitDepth(u16),
+    #[error("unsupported BMP compression {0} for {1}-bit pixels")]
+    UnsupportedCompression(u32, u16),
     #[error("compressed BMP surface needs {required} bytes, found {available}")]
     TruncatedSurface { required: u64, available: usize },
     #[error("BMP decoding failed: {0}")]
@@ -114,7 +118,7 @@ impl<'a> Bitmap<'a> {
     }
 
     pub fn decode_alpha(&self, mut limits: Limits) -> Result<DynamicImage, Error> {
-        if self.dib_header.len() != 40 {
+        if !matches!(self.dib_header.len(), 40 | 108 | 124) {
             return Err(Error::UnsupportedHeader(self.dib_header.len()));
         }
         let info = InfoPrefix::read(&mut Cursor::new(self.dib_header))?;
@@ -195,6 +199,162 @@ impl<'a> Bitmap<'a> {
             data,
             remaining_data,
         }))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DibInfo {
+    pub width: u32,
+    pub height: u32,
+    pub bits_per_pixel: u16,
+    pub top_down: bool,
+}
+
+/// A DIB as stored in a PE RT_BITMAP resource: header, colour table and
+/// pixels, with no BITMAPFILEHEADER in front. Decoding supplies that
+/// header and goes through the same path as file bitmaps, so the alpha
+/// conventions match: `decode` is opaque, `decode_alpha` reads the
+/// explicit gauge alpha of 8-bit indexed and 32-bit bitmaps.
+#[derive(Debug)]
+pub struct Dib<'a> {
+    data: &'a [u8],
+    info: DibInfo,
+    pixel_offset: usize,
+}
+
+impl<'a> Dib<'a> {
+    pub fn parse(data: &'a [u8]) -> Result<Self, Error> {
+        if data.len() > u32::MAX as usize - 14 {
+            return Err(Error::Layout);
+        }
+        let field = |offset: usize| -> Result<u32, Error> {
+            data.get(offset..offset + 4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
+                .ok_or(Error::Layout)
+        };
+        let header_size = field(0)? as usize;
+        let (width, height, planes, bits, compression, colors_used, palette_entry) =
+            match header_size {
+                12 => {
+                    let short = |offset: usize| -> Result<u16, Error> {
+                        data.get(offset..offset + 2)
+                            .map(|bytes| u16::from_le_bytes(bytes.try_into().expect("2 bytes")))
+                            .ok_or(Error::Layout)
+                    };
+                    (
+                        i64::from(short(4)?),
+                        i64::from(short(6)?),
+                        short(8)?,
+                        short(10)?,
+                        0,
+                        0,
+                        3usize,
+                    )
+                }
+                40 | 108 | 124 => (
+                    i64::from(field(4)? as i32),
+                    i64::from(field(8)? as i32),
+                    (field(12)? & 0xffff) as u16,
+                    (field(12)? >> 16) as u16,
+                    field(16)?,
+                    field(32)?,
+                    4usize,
+                ),
+                size => return Err(Error::UnsupportedHeader(size)),
+            };
+        if data.len() < header_size {
+            return Err(Error::Layout);
+        }
+        if width <= 0 || height == 0 || planes != 1 {
+            return Err(Error::Dimensions);
+        }
+        if !matches!(bits, 1 | 4 | 8 | 16 | 24 | 32) {
+            return Err(Error::UnsupportedBitDepth(bits));
+        }
+        let compression_ok = match compression {
+            0 => true,
+            1 => bits == 8,
+            2 => bits == 4,
+            3 => matches!(bits, 16 | 32),
+            _ => false,
+        };
+        if !compression_ok {
+            return Err(Error::UnsupportedCompression(compression, bits));
+        }
+        if height < 0 && matches!(compression, 1 | 2) {
+            return Err(Error::Dimensions);
+        }
+        let palette_entries = if bits <= 8 {
+            if colors_used > 1 << bits {
+                return Err(Error::Layout);
+            }
+            if colors_used == 0 {
+                1usize << bits
+            } else {
+                colors_used as usize
+            }
+        } else {
+            colors_used as usize
+        };
+        // Bitfield masks sit between a 40-byte header and the colour
+        // table; the 108/124-byte headers carry them inside the header.
+        let masks = if compression == 3 && header_size == 40 {
+            12
+        } else {
+            0
+        };
+        let pixel_offset = header_size
+            .checked_add(masks)
+            .and_then(|offset| {
+                palette_entries
+                    .checked_mul(palette_entry)
+                    .and_then(|palette| offset.checked_add(palette))
+            })
+            .filter(|offset| *offset <= data.len())
+            .ok_or(Error::Layout)?;
+        if matches!(compression, 1 | 2) {
+            if pixel_offset >= data.len() {
+                return Err(Error::Layout);
+            }
+        } else {
+            let stride = (width as u64 * u64::from(bits)).div_ceil(32) * 4;
+            let required = stride * height.unsigned_abs();
+            if pixel_offset as u64 + required > data.len() as u64 {
+                return Err(Error::Layout);
+            }
+        }
+        Ok(Self {
+            data,
+            info: DibInfo {
+                width: width as u32,
+                height: height.unsigned_abs() as u32,
+                bits_per_pixel: bits,
+                top_down: height < 0,
+            },
+            pixel_offset,
+        })
+    }
+
+    pub fn info(&self) -> DibInfo {
+        self.info
+    }
+
+    pub fn decode(&self, limits: Limits) -> Result<DynamicImage, Error> {
+        Bitmap::parse(&self.file_bytes())?.decode(limits)
+    }
+
+    pub fn decode_alpha(&self, limits: Limits) -> Result<DynamicImage, Error> {
+        Bitmap::parse(&self.file_bytes())?.decode_alpha(limits)
+    }
+
+    fn file_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(14 + self.data.len());
+        bytes.extend_from_slice(b"BM");
+        bytes.extend_from_slice(&((14 + self.data.len()) as u32).to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&((14 + self.pixel_offset) as u32).to_le_bytes());
+        bytes.extend_from_slice(self.data);
+        bytes
     }
 }
 
@@ -492,6 +652,276 @@ mod tests {
                 .decode(Limits::default())
                 .is_err()
         );
+    }
+
+    fn dib(
+        width: i32,
+        height: i32,
+        bits: u16,
+        compression: u32,
+        metadata: &[u8],
+        pixels: &[u8],
+    ) -> Vec<u8> {
+        bitmap(width, height, bits, compression, metadata, pixels)[14..].to_vec()
+    }
+
+    #[test]
+    fn decodes_dib_bit_depths_and_orientations() {
+        let palette = [0, 0, 255, 0, 0, 255, 0, 255];
+        let masks: Vec<_> = [0xf800u32, 0x07e0, 0x001f]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        for (bits, compression, metadata, pixels) in [
+            (1, 0, &palette[..], &[0b0100_0000, 0, 0, 0][..]),
+            (4, 0, &palette[..], &[0x01, 0, 0, 0][..]),
+            (8, 0, &palette[..], &[0, 1, 0, 0][..]),
+            (8, 1, &palette[..], &[1, 0, 1, 1, 0, 0, 0, 1][..]),
+            (4, 2, &palette[..], &[2, 0x01, 0, 0, 0, 1][..]),
+            (16, 0, &[][..], &[0x00, 0x7c, 0xe0, 0x03][..]),
+            (16, 3, &masks[..], &[0x00, 0xf8, 0xe0, 0x07][..]),
+            (24, 0, &[][..], &[0, 0, 255, 0, 255, 0, 0, 0][..]),
+            (32, 0, &[][..], &[0, 0, 255, 0, 0, 255, 0, 128][..]),
+        ] {
+            let bytes = dib(2, 1, bits, compression, metadata, pixels);
+            let parsed = Dib::parse(&bytes).unwrap();
+            assert_eq!(
+                parsed.info(),
+                DibInfo {
+                    width: 2,
+                    height: 1,
+                    bits_per_pixel: bits,
+                    top_down: false,
+                }
+            );
+            let rgba = parsed.decode(Limits::default()).unwrap().into_rgba8();
+            assert_eq!(
+                rgba.as_raw(),
+                &[255, 0, 0, 255, 0, 255, 0, 255],
+                "bits {bits} compression {compression}"
+            );
+        }
+        // 24-bit, red/green over blue/white, stored both ways up.
+        let bottom_up = [255, 0, 0, 255, 255, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0];
+        let top_down = [0, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0];
+        for (height, pixels) in [(2, &bottom_up[..]), (-2, &top_down[..])] {
+            let bytes = dib(2, height, 24, 0, &[], pixels);
+            let parsed = Dib::parse(&bytes).unwrap();
+            assert_eq!(parsed.info().top_down, height < 0);
+            assert_eq!(
+                parsed
+                    .decode(Limits::default())
+                    .unwrap()
+                    .into_rgba8()
+                    .as_raw(),
+                &[
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_dib_palettes_of_every_declared_size() {
+        // colors_used = 0 means a full palette for the bit depth.
+        for (bits, entries, pixels) in [
+            (1u16, 2usize, &[0b0100_0000, 0, 0, 0][..]),
+            (4, 16, &[0x01, 0, 0, 0][..]),
+            (8, 256, &[0, 1, 0, 0][..]),
+        ] {
+            let mut palette = vec![0u8; entries * 4];
+            palette[..8].copy_from_slice(&[0, 0, 255, 0, 0, 255, 0, 0]);
+            let mut bytes = dib(2, 1, bits, 0, &palette, pixels);
+            bytes[32..36].copy_from_slice(&0u32.to_le_bytes());
+            assert_eq!(
+                Dib::parse(&bytes)
+                    .unwrap()
+                    .decode(Limits::default())
+                    .unwrap()
+                    .into_rgba8()
+                    .as_raw(),
+                &[255, 0, 0, 255, 0, 255, 0, 255],
+                "bits {bits}"
+            );
+            let truncated = &bytes[..40 + entries * 2];
+            assert!(Dib::parse(truncated).is_err(), "bits {bits}");
+        }
+        // A short declared palette puts pixels right after it, and a
+        // palette may also precede direct-colour pixels.
+        let palette = [0, 0, 255, 0, 0, 255, 0, 0];
+        let bytes = dib(2, 1, 8, 0, &palette, &[1, 0, 0, 0]);
+        assert_eq!(
+            Dib::parse(&bytes)
+                .unwrap()
+                .decode(Limits::default())
+                .unwrap()
+                .into_rgba8()
+                .as_raw(),
+            &[0, 255, 0, 255, 255, 0, 0, 255]
+        );
+        let mut bytes = dib(2, 1, 24, 0, &palette, &[0, 0, 255, 0, 255, 0, 0, 0]);
+        bytes[32..36].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            Dib::parse(&bytes)
+                .unwrap()
+                .decode(Limits::default())
+                .unwrap()
+                .into_rgba8()
+                .as_raw(),
+            &[255, 0, 0, 255, 0, 255, 0, 255]
+        );
+        let mut bytes = dib(2, 1, 8, 0, &palette, &[0, 1, 0, 0]);
+        bytes[32..36].copy_from_slice(&257u32.to_le_bytes());
+        assert!(matches!(Dib::parse(&bytes), Err(Error::Layout)));
+    }
+
+    #[test]
+    fn decodes_core_and_extended_dib_headers() {
+        // BITMAPCOREHEADER: 3-byte palette entries, always bottom-up.
+        let mut core = Vec::new();
+        core.extend_from_slice(&12u32.to_le_bytes());
+        core.extend_from_slice(&2u16.to_le_bytes());
+        core.extend_from_slice(&1u16.to_le_bytes());
+        core.extend_from_slice(&1u16.to_le_bytes());
+        core.extend_from_slice(&8u16.to_le_bytes());
+        let mut palette = vec![0u8; 256 * 3];
+        palette[..6].copy_from_slice(&[0, 0, 255, 0, 255, 0]);
+        core.extend_from_slice(&palette);
+        core.extend_from_slice(&[0, 1, 0, 0]);
+        let parsed = Dib::parse(&core).unwrap();
+        assert_eq!(parsed.info().bits_per_pixel, 8);
+        assert!(!parsed.info().top_down);
+        assert_eq!(
+            parsed
+                .decode(Limits::default())
+                .unwrap()
+                .into_rgba8()
+                .as_raw(),
+            &[255, 0, 0, 255, 0, 255, 0, 255]
+        );
+        assert!(matches!(
+            parsed.decode_alpha(Limits::default()),
+            Err(Error::UnsupportedHeader(12))
+        ));
+
+        for header_size in [108u32, 124] {
+            let mut bytes = vec![0u8; header_size as usize];
+            bytes[..4].copy_from_slice(&header_size.to_le_bytes());
+            bytes[4..8].copy_from_slice(&2i32.to_le_bytes());
+            bytes[8..12].copy_from_slice(&1i32.to_le_bytes());
+            bytes[12..14].copy_from_slice(&1u16.to_le_bytes());
+            bytes[14..16].copy_from_slice(&32u16.to_le_bytes());
+            bytes.extend_from_slice(&[0, 0, 255, 17, 0, 255, 0, 128]);
+            let parsed = Dib::parse(&bytes).unwrap();
+            assert_eq!(
+                parsed
+                    .decode_alpha(Limits::default())
+                    .unwrap()
+                    .into_rgba8()
+                    .as_raw(),
+                &[255, 0, 0, 17, 0, 255, 0, 128],
+                "header {header_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_dib_gauge_alpha() {
+        let palette = [0, 0, 255, 0, 0, 255, 0, 128, 255, 255, 255, 255];
+        let pixels = [0, 1, 2, 0, 2, 1, 0, 0];
+        for height in [-2, 2] {
+            let bytes = dib(3, height, 8, 0, &palette, &pixels);
+            let rgba = Dib::parse(&bytes)
+                .unwrap()
+                .decode_alpha(Limits::default())
+                .unwrap()
+                .into_rgba8();
+            let alpha: Vec<_> = rgba.pixels().map(|pixel| pixel.0[3]).collect();
+            assert_eq!(
+                alpha,
+                if height < 0 {
+                    vec![255, 127, 0, 0, 127, 255]
+                } else {
+                    vec![0, 127, 255, 255, 127, 0]
+                }
+            );
+            let opaque = Dib::parse(&bytes)
+                .unwrap()
+                .decode(Limits::default())
+                .unwrap()
+                .into_rgba8();
+            assert!(opaque.pixels().all(|pixel| pixel.0[3] == 255));
+        }
+        for height in [-1, 1] {
+            let bytes = dib(2, height, 32, 0, &[], &[0, 0, 255, 0, 0, 255, 0, 128]);
+            assert_eq!(
+                Dib::parse(&bytes)
+                    .unwrap()
+                    .decode_alpha(Limits::default())
+                    .unwrap()
+                    .into_rgba8()
+                    .as_raw(),
+                &[255, 0, 0, 0, 0, 255, 0, 128]
+            );
+        }
+        let bytes = dib(1, 1, 24, 0, &[], &[0, 0, 255, 0]);
+        assert!(matches!(
+            Dib::parse(&bytes).unwrap().decode_alpha(Limits::default()),
+            Err(Error::AlphaFormat)
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_dibs() {
+        let palette = [0, 0, 255, 0, 0, 255, 0, 0];
+        let valid = dib(2, 1, 8, 0, &palette, &[0, 1, 0, 0]);
+        for end in 0..valid.len() {
+            assert!(Dib::parse(&valid[..end]).is_err(), "end {end}");
+        }
+        assert!(Dib::parse(&[]).is_err());
+        for size in [0u32, 16, 39, 41, 52, 64, u32::MAX] {
+            let mut bytes = valid.clone();
+            bytes[..4].copy_from_slice(&size.to_le_bytes());
+            assert!(
+                matches!(Dib::parse(&bytes), Err(Error::UnsupportedHeader(_))),
+                "size {size}"
+            );
+        }
+        for (width, height) in [(0, 1), (-2, 1), (2, 0)] {
+            let bytes = dib(width, height, 24, 0, &[], &[0; 8]);
+            assert!(matches!(Dib::parse(&bytes), Err(Error::Dimensions)));
+        }
+        let mut bytes = valid.clone();
+        bytes[12..14].copy_from_slice(&2u16.to_le_bytes());
+        assert!(matches!(Dib::parse(&bytes), Err(Error::Dimensions)));
+        for bits in [0u16, 2, 15, 64] {
+            let bytes = dib(2, 1, bits, 0, &[], &[0; 16]);
+            assert!(
+                matches!(Dib::parse(&bytes), Err(Error::UnsupportedBitDepth(_))),
+                "bits {bits}"
+            );
+        }
+        for (bits, compression) in [(24, 1), (8, 2), (8, 3), (24, 4), (24, 5), (16, 9)] {
+            let bytes = dib(2, 1, bits, compression, &palette, &[0; 16]);
+            assert!(
+                matches!(Dib::parse(&bytes), Err(Error::UnsupportedCompression(_, _))),
+                "bits {bits} compression {compression}"
+            );
+        }
+        // RLE bitmaps cannot be top-down.
+        let bytes = dib(2, -1, 8, 1, &palette, &[1, 0, 0, 1]);
+        assert!(matches!(Dib::parse(&bytes), Err(Error::Dimensions)));
+        // Declared pixels must be present, however large the header claims.
+        for (width, height) in [(100_000, 100_000), (i32::MAX, i32::MAX), (2, i32::MIN)] {
+            let bytes = dib(width, height, 24, 0, &[], &[0; 8]);
+            assert!(Dib::parse(&bytes).is_err(), "{width}x{height}");
+        }
+        let mut limits = Limits::default();
+        limits.max_alloc = Some(1);
+        assert!(Dib::parse(&valid).unwrap().decode(limits).is_err());
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(1);
+        assert!(Dib::parse(&valid).unwrap().decode(limits).is_err());
     }
 
     #[test]

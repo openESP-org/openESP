@@ -85,6 +85,14 @@ pub struct BitmapResource<'a> {
     pub data: &'a [u8],
 }
 
+impl BitmapResource<'_> {
+    pub fn dib(
+        &self,
+    ) -> std::result::Result<crate::texture::bmp::Dib<'_>, crate::texture::bmp::Error> {
+        crate::texture::bmp::Dib::parse(self.data)
+    }
+}
+
 pub struct Pe<'a> {
     data: &'a [u8],
     pub architecture: Architecture,
