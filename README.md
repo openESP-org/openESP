@@ -19,7 +19,10 @@ exists today:
   engines and constant-speed propellers), turboprop and turbine
   propulsion, ground handling, autopilot, electrical and hydraulic
   systems, and the simulator variables and key events that XML gauges
-  and model animations use.
+  and model animations use. A helicopter rotor model (collective,
+  cyclic, pedals, torque and ground effect from the aircraft.cfg
+  helicopter sections) exists in esp-physics but is not wired into
+  the flight model yet, so helicopters do not fly yet.
 - XML gauges from panel folders and `.cab` cabinets, rendered live with
   mouse areas, plus fallback instruments for some missing stock gauges.
   DLL gauges (`.gau` / `.dll`) are inspected and reported; a module with a
@@ -35,6 +38,9 @@ exists today:
 - Weather from live METAR or manual settings: stations around the
   departure are fetched and interpolated as you fly, driving wind,
   turbulence, pressure, temperature, visibility and precipitation.
+  Live weather also fetches winds aloft on pressure levels from
+  Open-Meteo (CC BY 4.0, free tier is non-commercial), so cruise
+  wind comes from the profile instead of the surface report.
   Ray-marched volumetric clouds have per-cell cumulus towers, cirrus
   high layers, cloud shadows and temporal reprojection; they march at
   half resolution by default (`--cloud-resolution full|half|quarter`).
