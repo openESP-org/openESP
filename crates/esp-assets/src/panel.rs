@@ -21,6 +21,7 @@ pub struct Panel {
     fonts: Option<PathBuf>,
     config: cfg::Config,
     resources: Mutex<ResourceCache>,
+    cabinets: Mutex<HashMap<PathBuf, Arc<Mutex<Cabinet<std::fs::File>>>>>,
     dll_modules: Mutex<DllModuleCache>,
 }
 
@@ -93,6 +94,7 @@ impl Panel {
             fonts,
             config,
             resources: Mutex::new(ResourceCache::default()),
+            cabinets: Mutex::new(HashMap::new()),
             dll_modules: Mutex::new(HashMap::new()),
         }))
     }
@@ -340,16 +342,45 @@ impl Panel {
                     anyhow::ensure!(bytes.len() <= limit, "gauge resource exceeds size limit");
                     return Ok(Some(bytes.clone()));
                 }
-                let mut cabinet = Cabinet::new(std::fs::File::open(&path)?)
-                    .with_context(|| format!("opening {}", path.display()))?;
+                // Parsing a cabinet validates every folder and block;
+                // a gauge CAB with a thousand members must be parsed
+                // once per panel, not once per image it contains.
+                let cabinet = self.cabinet(&path)?;
+                let mut cabinet = cabinet
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("gauge cabinet lock was poisoned"))?;
                 if cabinet.entry(&archive_name).is_some() {
                     let bytes = cabinet.read_file_bytes(&archive_name, limit)?;
+                    drop(cabinet);
                     self.cache_resource(key, &bytes)?;
                     return Ok(Some(bytes));
                 }
             }
         }
         Ok(None)
+    }
+
+    fn cabinet(&self, path: &Path) -> Result<Arc<Mutex<Cabinet<std::fs::File>>>> {
+        if let Some(cabinet) = self
+            .cabinets
+            .lock()
+            .map_err(|_| anyhow::anyhow!("gauge cabinet cache lock was poisoned"))?
+            .get(path)
+        {
+            return Ok(cabinet.clone());
+        }
+        let cabinet = Arc::new(Mutex::new(
+            Cabinet::new(std::fs::File::open(path)?)
+                .with_context(|| format!("opening {}", path.display()))?,
+        ));
+        let mut cabinets = self
+            .cabinets
+            .lock()
+            .map_err(|_| anyhow::anyhow!("gauge cabinet cache lock was poisoned"))?;
+        Ok(cabinets
+            .entry(path.to_path_buf())
+            .or_insert(cabinet)
+            .clone())
     }
 
     fn cache_resource(

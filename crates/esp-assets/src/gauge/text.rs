@@ -1,6 +1,6 @@
 use ab_glyph::{FontArc, FontVec};
 use anyhow::{Context, Result, ensure};
-use esp_script::{FormattedString, Host, Program, Value};
+use esp_script::{FormattedString, Host, Macros, Program, Value};
 use image::{Rgba, RgbaImage};
 use imageproc::drawing::{draw_text_mut, text_size};
 use roxmltree::Node;
@@ -209,6 +209,14 @@ fn color(value: &str) -> Result<Rgba<u8>> {
         "navy" => [0, 0, 128],
         "maroon" => [128, 0, 0],
         "teal" => [0, 128, 128],
+        "powderblue" => [176, 224, 230],
+        "lightblue" => [173, 216, 230],
+        "darkblue" => [0, 0, 139],
+        "lightgreen" => [144, 238, 144],
+        "darkgreen" => [0, 100, 0],
+        "pink" => [255, 192, 203],
+        "brown" => [165, 42, 42],
+        "gold" => [255, 215, 0],
         "olive" => [128, 128, 0],
         "purple" => [128, 0, 128],
         _ => {
@@ -225,14 +233,17 @@ fn color(value: &str) -> Result<Rgba<u8>> {
 }
 
 impl Color {
-    fn parse(node: Node<'_, '_>) -> Result<Self> {
+    fn parse(node: Node<'_, '_>, macros: &Macros) -> Result<Self> {
         if let Some(source) = text(node, "FontColorScript") {
-            return Ok(Self::Script(Program::compile(source.trim())?));
+            return Ok(Self::Script(Program::compile_with_macros(
+                source.trim(),
+                macros,
+            )?));
         }
         let source = text(node, "FontColor").unwrap_or_else(|| "white".into());
         if source.trim().starts_with("%(") {
             let source = source.trim();
-            let template = match FormattedString::compile(source) {
+            let template = match FormattedString::compile_with_macros(source, macros) {
                 Ok(template) => template,
                 // Stock 737 engine gauges omit the last RPN closing brace.
                 Err(esp_script::Error::Conditional)
@@ -241,7 +252,7 @@ impl Color {
                 {
                     let mut repaired = source.to_owned();
                     repaired.insert(repaired.len() - 1, '}');
-                    FormattedString::compile(&repaired)?
+                    FormattedString::compile_with_macros(&repaired, macros)?
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -278,6 +289,7 @@ impl Text {
         fonts: &FontResolver,
         panel: &crate::panel::Panel,
         module: &str,
+        macros: &Macros,
     ) -> Result<(Self, RgbaImage)> {
         ensure!(
             !node
@@ -343,13 +355,14 @@ impl Text {
                 _ => anyhow::bail!("invalid gauge text alignment"),
             }
         };
-        let value = FormattedString::compile(
+        let value = FormattedString::compile_with_macros(
             text(node, "GaugeString")
                 .context("missing gauge string")?
                 .trim(),
+            macros,
         )?;
-        let color = Color::parse(node).unwrap_or_else(|error| {
-            eprintln!("gauge text color: {error:#}; using default white");
+        let color = Color::parse(node, macros).unwrap_or_else(|error| {
+            super::report_once(format!("gauge text color: {error:#}; using default white"));
             Color::Fixed(Rgba([255; 4]))
         });
         let background = if flag(node, "Transparent")? {
@@ -375,16 +388,85 @@ impl Text {
         ))
     }
 
+    /// Legacy FS9-style text: attributes carry size/font/colour and the
+    /// gauge string sits in a `<String>` child.
+    pub fn parse_formatted(
+        node: Node<'_, '_>,
+        fonts: &FontResolver,
+        panel: &crate::panel::Panel,
+        module: &str,
+        macros: &Macros,
+    ) -> Result<(Self, RgbaImage)> {
+        let number = |name: &str| -> Result<f64> {
+            let value = node
+                .attribute(name)
+                .with_context(|| format!("formatted text missing {name}"))?
+                .trim()
+                .parse::<f64>()?;
+            ensure!(value.is_finite() && value > 0.0 && value <= 8192.0);
+            Ok(value)
+        };
+        let size = (number("X")?.round() as u32, number("Y")?.round() as u32);
+        ensure!(u64::from(size.0) * u64::from(size.1) <= 16 * 1024 * 1024);
+        let face = node.attribute("Font").unwrap_or("Arial");
+        let bold = node
+            .attribute("Bold")
+            .is_some_and(|v| v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true"));
+        let font = fonts
+            .resolve(panel, module, face.trim(), bold, false)
+            .or_else(|_| fallback_font(bold, false))?;
+        let height = node
+            .attribute("FontSize")
+            .map(|value| value.trim().parse::<f32>())
+            .transpose()?
+            .unwrap_or(12.0);
+        ensure!(height.is_finite() && height > 0.0 && height <= 8192.0);
+        let horizontal = match node
+            .attribute("Adjust")
+            .unwrap_or("Left")
+            .trim()
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "CENTER" => Align::Center,
+            "RIGHT" => Align::End,
+            _ => Align::Start,
+        };
+        let value = FormattedString::compile_with_macros(
+            esp_formats::gauge::text_content(
+                node.children()
+                    .find(|child| child.has_tag_name("String"))
+                    .context("formatted text missing String")?,
+            )
+            .trim(),
+            macros,
+        )?;
+        let color = Color::Fixed(
+            node.attribute("Color")
+                .map(color)
+                .transpose()?
+                .unwrap_or(Rgba([255; 4])),
+        );
+        Ok((
+            Self {
+                value,
+                font,
+                height,
+                horizontal,
+                vertical: Align::Start,
+                color,
+                current_color: Rgba([255; 4]),
+                background: Rgba([0; 4]),
+                cached: None,
+                value_reported: false,
+                color_reported: false,
+            },
+            RgbaImage::new(size.0, size.1),
+        ))
+    }
+
     pub fn update(&mut self, image: &mut RgbaImage, host: &mut impl Host) -> bool {
-        let text = match self.value.evaluate(host).and_then(|text| {
-            if text.contains("\\{") {
-                Err(esp_script::Error::Unsupported(
-                    "inline gauge text style".into(),
-                ))
-            } else {
-                Ok(text)
-            }
-        }) {
+        let text = match self.value.evaluate(host) {
             Ok(text) => text,
             Err(error) => {
                 if !self.value_reported {
@@ -488,6 +570,7 @@ mod tests {
             &FontResolver::default(),
             &panel,
             "test",
+            &Macros::default(),
         )
         .unwrap();
         assert!(gauge.update(&mut image, &mut EmptyHost));
@@ -587,7 +670,7 @@ mod tests {
             }
         }
         let doc = roxmltree::Document::parse("<GaugeText><FontColor>%((A:Engine, percent) abs 100.1 &gt; if{ 'red' } els{ 'white' )</FontColor></GaugeText>").unwrap();
-        let color = Color::parse(doc.root_element()).unwrap();
+        let color = Color::parse(doc.root_element(), &Macros::default()).unwrap();
         assert_eq!(
             color.evaluate(&mut Engine(80.0)).unwrap(),
             Rgba([255, 255, 255, 255])
@@ -600,6 +683,12 @@ mod tests {
             "<GaugeText><FontColor>%(1 if{ 1 if{ 'red' )</FontColor></GaugeText>",
         )
         .unwrap();
-        assert!(Color::parse(broken.root_element()).is_err());
+        assert_eq!(
+            Color::parse(broken.root_element(), &Macros::default())
+                .unwrap()
+                .evaluate(&mut Engine(0.0))
+                .unwrap(),
+            Rgba([255, 0, 0, 255])
+        );
     }
 }
