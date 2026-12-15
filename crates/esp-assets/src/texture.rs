@@ -70,8 +70,11 @@ impl Texture {
                 .map(|f| f.0.to_le_bytes());
             let format = match fourcc.as_ref() {
                 Some(b"DXT1") => Some(Format::Bc1),
-                Some(b"DXT3") => Some(Format::Bc2),
-                Some(b"DXT5") => Some(Format::Bc3),
+                // DXT2/DXT4 are the premultiplied-alpha spellings of
+                // BC2/BC3. The blocks are identical; premultiplication
+                // is not undone.
+                Some(b"DXT2" | b"DXT3") => Some(Format::Bc2),
+                Some(b"DXT4" | b"DXT5") => Some(Format::Bc3),
                 Some(b"ATI1" | b"BC4U") => Some(Format::Bc4),
                 Some(b"ATI2" | b"BC5U") => Some(Format::Bc5),
                 _ => texture
@@ -213,6 +216,12 @@ mod tests {
         let texture = Texture::from_bytes(&bytes, true).unwrap();
         assert_eq!(texture.format, Format::Bc7);
         assert_eq!(texture.mips[0].data.len(), 16);
+        // DXT2/DXT4 spellings map to BC2/BC3 blocks.
+        for (fourcc, format) in [(b"DXT2", Format::Bc2), (b"DXT4", Format::Bc3)] {
+            let mut bytes = self::bytes(&dds(D3DFormat::DXT5, 4, 4));
+            bytes[84..88].copy_from_slice(fourcc);
+            assert_eq!(Texture::from_bytes(&bytes, true).unwrap().format, format);
+        }
         // Legacy ATI2 FourCC is BC5.
         let mut bytes = self::bytes(&dds(D3DFormat::DXT5, 4, 4));
         bytes[84..88].copy_from_slice(b"ATI2");

@@ -154,6 +154,7 @@ mod tests {
             bones: None,
         };
         Model {
+            compat: Default::default(),
             nodes: [2.0, 4.0]
                 .into_iter()
                 .map(|z| Node {
