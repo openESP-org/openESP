@@ -293,10 +293,10 @@ fn rasterise(terrain: Option<&crate::TerrainMesh>) -> ([f32; 4], usize, Vec<f32>
             let pz = z as f64 + 0.5;
             let x_start = *x_range.start();
             let px = x_start as f64 + 0.5;
-            let mut a = ((zs[1] - zs[2]) * (px - xs[2]) + (xs[2] - xs[1]) * (pz - zs[2]))
-                / denominator;
-            let mut b = ((zs[2] - zs[0]) * (px - xs[2]) + (xs[0] - xs[2]) * (pz - zs[2]))
-                / denominator;
+            let mut a =
+                ((zs[1] - zs[2]) * (px - xs[2]) + (xs[2] - xs[1]) * (pz - zs[2])) / denominator;
+            let mut b =
+                ((zs[2] - zs[0]) * (px - xs[2]) + (xs[0] - xs[2]) * (pz - zs[2])) / denominator;
             for x in x_range.clone() {
                 let (weight_a, weight_b) = (a, b);
                 a += da_dx;
