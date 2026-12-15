@@ -312,7 +312,7 @@ impl Helicopter {
             // Climb speed positive up; body z is down.
             let climb = -velocity.z / tip_speed;
             let mut lambda_i = 0.03;
-            let mut ct = 0.0;
+            let mut ct;
             for _ in 0..50 {
                 let lambda = lambda_i + climb;
                 ct = 0.5 * p.solidity * LIFT_SLOPE * (theta / 3.0 - lambda / 2.0);
