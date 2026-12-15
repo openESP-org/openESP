@@ -1746,3 +1746,87 @@ fn rain_slants_with_apparent_wind_offscreen() {
     );
     assert!(west.0 > 0.7, "west wind did not slant rain left: {west:?}");
 }
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn moon_terminator_and_moonlit_clouds_offscreen() {
+    let offscreen = Offscreen::new(1024, 512);
+    let moon_scene = |illumination: f32| {
+        let mut uniform = sky_uniform(
+            glam::DVec3::new(0.0, 50.0, 0.0),
+            glam::DVec3::new(0.0, 650.0, 800.0),
+            [0.95, -0.10, 0.28, 50.0],
+            [[0.0; 4]; 3],
+        );
+        uniform.moon = [0.0, 0.6, 0.8, illumination];
+        uniform
+    };
+    let bright = |image: &[u8]| {
+        let pixels = image.as_chunks::<4>().0;
+        let mut count = 0usize;
+        let mut centroid_x = 0.0f64;
+        for (index, pixel) in pixels.iter().enumerate() {
+            if pixel[0] > 180 && pixel[1] > 180 && pixel[2] > 180 {
+                count += 1;
+                centroid_x += (index % 1024) as f64;
+            }
+        }
+        (count, centroid_x / count.max(1) as f64)
+    };
+    let full = bright(&offscreen.render(&moon_scene(1.0)));
+    let half = bright(&offscreen.render(&moon_scene(0.5)));
+    let crescent_image = offscreen.render(&moon_scene(0.15));
+    image::save_buffer(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/moon-crescent-headless.png"),
+        &crescent_image,
+        1024,
+        512,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    let crescent = bright(&crescent_image);
+    eprintln!(
+        "moon bright px and centroid x: full {full:?}, half {half:?}, crescent {crescent:?} (centre 512)"
+    );
+    assert!(full.0 >= 8, "full moon disc too small: {full:?}");
+    assert!(
+        half.0 < full.0 && half.0 * 3 > full.0,
+        "half moon is not about half lit: {half:?} vs {full:?}"
+    );
+    assert!(
+        half.1 > full.1 + 0.5,
+        "lit limb does not face the sun: half centroid {} vs full {}",
+        half.1,
+        full.1
+    );
+    assert!(crescent.0 < half.0, "crescent not thinner: {crescent:?}");
+
+    let cloud_scene = |moon: [f32; 4]| {
+        let mut uniform = sky_uniform(
+            glam::DVec3::new(0.0, 50.0, 0.0),
+            glam::DVec3::new(0.0, 50.0, 1000.0),
+            [0.0, -0.3, -0.95, 50.0],
+            [[660.0, 1400.0, 0.75, 0.0], [0.0; 4], [0.0; 4]],
+        );
+        uniform.moon = moon;
+        uniform
+    };
+    let dark = offscreen.render(&cloud_scene([0.0; 4]));
+    let moonlit = offscreen.render(&cloud_scene([0.0, 0.6, 0.8, 1.0]));
+    let (dark_lum, moonlit_lum) = (luminance(&dark), luminance(&moonlit));
+    eprintln!("night cloud luminance: no moon {dark_lum:.2}, full moon {moonlit_lum:.2}");
+    image::save_buffer(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/moonlit-clouds-headless.png"),
+        &moonlit,
+        1024,
+        512,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    assert!(
+        moonlit_lum > dark_lum * 1.5 + 1.0,
+        "moonlight does not lift night clouds: {moonlit_lum:.2} vs {dark_lum:.2}"
+    );
+}
