@@ -223,7 +223,13 @@ impl Flight {
         );
         let mut autopilot_inputs = AutopilotInputs::from_state(&self.current)?;
         autopilot_inputs.altitude = self.msl_altitude(&self.current);
-        let autopilot = self.autopilot.update(dt, autopilot_inputs, variables)?;
+        // The autopilot drives fixed-wing surfaces; it has no
+        // collective or cyclic output, so it stays off a helicopter.
+        let autopilot = if self.helicopter.is_some() {
+            crate::autopilot::Output::default()
+        } else {
+            self.autopilot.update(dt, autopilot_inputs, variables)?
+        };
         let elevator_input = autopilot.elevator.unwrap_or(elevator_input);
         let aileron_input = autopilot.aileron.unwrap_or(aileron_input);
         let right_input = autopilot.aileron.map_or(right_input, |aileron| -aileron);
@@ -260,9 +266,9 @@ impl Flight {
             .hydraulic_boost
             .map(|boost| 1.0 - boost * (1.0 - pressure));
         let aileron = aileron_input * authority[1];
-        let targets = self
-            .model
-            .spoiler_targets(spoiler_handle, aileron, flap_handle);
+        let targets = self.model.as_ref().map_or([0.0; 2], |model| {
+            model.spoiler_targets(spoiler_handle, aileron, flap_handle)
+        });
         let travel = if dt == 0.0 || spoiler_power == 0.0 {
             0.0
         } else if self.spoiler_extension_time > 0.0 {
@@ -323,11 +329,19 @@ impl Flight {
         variables.set_number(
             "ELEVATOR TRIM POSITION",
             "radians",
-            controls.elevator_trim * self.model.elevator_trim_limit(),
+            controls.elevator_trim
+                * self
+                    .model
+                    .as_ref()
+                    .map_or(0.0, |model| model.elevator_trim_limit()),
         );
+        let lateral_trim = self
+            .model
+            .as_ref()
+            .map_or([0.0; 2], |model| model.lateral_trim_angles(controls));
         for (name, angle) in ["AILERON TRIM", "RUDDER TRIM"]
             .into_iter()
-            .zip(self.model.lateral_trim_angles(controls))
+            .zip(lateral_trim)
         {
             variables.set_number(name, "radians", angle);
         }
@@ -559,6 +573,72 @@ impl Flight {
             }
             new_loading = loading;
         }
+        let surface_elevation = self.surface_at(&self.current).elevation;
+        if let Some(rotor) = &mut self.helicopter {
+            let read = |variables: &mut Variables, name: &str, unit: &str| -> Option<f64> {
+                variables
+                    .read(&Reference::new('A', name, Some(unit)))
+                    .ok()
+                    .and_then(|value| value.number().ok())
+                    .filter(|value| value.is_finite())
+            };
+            let collective = read(variables, "COLLECTIVE POSITION", "percent over 100")
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let lever = read(
+                variables,
+                "GENERAL ENG THROTTLE LEVER POSITION:1",
+                "percent over 100",
+            )
+            .unwrap_or(if rotor.running { 1.0 } else { 0.0 })
+            .clamp(0.0, 1.0);
+            let governor =
+                read(variables, "ROTOR GOV SWITCH POS", "bool").is_some_and(|value| value != 0.0);
+            let clutch =
+                read(variables, "ROTOR CLUTCH SWITCH POS", "bool").is_none_or(|value| value != 0.0);
+            let brake = read(variables, "ROTOR BRAKE HANDLE POS", "percent over 100")
+                .is_some_and(|value| value > 0.5);
+            let selector =
+                read(variables, "FUEL TANK SELECTOR:1", "enum").map_or(1, |value| value as u32);
+            // Stick back is elevator-positive and tilts the disc
+            // back; right stick and right pedal are positive. A
+            // mild stability augmentation tilts the disc back toward
+            // level as the fuselage pitches and banks, as the SAS on
+            // many helicopters does; full stick still overrides it.
+            let (_, pitch, bank) = self.current.orientation.to_euler(EulerRot::ZYX);
+            rotor.controls = esp_physics::helicopter::Controls {
+                collective,
+                cyclic_pitch: (-controls.elevator + 2.5 * pitch).clamp(-1.0, 1.0),
+                cyclic_roll: (aileron - 2.5 * bank).clamp(-1.0, 1.0),
+                pedal: controls.rudder,
+                throttle: if clutch {
+                    if governor { 1.0 } else { lever }
+                } else {
+                    0.0
+                },
+                rotor_brake: brake,
+            };
+            let hub_height = rotor.hub_height(&self.current, surface_elevation);
+            let fuel_available = self.weights.selected_fuel(&self.loading, selector) > 0.0;
+            rotor.advance(
+                dt,
+                air.density,
+                self.current.air_velocity(wind),
+                self.current.angular_velocity,
+                hub_height,
+                fuel_available,
+            )?;
+            let gallons = rotor.fuel_kilograms_per_second * dt
+                / (self.loading.fuel_pounds_per_gallon * 0.45359237);
+            if gallons > 0.0 {
+                new_loading = Some(self.weights.burn_selected(
+                    &self.loading,
+                    selector,
+                    gallons,
+                    self.payload,
+                )?);
+            }
+        }
         let mut next = self.current;
         let max_step =
             if self
@@ -583,19 +663,30 @@ impl Flight {
                     let air = weather.at(self.msl_altitude(state))?;
                     let mut controls = controls;
                     controls.sound_speed = Some(air.sound_speed);
-                    controls.ground_height = Some(self.model.wing_height(
-                        state,
-                        self.loading.cg,
-                        surface.elevation,
-                    ));
-                    let mut loads = self.model.forces(
-                        state.air_velocity(wind),
-                        state.angular_velocity,
-                        air.density,
-                        controls,
-                        &self.flaps,
-                        self.loading.cg,
-                    )?;
+                    let mut loads = esp_physics::flight::Wrench::default();
+                    if let Some(model) = &self.model {
+                        controls.ground_height =
+                            Some(model.wing_height(state, self.loading.cg, surface.elevation));
+                        loads = model.forces(
+                            state.air_velocity(wind),
+                            state.angular_velocity,
+                            air.density,
+                            controls,
+                            &self.flaps,
+                            self.loading.cg,
+                        )?;
+                    }
+                    if let Some(rotor) = &self.helicopter {
+                        let hub_height = rotor.hub_height(state, surface.elevation);
+                        let wrench = rotor.wrench(
+                            air.density,
+                            state.air_velocity(wind),
+                            state.angular_velocity,
+                            hub_height,
+                        )?;
+                        loads.force += wrench.force;
+                        loads.moment += wrench.moment;
+                    }
                     if let Some(engines) = &self.engines {
                         let thrust = engines.wrench(
                             &air,
@@ -606,18 +697,20 @@ impl Flight {
                         )?;
                         loads.force += thrust.force;
                         loads.moment += thrust.moment;
-                        let velocity = state.air_velocity(wind);
-                        let wash = engines.tail_wash(&air, velocity, &power_fractions)?;
-                        let wash_loads = self.model.tail_wash_forces(
-                            (velocity, wash),
-                            state.angular_velocity,
-                            air.density,
-                            controls,
-                            &self.flaps,
-                            self.loading.cg,
-                        )?;
-                        loads.force += wash_loads.force;
-                        loads.moment += wash_loads.moment;
+                        if let Some(model) = &self.model {
+                            let velocity = state.air_velocity(wind);
+                            let wash = engines.tail_wash(&air, velocity, &power_fractions)?;
+                            let wash_loads = model.tail_wash_forces(
+                                (velocity, wash),
+                                state.angular_velocity,
+                                air.density,
+                                controls,
+                                &self.flaps,
+                                self.loading.cg,
+                            )?;
+                            loads.force += wash_loads.force;
+                            loads.moment += wash_loads.moment;
+                        }
                     }
                     let ground =
                         self.gear

@@ -325,6 +325,29 @@ impl Variables {
             }
             "THROTTLE_FULL" | "THROTTLE_CUT" | "THROTTLE_INCR" | "THROTTLE_DECR"
             | "THROTTLE_SET" | "AXIS_THROTTLE_SET" => self.throttle_event(name, value, None),
+            "AXIS_COLLECTIVE_SET" | "COLLECTIVE_SET" | "COLLECTIVE_INCR" | "COLLECTIVE_DECR" => {
+                self.collective_event(name, value)
+            }
+            "ROTOR_GOV_TOGGLE" | "ROTOR_CLUTCH_TOGGLE" | "ROTOR_BRAKE_TOGGLE" => {
+                if !self.collective {
+                    return Err(Error::Unsupported("rotor controls are unavailable".into()));
+                }
+                match name {
+                    "ROTOR_GOV_TOGGLE" => self.toggle("ROTOR GOV SWITCH POS"),
+                    "ROTOR_CLUTCH_TOGGLE" => self.toggle("ROTOR CLUTCH SWITCH POS"),
+                    _ => {
+                        let reference =
+                            Reference::new('A', "ROTOR BRAKE HANDLE POS", Some("percent over 100"));
+                        let current = self.read(&reference)?.number()?;
+                        self.set_number(
+                            "ROTOR BRAKE HANDLE POS",
+                            "percent over 100",
+                            f64::from(current == 0.0),
+                        );
+                        Ok(())
+                    }
+                }
+            }
             "AXIS_THROTTLE_REVERSER_SET" => self.throttle_event(name, value, None),
             "AXIS_THROTTLE_REVERSER1_SET"
             | "AXIS_THROTTLE_REVERSER2_SET"
@@ -978,6 +1001,30 @@ impl Variables {
         Ok(())
     }
 
+    fn collective_event(&mut self, name: &str, value: f64) -> Result<(), Error> {
+        if !value.is_finite() {
+            return Err(Error::Number);
+        }
+        if !self.collective {
+            return Err(Error::Unsupported(
+                "collective control is unavailable".into(),
+            ));
+        }
+        let reference = Reference::new('A', "COLLECTIVE POSITION", Some("percent"));
+        let position = match name {
+            "THROTTLE_FULL" => 100.0,
+            "THROTTLE_CUT" => 0.0,
+            "COLLECTIVE_INCR" | "THROTTLE_INCR" => self.read(&reference)?.number()? + 1.0,
+            "COLLECTIVE_DECR" | "THROTTLE_DECR" => self.read(&reference)?.number()? - 1.0,
+            "AXIS_COLLECTIVE_SET" | "AXIS_THROTTLE_SET" => {
+                (value.clamp(-16383.0, 16383.0) + 16383.0) / 32766.0 * 100.0
+            }
+            _ => value.clamp(-16383.0, 16383.0) / 16383.0 * 100.0,
+        };
+        self.set_number("COLLECTIVE POSITION", "percent", position.clamp(0.0, 100.0));
+        Ok(())
+    }
+
     pub(super) fn throttle_event(
         &mut self,
         name: &str,
@@ -986,6 +1033,11 @@ impl Variables {
     ) -> Result<(), Error> {
         if !value.is_finite() {
             return Err(Error::Number);
+        }
+        // On a helicopter the shared throttle axis is the collective;
+        // indexed throttle events still reach the engine lever.
+        if self.collective && engine.is_none() && name != "AXIS_THROTTLE_REVERSER_SET" {
+            return self.collective_event(name, value);
         }
         if self.engines.is_empty() || engine.is_some_and(|i| !self.engines.contains(&i)) {
             return Err(Error::Unsupported("engine controls are unavailable".into()));

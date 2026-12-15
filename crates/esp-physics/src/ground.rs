@@ -46,6 +46,9 @@ struct Wheel {
     rotation: f64,
     angular_speed: f64,
     steer_angle: f64,
+    /// Class 3 skid contact: supports weight and grips in every
+    /// horizontal direction instead of rolling.
+    skid: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -165,6 +168,11 @@ impl LandingGear {
             let compression = state.position.z + world_arm.z + surface.elevation;
             let contact = wheel.extension == 1.0 && compression >= 0.0;
             let velocity = state.velocity + state.orientation * state.angular_velocity.cross(arm);
+            if wheel.skid {
+                wheel.angular_speed = 0.0;
+                wheel.steer_angle = 0.0;
+                continue;
+            }
             let caster = (wheel.steering - std::f64::consts::PI).abs() < 1e-6;
             let body_velocity = state.orientation.conjugate() * velocity;
             wheel.steer_angle = if caster && velocity.truncate().length_squared() > 1e-12 {
@@ -238,7 +246,7 @@ impl LandingGear {
                 .next()
                 .and_then(|v| v.trim().parse::<u32>().ok());
             ensure!(
-                matches!(class, Some(0 | 2)),
+                matches!(class, Some(0 | 2 | 3)),
                 "invalid landing gear: {}",
                 rejected.error
             );
@@ -248,8 +256,8 @@ impl LandingGear {
             );
         }
         ensure!(
-            contacts.points.iter().all(|p| matches!(p.class, 0..=2)),
-            "only wheel and scrape ground contacts are supported"
+            contacts.points.iter().all(|p| matches!(p.class, 0..=3)),
+            "only wheel, scrape and skid ground contacts are supported"
         );
         let datum = cfg::aircraft::ReferencePoints::from_config(config)?
             .datum_feet
@@ -270,11 +278,11 @@ impl LandingGear {
         let definitions = contacts
             .points
             .iter()
-            .filter(|p| p.class == 1)
+            .filter(|p| matches!(p.class, 1 | 3))
             .collect::<Vec<_>>();
         ensure!(
             definitions.len() >= 3,
-            "at least three wheel contact points are required"
+            "at least three wheel or skid contact points are required"
         );
         // The empty-aircraft support loads determine the spring rates from the
         // configured static compressions. For additional wheels, solve the
@@ -303,12 +311,24 @@ impl LandingGear {
                 "cannot derive suspension stiffness for unloaded contact {}",
                 point.index
             );
+            // Skid rows sometimes author zero travel for a rigid
+            // tube; a small flex keeps the spring derivation finite.
+            let compression_feet = if point.class == 3 && point.static_compression_feet == 0.0 {
+                0.1
+            } else {
+                point.static_compression_feet
+            };
+            let ratio = if point.class == 3 && point.maximum_compression_ratio < 1.0 {
+                2.5
+            } else {
+                point.maximum_compression_ratio
+            };
             ensure!(
-                point.static_compression_feet > 0.0 && point.maximum_compression_ratio >= 1.0,
+                compression_feet > 0.0 && ratio >= 1.0,
                 "invalid suspension for contact {}",
                 point.index
             );
-            let spring = load / (point.static_compression_feet * 0.3048);
+            let spring = load / (compression_feet * 0.3048);
             let damper = 2.0 * point.damping_ratio * (spring * load / 9.80665).sqrt();
             wheels.push(Wheel {
                 index: point.index,
@@ -316,9 +336,7 @@ impl LandingGear {
                 position: position(point.position_feet),
                 spring,
                 damper,
-                maximum_compression: point.static_compression_feet
-                    * point.maximum_compression_ratio
-                    * 0.3048,
+                maximum_compression: compression_feet * ratio * 0.3048,
                 steering: point.steering_degrees.to_radians(),
                 brake_map: point.brake_map,
                 extension: 1.0,
@@ -329,6 +347,7 @@ impl LandingGear {
                 rotation: 0.0,
                 angular_speed: 0.0,
                 steer_angle: 0.0,
+                skid: point.class == 3,
             });
         }
         let brake_scale = config.number("brakes", "toe_brakes_scale")?.unwrap_or(1.0);
@@ -503,6 +522,7 @@ mod tests {
                 rotation: 0.0,
                 angular_speed: 0.0,
                 steer_angle: 0.0,
+                skid: false,
             })
             .collect(),
             brake_scale: 1.0,
@@ -840,5 +860,78 @@ mod tests {
             state.velocity.x > 1.0,
             "overloaded brakes incorrectly pinned the aircraft"
         );
+    }
+    #[test]
+    fn skid_contacts_support_weight_and_grip_in_every_direction() {
+        // Four class 3 skid points, 2 ft below the datum, around a
+        // 600 kg helicopter whose CG sits at the datum.
+        let config = esp_formats::cfg::Config::parse(
+            "[weight_and_balance]\nreference_datum_position=0,0,0\n\
+             [contact_points]\nstatic_pitch=0\nstatic_cg_height=2.1\n\
+             point.0=3,3,-2,-2,1200,0,0,0,0.1,2.5,0.5,0,0,1\n\
+             point.1=3,3,2,-2,1200,0,0,0,0.1,2.5,0.5,0,0,2\n\
+             point.2=3,-3,-2,-2,1200,0,0,0,0.1,2.5,0.5,0,0,1\n\
+             point.3=3,-3,2,-2,1200,0,0,0,0.1,2.5,0.5,0,0,2\n",
+        )
+        .unwrap();
+        let data = FlightData {
+            configuration: config,
+            air: Vec::new(),
+        };
+        let gear = LandingGear::from_data(&data, DVec3::ZERO, 600.0).unwrap();
+        assert_eq!(gear.wheel_indices().count(), 4);
+        // Static compression is 0.1 ft, so the CG rests that far
+        // below the uncompressed 2 ft skid height.
+        let state = Motion {
+            position: DVec3::new(0.0, 0.0, -(2.0 - 0.1) * 0.3048),
+            ..Motion::default()
+        };
+        let output = gear
+            .forces(&state, DVec3::ZERO, SURFACE, Controls::default())
+            .unwrap();
+        assert!(output.on_ground);
+        assert!(
+            (output.wrench.force.z + 600.0 * 9.80665).abs() < 1.0,
+            "{output:?}"
+        );
+        assert!(output.wrench.moment.length() < 1.0, "{output:?}");
+        // A skid does not roll: friction removes most of a forward
+        // and a sideways slide in one step, unlike a free wheel.
+        let mass = MassProperties::new(
+            600.0,
+            DMat3::from_diagonal(DVec3::new(800.0, 1200.0, 1200.0)),
+        )
+        .unwrap();
+        for velocity in [DVec3::X, DVec3::Y] {
+            let mut sliding = Motion { velocity, ..state };
+            gear.solve_friction(
+                &mut sliding,
+                &mass,
+                DVec3::ZERO,
+                SURFACE,
+                Controls::default(),
+                0.25,
+            )
+            .unwrap();
+            assert!(
+                sliding.velocity.length() < 0.25,
+                "skid kept sliding at {:?}",
+                sliding.velocity
+            );
+        }
+        // Skids have no wheel rotation to animate.
+        let mut gear = gear;
+        gear.advance_wheel_motion(
+            &Motion {
+                velocity: DVec3::X * 3.0,
+                ..state
+            },
+            DVec3::ZERO,
+            SURFACE,
+            Controls::default(),
+            0.1,
+        )
+        .unwrap();
+        assert!(gear.wheel_motion().all(|wheel| wheel.rpm == 0.0));
     }
 }

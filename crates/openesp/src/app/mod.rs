@@ -1346,8 +1346,12 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
                     let limits = SpeedLimits::from_data(&data)?;
                     Ok::<_,anyhow::Error>((flight, limits))
                 }).transpose()?;
-                if flight.is_some() {
-                    eprintln!("flight: standard atmosphere; arrows control elevator/ailerons, Z/X rudder and steering, B brakes, F1-F4 throttle");
+                if let Some((flight, _)) = &flight {
+                    if flight.is_helicopter() {
+                        eprintln!("flight: helicopter; arrows control cyclic, Z/X pedals, F1-F4 collective, B brakes");
+                    } else {
+                        eprintln!("flight: standard atmosphere; arrows control elevator/ailerons, Z/X rudder and steering, B brakes, F1-F4 throttle");
+                    }
                 }
                 let sound = if flight.is_some() {
                     match audio::Prepared::load(&path, variant, content_root.as_deref()) {

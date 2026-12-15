@@ -15,6 +15,10 @@ impl Flight {
             self.loading.usable_fuel_gallons > 0.0,
             "cannot start running engines without fuel"
         );
+        if let Some(rotor) = &mut self.helicopter {
+            rotor.start_running();
+            return Ok(());
+        }
         let mut engines = crate::content::propulsion(data)?;
         engines.start_running(
             &weather.at(self.msl_altitude(&self.current))?,
@@ -25,6 +29,11 @@ impl Flight {
     }
 
     pub fn prepare_engines(&mut self, data: &FlightData) -> Result<()> {
+        // The rotor is built with the flight model; cold it simply
+        // sits stopped until the governor or throttle spools it.
+        if self.helicopter.is_some() {
+            return Ok(());
+        }
         if matches!(
             data.configuration
                 .number("GeneralEngineData", "engine_type")?,
@@ -36,6 +45,22 @@ impl Flight {
     }
 
     pub fn configure_engines(&self, variables: &mut Variables) -> Result<()> {
+        if let Some(rotor) = &self.helicopter {
+            variables.configure_engines(1..=rotor.engines)?;
+            variables.configure_fuel_selectors(self.fuel_selectors);
+            variables.configure_collective(rotor.running);
+            for id in 1..=rotor.engines {
+                variables.set_number(
+                    &format!("GENERAL ENG THROTTLE LEVER POSITION:{id}"),
+                    "percent",
+                    if rotor.running { 100.0 } else { 0.0 },
+                );
+                variables.set_number(&format!("GENERAL ENG STARTER:{id}"), "bool", 0.0);
+                variables.set_number(&format!("GENERAL ENG STARTER ACTIVE:{id}"), "bool", 0.0);
+            }
+            rotor.publish(variables);
+            return Ok(());
+        }
         let wind = crate::weather::wind(variables)?;
         let weather = crate::weather::conditions(variables)?;
         if let Some(engines) = &self.engines {
@@ -101,6 +126,10 @@ impl Flight {
     }
 
     pub fn publish_engines(&self, variables: &mut Variables) -> Result<()> {
+        if let Some(rotor) = &self.helicopter {
+            rotor.publish(variables);
+            return Ok(());
+        }
         let Some(engines) = &self.engines else {
             return Ok(());
         };

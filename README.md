@@ -19,10 +19,19 @@ exists today:
   engines and constant-speed propellers), turboprop and turbine
   propulsion, ground handling, autopilot, electrical and hydraulic
   systems, and the simulator variables and key events that XML gauges
-  and model animations use. A helicopter rotor model (collective,
-  cyclic, pedals, torque and ground effect from the aircraft.cfg
-  helicopter sections) exists in esp-physics but is not wired into
-  the flight model yet, so helicopters do not fly yet.
+  and model animations use. Helicopters (engine_type 3) fly on a
+  single-main-rotor model built from the aircraft.cfg [helicopter],
+  [mainrotor] and [secondaryrotor] sections: collective on the
+  throttle axis and F1-F4 keys, cyclic on the elevator and aileron
+  axes, pedals on the rudder axis, governed rotor speed with spool
+  and droop, tail-rotor torque balance, ground effect, skid and
+  wheel ground contact, and fuel burn estimated from shaft power.
+  Rotor variables include ROTOR RPM PCT, ROTOR RPM, COLLECTIVE
+  POSITION, ROTOR BRAKE HANDLE POS, DISK PITCH ANGLE and DISK BANK
+  ANGLE. A mild stability augmentation tilts the disc toward level
+  as the fuselage pitches and banks. Vortex ring state,
+  retreating-blade stall, coaxial rotors and helicopter autopilot
+  are not modelled.
 - XML gauges from panel folders and `.cab` cabinets, rendered live with
   mouse areas, plus fallback instruments for some missing stock gauges.
   DLL gauges (`.gau` / `.dll`) are inspected and reported; a module with a

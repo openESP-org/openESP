@@ -28,6 +28,7 @@ pub enum Feature {
     DllGaugeOther,
     GaugesOmitted,
     Sound,
+    Helicopter,
     AddonXml,
     AddonComponent(String),
     NativeModule,
@@ -76,6 +77,7 @@ impl Feature {
             Self::DllGaugeOther => "DLL gauges of unknown architecture".into(),
             Self::GaugesOmitted => "omitted gauges or elements".into(),
             Self::Sound => "sound set".into(),
+            Self::Helicopter => "helicopter rotor model (engine_type 3)".into(),
             Self::AddonXml => "add-on.xml package".into(),
             Self::AddonComponent(category) => format!("add-on component: {category}"),
             Self::NativeModule => "native DLL/EXE module".into(),
@@ -124,6 +126,10 @@ impl Feature {
             Self::Texture(_) => [OK; 5],
             Self::TextureMissing | Self::GaugesOmitted | Self::UnresolvedLibraryGuid => [PART; 5],
             Self::XmlGauges | Self::Sound => [OK; 5],
+            // Collective, cyclic, pedals, governed rotor and ground
+            // effect fly here; vortex ring state, retreating-blade
+            // stall and coaxial rotors do not.
+            Self::Helicopter => [PART; 5],
             // 32-bit gauges load natively only in FSX and v3, the
             // last 32-bit releases. Here they are never executed.
             Self::DllGaugeX86 => [PART, PART, NO, NO, NO],
@@ -217,6 +223,13 @@ impl Feature {
                     "add-on component category {category} is not consumed by openESP yet"
                 ))
             }
+            Self::Helicopter => Some(
+                "helicopter flight here is a single main rotor with tail rotor, \
+                 collective, cyclic and pedals from the aircraft.cfg helicopter \
+                 sections; vortex ring state, retreating-blade stall, coaxial \
+                 rotors and helicopter autopilot are not modelled"
+                    .into(),
+            ),
             _ => None,
         }
     }

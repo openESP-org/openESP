@@ -231,6 +231,26 @@ impl Helicopter {
         self.omega / self.parameters.rated_omega
     }
 
+    pub fn rated_rpm(&self) -> f64 {
+        self.parameters.rated_omega * 60.0 / std::f64::consts::TAU
+    }
+
+    /// Hub position relative to the centre of gravity, body axes.
+    pub fn hub(&self) -> DVec3 {
+        self.parameters.hub
+    }
+
+    /// Disc tilt in radians: pitch (forward positive), roll (right
+    /// positive), relative to the mast.
+    pub fn tilt(&self) -> [f64; 2] {
+        self.tilt
+    }
+
+    /// Maximum disc tilt from full cyclic, radians.
+    pub fn max_disc(&self) -> f64 {
+        self.parameters.max_disc
+    }
+
     /// Collective that holds a hover at this mass and density with
     /// the rotor at governed speed, by bisection on thrust.
     pub fn hover_collective(&self, mass: f64, density: f64) -> Result<f64> {
@@ -288,11 +308,77 @@ impl Helicopter {
         angular_velocity: DVec3,
         hub_height: Option<f64>,
     ) -> Result<Output> {
+        ensure!(dt.is_finite() && dt >= 0.0, "invalid helicopter input");
+        let output = self.output(controls, density, velocity, angular_velocity, hub_height)?;
+        if dt > 0.0 {
+            let p = self.parameters;
+            let tip_speed = self.omega * p.radius;
+            // Disc flap lag toward cyclic plus flapback from forward
+            // and side velocity.
+            let mu_x = if tip_speed > 1.0 {
+                velocity.x / tip_speed
+            } else {
+                0.0
+            };
+            let mu_y = if tip_speed > 1.0 {
+                velocity.y / tip_speed
+            } else {
+                0.0
+            };
+            let target = [
+                p.static_tilt[0] + controls.cyclic_pitch * p.max_disc * p.cyclic_scalar[0]
+                    - 0.35 * mu_x,
+                p.static_tilt[1] + controls.cyclic_roll * p.max_disc * p.cyclic_scalar[1]
+                    - 0.35 * mu_y,
+            ];
+            let tau = 0.12 * (p.rated_omega / self.omega.max(1.0)).clamp(0.5, 4.0);
+            let blend = 1.0 - (-dt / tau).exp();
+            self.tilt[0] += (target[0] - self.tilt[0]) * blend;
+            self.tilt[1] += (target[1] - self.tilt[1]) * blend;
+
+            if controls.throttle > 0.05 {
+                // Governed spool with collective droop; a correlator
+                // feeds throttle in with collective and cancels most
+                // of the droop.
+                let droop = 0.04
+                    * p.collective_torque_scalar
+                    * controls.collective
+                    * if p.correlator { 0.25 } else { 1.0 };
+                let target = p.rated_omega
+                    * p.governed_fraction
+                    * (0.25 + 0.75 * controls.throttle)
+                    * (1.0 - droop);
+                let tau = (p.rotor_inertia * p.rated_omega / 60_000.0).clamp(0.8, 4.0);
+                self.omega += (target - self.omega) * (1.0 - (-dt / tau).exp());
+            } else {
+                // Free rotor: aerodynamic torque spins it down, or up
+                // in autorotative descent when torque goes negative.
+                let brake = if controls.rotor_brake {
+                    p.rotor_brake_scalar * 2.0 * self.omega
+                } else {
+                    0.0
+                };
+                self.omega = (self.omega - dt * (output.torque / p.rotor_inertia + brake))
+                    .clamp(0.0, p.rated_omega * 1.3);
+            }
+        }
+        Ok(output)
+    }
+
+    /// Wrench and rotor loads at the current rotor speed and disc
+    /// tilt, without advancing either. Velocity and angular velocity
+    /// are body axes; hub_height is metres above ground when known.
+    pub fn output(
+        &self,
+        controls: Controls,
+        density: f64,
+        velocity: DVec3,
+        angular_velocity: DVec3,
+        hub_height: Option<f64>,
+    ) -> Result<Output> {
         let p = self.parameters;
         ensure!(
-            dt.is_finite()
-                && dt >= 0.0
-                && density.is_finite()
+            density.is_finite()
                 && density > 0.0
                 && velocity.is_finite()
                 && angular_velocity.is_finite()
@@ -393,57 +479,6 @@ impl Helicopter {
             tail_thrust,
             rotor_fraction: self.rotor_fraction(),
         };
-
-        if dt > 0.0 {
-            // Disc flap lag toward cyclic plus flapback from forward
-            // and side velocity.
-            let mu_x = if tip_speed > 1.0 {
-                velocity.x / tip_speed
-            } else {
-                0.0
-            };
-            let mu_y = if tip_speed > 1.0 {
-                velocity.y / tip_speed
-            } else {
-                0.0
-            };
-            let target = [
-                p.static_tilt[0] + controls.cyclic_pitch * p.max_disc * p.cyclic_scalar[0]
-                    - 0.35 * mu_x,
-                p.static_tilt[1] + controls.cyclic_roll * p.max_disc * p.cyclic_scalar[1]
-                    - 0.35 * mu_y,
-            ];
-            let tau = 0.12 * (p.rated_omega / self.omega.max(1.0)).clamp(0.5, 4.0);
-            let blend = 1.0 - (-dt / tau).exp();
-            self.tilt[0] += (target[0] - self.tilt[0]) * blend;
-            self.tilt[1] += (target[1] - self.tilt[1]) * blend;
-
-            if controls.throttle > 0.05 {
-                // Governed spool with collective droop; a correlator
-                // feeds throttle in with collective and cancels most
-                // of the droop.
-                let droop = 0.04
-                    * p.collective_torque_scalar
-                    * controls.collective
-                    * if p.correlator { 0.25 } else { 1.0 };
-                let target = p.rated_omega
-                    * p.governed_fraction
-                    * (0.25 + 0.75 * controls.throttle)
-                    * (1.0 - droop);
-                let tau = (p.rotor_inertia * p.rated_omega / 60_000.0).clamp(0.8, 4.0);
-                self.omega += (target - self.omega) * (1.0 - (-dt / tau).exp());
-            } else {
-                // Free rotor: aerodynamic torque spins it down, or up
-                // in autorotative descent when torque goes negative.
-                let brake = if controls.rotor_brake {
-                    p.rotor_brake_scalar * 2.0 * self.omega
-                } else {
-                    0.0
-                };
-                self.omega = (self.omega - dt * (torque / p.rotor_inertia + brake))
-                    .clamp(0.0, p.rated_omega * 1.3);
-            }
-        }
         Ok(output)
     }
 }

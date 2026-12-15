@@ -51,7 +51,9 @@ pub(super) fn solve(
         // Tyre forces act at the surface, after suspension compression.
         let arm = inverse_orientation * (world_arm - DVec3::Z * compression);
         let velocity = state.velocity + state.orientation * state.angular_velocity.cross(arm);
-        let caster = (wheel.steering - std::f64::consts::PI).abs() < 1e-6;
+        // Skids grip along their length as well as across it; there
+        // is no rolling direction and no brake to apply.
+        let caster = !wheel.skid && (wheel.steering - std::f64::consts::PI).abs() < 1e-6;
         let direction = if caster && velocity.truncate().length_squared() > 1e-12 {
             DVec3::new(velocity.x, velocity.y, 0.0).normalize()
         } else {
@@ -64,16 +66,19 @@ pub(super) fn solve(
         };
         let along = inverse_orientation * direction;
         let across = inverse_orientation * DVec3::Z.cross(direction);
-        let brake = if wheel.brake_map == 0 {
+        let brake = if wheel.skid || wheel.brake_map == 0 {
             0.0
         } else if controls.parking_brake {
             1.0
         } else {
             controls.brakes[wheel.brake_map as usize - 1]
         };
-        let rolling = (surface.rolling_resistance
-            + surface.tyre_friction * brake * gear.brake_scale)
-            .min(surface.tyre_friction);
+        let rolling = if wheel.skid {
+            surface.tyre_friction
+        } else {
+            (surface.rolling_resistance + surface.tyre_friction * brake * gear.brake_scale)
+                .min(surface.tyre_friction)
+        };
         let limit =
             DVec2::new(rolling, if caster { 0.0 } else { surface.tyre_friction }) * normal * dt;
         if limit == DVec2::ZERO {

@@ -21,4 +21,5 @@ mod controls;
 mod engines;
 mod gauges;
 mod ground;
+mod helicopter;
 mod systems;
