@@ -28,8 +28,9 @@ exists today:
 - Add-on scenery BGL loading: airports, runways, parking, placed library
   objects, windsocks, rotating beacons and static effect placements,
   discovered through `scenery.cfg` areas and Prepar3D `add-on.xml`
-  packages or passed as a folder. BC4/BC5/BC7 textures upload
-  compressed. See `SCENERY.md`.
+  packages or passed as a folder. BC4/BC5 (signed and unsigned),
+  BC6H and BC7 textures upload compressed, and PNG material
+  textures decode. See `SCENERY.md`.
 - Terrain elevation, land class and photoreal ground from an installed
   simulator, with seasonal texture selection.
 - Weather from live METAR or manual settings: stations around the
