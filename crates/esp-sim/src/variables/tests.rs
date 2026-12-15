@@ -905,6 +905,44 @@ fn separates_local_and_gauge_register_namespaces() {
 }
 
 #[test]
+fn c_variables_store_values_and_default_by_unit() {
+    let mut variables = Variables::default();
+    Program::compile(
+        "'A      ' 'KJFK' scat (>C:fs9gps:WaypointAirportICAO, string) \
+         (C:fs9gps:FlightPlanWaypointsNumber, enum) 1 + (>C:fs9gps:FlightPlanWaypointsNumber, enum)",
+    )
+    .unwrap()
+    .evaluate(&mut variables)
+    .unwrap();
+    assert_eq!(
+        variables
+            .read(&Reference::new(
+                'C',
+                "fs9gps:WaypointAirportICAO",
+                Some("string")
+            ))
+            .unwrap(),
+        Value::Text("A      KJFK".into())
+    );
+    assert_eq!(
+        variables
+            .read(&Reference::new(
+                'C',
+                "fs9gps:FlightPlanWaypointsNumber",
+                Some("enum")
+            ))
+            .unwrap(),
+        Value::Number(1.0)
+    );
+    assert_eq!(
+        variables
+            .read(&Reference::new('C', "fs9gps:FacilityIdent", Some("string")))
+            .unwrap(),
+        Value::Text(String::new())
+    );
+}
+
+#[test]
 fn dispatches_queued_flight_director_events() {
     let mut variables = Variables::default();
     Program::compile("(>K:TOGGLE_FLIGHT_DIRECTOR)")
