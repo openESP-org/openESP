@@ -49,6 +49,16 @@ pub struct PbrMaterial {
     pub extra: [u32; 30],
 }
 
+impl PbrMaterial {
+    /// Trailing words this loader does not interpret are set. Prepar3D
+    /// v6 writes its extra PBR options (precipitation texture and
+    /// flags) into this area, so nonzero words mean material data is
+    /// being dropped, not that the model is broken.
+    pub fn extra_nonzero(&self) -> bool {
+        self.extra.iter().any(|word| *word != 0)
+    }
+}
+
 pub fn pbr_materials(data: &[u8]) -> Result<Vec<PbrMaterial>, Error> {
     if data == [0, 0, 0, 0] {
         return Ok(Vec::new());

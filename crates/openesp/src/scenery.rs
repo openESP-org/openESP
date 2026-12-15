@@ -753,6 +753,7 @@ mod tests {
             taxi_paths: vec![],
             aprons: vec![],
             delete: None,
+            uses_v5_records: false,
         };
         let scene = airport_scene(&airport, 0.0, 0.0).unwrap();
         assert!(scene.runways.is_empty());

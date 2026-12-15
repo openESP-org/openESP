@@ -32,6 +32,10 @@ pub struct ModelData<'a> {
     pub unknown: Vec<Chunk<'a>>,
     pub unknown_vertex_sections: Vec<Chunk<'a>>,
     pub unknown_lod_sections: Vec<Chunk<'a>>,
+    /// IND3 section present: 32-bit indices instead of FSX 16-bit.
+    pub index32: bool,
+    /// MAT3 section present: Prepar3D extended legacy materials.
+    pub material3: bool,
 }
 
 #[derive(Debug)]
@@ -279,12 +283,16 @@ impl<'a> ModelData<'a> {
                 b"TEXT" => result.textures = material::textures(child.data)?,
                 b"MATE" => result.materials = material::materials(child.data)?,
                 b"MAT3" => {
+                    result.material3 = true;
                     (result.materials, result.material_extensions) =
                         material::materials3(child.data)?;
                 }
                 b"PBRM" => result.pbr_materials = material::pbr_materials(child.data)?,
                 b"INDE" => result.indices = geometry::indices(child.data)?,
-                b"IND3" => result.indices = geometry::indices32(child.data)?,
+                b"IND3" => {
+                    result.index32 = true;
+                    result.indices = geometry::indices32(child.data)?;
+                }
                 b"TRAN" => result.transforms = geometry::transforms(child.data)?,
                 b"SCEN" => result.nodes = scene::nodes(child.data)?,
                 b"AMAP" => result.animation_map = scene::animation_map(child.data)?,
@@ -350,6 +358,28 @@ impl<'a> ModelData<'a> {
             (None, Some(_)) => return Err(Error::MissingSection(*b"MREC")),
         };
         Ok(result)
+    }
+}
+
+impl ModelData<'_> {
+    /// Section ids the loader preserved but does not consume, in file
+    /// order per group. Newer Prepar3D exports land here first, for
+    /// example v6 vertex colours in an unknown vertex section.
+    pub fn unknown_sections(&self) -> Vec<[u8; 4]> {
+        let mut ids: Vec<[u8; 4]> = Vec::new();
+        for chunk in self
+            .unknown
+            .iter()
+            .chain(&self.unknown_vertex_sections)
+            .chain(&self.unknown_lod_sections)
+            .chain(&self.unknown_platform_sections)
+            .chain(&self.unknown_attachpoint_sections)
+        {
+            if !ids.contains(&chunk.id) {
+                ids.push(chunk.id);
+            }
+        }
+        ids
     }
 }
 
@@ -853,5 +883,28 @@ mod tests {
         ));
         data.skin_weights.clear();
         assert_eq!(data.bone_nodes(0).unwrap(), None);
+    }
+
+    #[test]
+    fn inventories_extended_and_unknown_sections() {
+        fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = id.to_vec();
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend(data);
+            out
+        }
+        let mut body = chunk(b"MAT3", &[0; 124]);
+        body.extend(chunk(b"IND3", &[0; 4]));
+        let mut verb = chunk(b"VERT", &[0; 32]);
+        verb.extend(chunk(b"VCOL", &[255; 16]));
+        body.extend(chunk(b"VERB", &verb));
+        body.extend(chunk(b"WHAT", &[1, 2]));
+        let data = ModelData::parse(&Chunk {
+            id: *b"MDLD",
+            data: &body,
+        })
+        .unwrap();
+        assert!(data.material3 && data.index32);
+        assert_eq!(data.unknown_sections(), [*b"WHAT", *b"VCOL"]);
     }
 }

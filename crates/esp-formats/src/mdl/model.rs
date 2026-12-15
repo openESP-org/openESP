@@ -12,6 +12,7 @@ pub struct ModelHeader<'a> {
 
 #[derive(Debug, Default)]
 pub struct DecodedModel<'a> {
+    pub form: [u8; 4],
     pub header: Option<ModelHeader<'a>>,
     pub guid: Option<Uuid>,
     pub name: Option<&'a [u8]>,
@@ -25,7 +26,10 @@ pub struct DecodedModel<'a> {
 
 impl<'a> Model<'a> {
     pub fn decode(&self) -> Result<DecodedModel<'a>, Error> {
-        let mut model = DecodedModel::default();
+        let mut model = DecodedModel {
+            form: self.form,
+            ..DecodedModel::default()
+        };
         let mut seen = HashSet::new();
         for chunk in &self.chunks {
             let known = matches!(
@@ -85,6 +89,7 @@ mod tests {
     #[test]
     fn accepts_empty_crash_section_without_accepting_truncated_tree() {
         let model = Model {
+            form: *b"MDLX",
             trailing_data: &[],
             chunks: vec![Chunk {
                 id: *b"CRAS",
@@ -93,6 +98,7 @@ mod tests {
         };
         assert!(model.decode().unwrap().crash.is_none());
         let truncated = Model {
+            form: *b"MDLX",
             trailing_data: &[],
             chunks: vec![Chunk {
                 id: *b"CRAS",
@@ -112,6 +118,7 @@ mod tests {
         header.extend(10.0f32.to_le_bytes());
         header.extend([7, 8]);
         let model = Model {
+            form: *b"MDLX",
             chunks: vec![
                 Chunk {
                     id: *b"MDLH",
@@ -156,6 +163,7 @@ mod tests {
             for end in 0..length {
                 let data = vec![0; end];
                 let model = Model {
+                    form: *b"MDLX",
                     chunks: vec![Chunk {
                         id: *id,
                         data: &data,
@@ -166,6 +174,7 @@ mod tests {
             }
         }
         let model = Model {
+            form: *b"MDLX",
             chunks: vec![
                 Chunk {
                     id: *b"MDLN",

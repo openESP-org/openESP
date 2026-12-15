@@ -177,6 +177,9 @@ impl Chunk<'_> {
 
 #[derive(Debug)]
 pub struct Model<'a> {
+    /// RIFF form: MDLX (FSX), PV20 (Prepar3D before v4.4) or PV44
+    /// (Prepar3D v4.4 and later, including v5 and v6).
+    pub form: [u8; 4],
     pub chunks: Vec<Chunk<'a>>,
     pub trailing_data: &'a [u8],
 }
@@ -200,6 +203,7 @@ impl<'a> Model<'a> {
         }
         let chunks = parse_chunks(&body[4..])?;
         Ok(Self {
+            form,
             chunks,
             trailing_data: &data[end..],
         })
@@ -296,6 +300,7 @@ mod tests {
     fn preserves_prepar3d_v44_sections() {
         let data = b"RIFF\x11\0\0\0PV44PBRM\x05\0\0\0hello";
         let model = Model::parse(data).unwrap();
+        assert_eq!(model.form, *b"PV44");
         assert_eq!(model.chunks[0].id, *b"PBRM");
         assert_eq!(model.chunks[0].data, b"hello");
     }
