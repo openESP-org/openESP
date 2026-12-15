@@ -379,7 +379,7 @@ fn check_bgl(report: &mut Report, path: &Path) -> (BTreeSet<uuid::Uuid>, BTreeSe
             0x65 | 0x67..=0x6a | 0x6c | 0x6e..=0x6f | 0x78..=0x83 | 0x8c..=0x98 => {
                 Feature::BglTerrain
             }
-            other => Feature::BglUnknownSection(*other),
+            other => Feature::BglUnknownSection(other),
         });
     }
     check_airports(report, path, &bgl);
