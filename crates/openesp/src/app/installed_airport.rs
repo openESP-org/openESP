@@ -67,8 +67,7 @@ mod tests {
         assert!(args.engines_running);
         assert!(args.heading.unwrap().is_finite());
         let objects = crate::scenery::objects(
-            args.scenery_objects.as_deref().unwrap(),
-            &args.scenery_library,
+            &[vec![args.scenery_objects.clone().unwrap()]],
             None,
             args.latitude,
             args.longitude,

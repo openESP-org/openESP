@@ -299,7 +299,13 @@ impl App {
                     }
                     let window = self.window.as_ref().context("window is absent")?;
                     window.set_title(&format!("openESP - {}", aircraft.title));
-                    let scene = if let Some(path) = &self.arguments.scenery_bgl {
+                    let scene = if let Some(airport) = &self.arguments.scenery_airport {
+                        scenery::airport_scene(
+                            airport,
+                            self.arguments.latitude,
+                            self.arguments.longitude,
+                        )?
+                    } else if let Some(path) = &self.arguments.scenery_bgl {
                         scenery::airport(
                             path,
                             self.arguments.airport.as_deref(),
@@ -376,9 +382,16 @@ impl App {
                                 .next()
                                 .map(|install| install.root)
                         });
+                        let layers = if self.arguments.scenery_layers.is_empty() {
+                            std::iter::once(path.clone())
+                                .chain(self.arguments.scenery_library.iter().cloned())
+                                .map(|path| vec![path])
+                                .collect()
+                        } else {
+                            self.arguments.scenery_layers.clone()
+                        };
                         scenery::objects(
-                            path,
-                            &self.arguments.scenery_library,
+                            &layers,
                             self.arguments.scenery_textures.as_deref(),
                             self.arguments.latitude,
                             self.arguments.longitude,

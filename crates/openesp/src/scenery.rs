@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use glam::DVec3;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::navigation::Origin;
 
@@ -41,7 +41,7 @@ pub fn airport(
     airport_scene(airport, latitude, longitude)
 }
 
-fn airport_scene(
+pub(crate) fn airport_scene(
     airport: &esp_formats::bgl::airport::Airport,
     latitude: f64,
     longitude: f64,
@@ -184,11 +184,29 @@ fn airport_scene(
     })
 }
 
-/// Load explicitly supplied model libraries and their placed objects.
+/// Placements farther than this from the local origin are not loaded. The
+/// terrain mesh covers 30 km around the origin, so this keeps a margin
+/// beyond it without loading a whole stock installation.
+pub(crate) const OBJECT_RADIUS_M: f64 = 50_000.0;
+
+struct Placed {
+    layer: usize,
+    guid: [u8; 16],
+    scale: f32,
+    latitude: f64,
+    longitude: f64,
+    altitude_m: f64,
+    flags: u16,
+    orientation: [f64; 3],
+}
+
+/// Load placed library objects from scenery layers, lowest priority first.
+/// Files within one layer share its priority: exclusion rectangles remove
+/// placements from lower layers only, and a model GUID in a higher layer
+/// replaces the same GUID below it.
 #[allow(clippy::too_many_arguments)]
 pub fn objects(
-    placement_path: &Path,
-    libraries: &[std::path::PathBuf],
+    layers: &[Vec<PathBuf>],
     texture_directory: Option<&Path>,
     latitude: f64,
     longitude: f64,
@@ -200,49 +218,126 @@ pub fn objects(
         collections::{HashMap, HashSet},
         sync::Arc,
     };
-    let mut seen = HashSet::new();
-    let mut paths = Vec::new();
-    for path in std::iter::once(placement_path).chain(libraries.iter().map(|p| p.as_path())) {
-        let identity =
-            std::fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))?;
-        if seen.insert(identity) {
-            paths.push(path);
-        }
-    }
-    let mut models = HashMap::new();
     let origin = Origin::new(latitude, longitude)?;
+    let mut seen = HashSet::new();
+    let mut placed = Vec::new();
+    let mut exclusions = Vec::new();
+    let mut libraries = Vec::new();
     let mut airport_elevation: Option<(f64, f64)> = None;
-    for path in &paths {
-        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let bgl = esp_formats::bgl::Bgl::parse(&bytes)?;
-        if let Ok(airports) = bgl.airports() {
-            for airport in airports {
-                let Ok((north, east)) = origin.local_position(airport.latitude, airport.longitude)
-                else {
+    for (layer, paths) in layers.iter().enumerate() {
+        for path in paths {
+            let identity = std::fs::canonicalize(path)
+                .with_context(|| format!("resolving {}", path.display()))?;
+            if !seen.insert(identity) {
+                continue;
+            }
+            let bytes =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            let bgl = esp_formats::bgl::Bgl::parse(&bytes)
+                .with_context(|| format!("parsing {}", path.display()))?;
+            if let Ok(airports) = bgl.airports() {
+                for airport in airports {
+                    let Ok((north, east)) =
+                        origin.local_position(airport.latitude, airport.longitude)
+                    else {
+                        continue;
+                    };
+                    let distance = north.hypot(east);
+                    if distance <= 25_000.0
+                        && airport.elevation_m.is_finite()
+                        && airport_elevation.is_none_or(|(best, _)| distance < best)
+                    {
+                        airport_elevation = Some((distance, airport.elevation_m));
+                    }
+                }
+            }
+            exclusions.extend(
+                bgl.exclusions()?
+                    .into_iter()
+                    .map(|exclusion| (layer, exclusion)),
+            );
+            if bgl
+                .sections
+                .iter()
+                .any(|section| section.kind == 0x2b && section.class == 5)
+            {
+                let parent = path.parent().unwrap_or(Path::new("."));
+                let textures = texture_directory.map(Path::to_path_buf).unwrap_or_else(|| {
+                    parent
+                        .parent()
+                        .and_then(|root| esp_assets::resolve_path(root, "texture").ok())
+                        .unwrap_or_else(|| parent.to_path_buf())
+                });
+                libraries.push((path.clone(), textures));
+            }
+            for section in bgl.sections.iter().filter(|section| section.kind == 0x25) {
+                let esp_formats::bgl::Directory::Direct(subsections) = &section.directory else {
                     continue;
                 };
-                let distance = north.hypot(east);
-                if distance <= 25_000.0
-                    && airport.elevation_m.is_finite()
-                    && airport_elevation.is_none_or(|(best, _)| distance < best)
-                {
-                    airport_elevation = Some((distance, airport.elevation_m));
+                for subsection in subsections {
+                    for record in esp_formats::bgl::scenery::parse(subsection.records.data)? {
+                        let Some(object) = record.decode()? else {
+                            continue;
+                        };
+                        let esp_formats::bgl::scenery::Definition::Library { guid, scale } =
+                            object.definition
+                        else {
+                            continue;
+                        };
+                        ensure!(
+                            scale.is_finite() && scale > 0.0,
+                            "invalid scenery object scale"
+                        );
+                        placed.push(Placed {
+                            layer,
+                            guid: *guid.as_bytes(),
+                            scale,
+                            latitude: object.placement.latitude_degrees(),
+                            longitude: object.placement.longitude_degrees(),
+                            altitude_m: object.placement.altitude_meters(),
+                            flags: object.placement.flags,
+                            orientation: object.placement.orientation_degrees(),
+                        });
+                    }
                 }
             }
         }
-        let parent = path.parent().unwrap_or(Path::new("."));
-        let textures = texture_directory.map(Path::to_path_buf).unwrap_or_else(|| {
-            parent
-                .parent()
-                .and_then(|root| esp_assets::resolve_path(root, "texture").ok())
-                .unwrap_or_else(|| parent.to_path_buf())
-        });
+    }
+    let total = placed.len();
+    placed.retain(|object| {
+        let Ok((north, east)) = origin.local_position(object.latitude, object.longitude) else {
+            return false;
+        };
+        north.hypot(east) <= OBJECT_RADIUS_M
+            && !exclusions.iter().any(|(layer, exclusion)| {
+                *layer > object.layer
+                    && exclusion.excludes_library()
+                    && exclusion.contains(object.latitude, object.longitude)
+            })
+    });
+    if placed.len() != total {
+        eprintln!(
+            "scenery: excluded or culled {} of {total} placed model(s)",
+            total - placed.len()
+        );
+    }
+    // Only models a retained placement references are decoded, so distant
+    // and excluded scenery does not force its libraries to load.
+    let needed: HashSet<[u8; 16]> = placed.iter().map(|object| object.guid).collect();
+    let mut models = HashMap::new();
+    for (path, textures) in &libraries {
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let bgl = esp_formats::bgl::Bgl::parse(&bytes)
+            .with_context(|| format!("parsing {}", path.display()))?;
         for section in bgl
             .sections
             .iter()
             .filter(|section| section.kind == 0x2b && section.class == 5)
         {
             for record in section.guid_records()? {
+                if !needed.contains(record.guid.as_bytes()) {
+                    continue;
+                }
                 match esp_assets::Model::from_bytes(record.data) {
                     Ok(model) => {
                         models.insert(*record.guid.as_bytes(), (Arc::new(model), textures.clone()));
@@ -252,88 +347,43 @@ pub fn objects(
             }
         }
     }
+    if let Some(root) = simulator_root {
+        let mut missing: HashSet<[u8; 16]> = needed
+            .iter()
+            .filter(|guid| !models.contains_key(*guid))
+            .copied()
+            .collect();
+        global_models::load(root, &mut missing, &mut models);
+    }
     // The airport scene uses a flat ground plane at the selected airport's
     // elevation. Object-only libraries do not contain a terrain datum.
     let airport_elevation =
         reference_msl.or_else(|| airport_elevation.map(|(_, elevation)| elevation));
-    let mut missing = HashSet::new();
-    if simulator_root.is_some() {
-        for path in &paths {
-            let bytes =
-                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-            let bgl = esp_formats::bgl::Bgl::parse(&bytes)?;
-            for section in bgl.sections.iter().filter(|section| section.kind == 0x25) {
-                let esp_formats::bgl::Directory::Direct(subsections) = &section.directory else {
-                    continue;
-                };
-                for subsection in subsections {
-                    for record in esp_formats::bgl::scenery::parse(subsection.records.data)? {
-                        if let Some(object) = record.decode()?
-                            && let esp_formats::bgl::scenery::Definition::Library { guid, .. } =
-                                object.definition
-                            && !models.contains_key(guid.as_bytes())
-                        {
-                            missing.insert(*guid.as_bytes());
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(root) = simulator_root {
-            global_models::load(root, &mut missing, &mut models);
-        }
-    }
     let mut result = Vec::new();
-    for path in paths {
-        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let bgl = esp_formats::bgl::Bgl::parse(&bytes)
-            .with_context(|| format!("parsing {}", path.display()))?;
-        for section in bgl.sections.iter().filter(|section| section.kind == 0x25) {
-            let esp_formats::bgl::Directory::Direct(subsections) = &section.directory else {
-                continue;
-            };
-            for subsection in subsections {
-                for record in esp_formats::bgl::scenery::parse(subsection.records.data)? {
-                    let Some(object) = record.decode()? else {
-                        continue;
-                    };
-                    let esp_formats::bgl::scenery::Definition::Library { guid, scale } =
-                        object.definition
-                    else {
-                        continue;
-                    };
-                    let Some((model, textures)) = models.get(guid.as_bytes()) else {
-                        continue;
-                    };
-                    ensure!(
-                        scale.is_finite() && scale > 0.0,
-                        "invalid scenery object scale"
-                    );
-                    let (north, east) = origin.local_position(
-                        object.placement.latitude_degrees(),
-                        object.placement.longitude_degrees(),
-                    )?;
-                    let [pitch, bank, heading] =
-                        object.placement.orientation_degrees().map(f64::to_radians);
-                    let local_ground = ground.map(|ground| ground.surface(north, east).elevation);
-                    let height =
-                        placement_height(&object.placement, airport_elevation, local_ground);
-                    let transform = glam::Mat4::from_translation(glam::Vec3::new(
-                        east as f32,
-                        height as f32,
-                        north as f32,
-                    )) * glam::Mat4::from_rotation_y(heading as f32)
-                        * glam::Mat4::from_rotation_x(pitch as f32)
-                        * glam::Mat4::from_rotation_z(bank as f32)
-                        * glam::Mat4::from_scale(glam::Vec3::splat(scale));
-                    result.push(esp_render::SceneryObject {
-                        model: model.clone(),
-                        transform,
-                        textures: textures.clone(),
-                    });
-                }
-            }
-        }
+    for object in &placed {
+        let Some((model, textures)) = models.get(&object.guid) else {
+            continue;
+        };
+        let (north, east) = origin.local_position(object.latitude, object.longitude)?;
+        let [pitch, bank, heading] = object.orientation.map(f64::to_radians);
+        let local_ground = ground.map(|ground| ground.surface(north, east).elevation);
+        let height = placement_height(
+            object.flags,
+            object.altitude_m,
+            airport_elevation,
+            local_ground,
+        );
+        let transform =
+            glam::Mat4::from_translation(glam::Vec3::new(east as f32, height as f32, north as f32))
+                * glam::Mat4::from_rotation_y(heading as f32)
+                * glam::Mat4::from_rotation_x(pitch as f32)
+                * glam::Mat4::from_rotation_z(bank as f32)
+                * glam::Mat4::from_scale(glam::Vec3::splat(object.scale));
+        result.push(esp_render::SceneryObject {
+            model: model.clone(),
+            transform,
+            textures: textures.clone(),
+        });
     }
     eprintln!("scenery: loaded {} placed model(s)", result.len());
     Ok(result)
@@ -342,14 +392,15 @@ pub fn objects(
 mod global_models;
 
 fn placement_height(
-    placement: &esp_formats::bgl::scenery::Placement,
+    flags: u16,
+    altitude_m: f64,
     ground_msl: Option<f64>,
     local_ground: Option<f64>,
 ) -> f64 {
-    if placement.flags & 1 != 0 {
-        local_ground.unwrap_or(0.0) + placement.altitude_meters()
+    if flags & 1 != 0 {
+        local_ground.unwrap_or(0.0) + altitude_m
     } else {
-        ground_msl.map_or(0.0, |ground| placement.altitude_meters() - ground)
+        ground_msl.map_or(0.0, |ground| altitude_m - ground)
     }
 }
 
@@ -359,23 +410,10 @@ mod tests {
 
     #[test]
     fn places_agl_and_msl_objects_against_airport_ground() {
-        let mut placement = esp_formats::bgl::scenery::Placement {
-            longitude: 0,
-            latitude: 0,
-            altitude: 105_000,
-            flags: 0,
-            pitch: 0,
-            bank: 0,
-            heading: 0,
-            image_complexity: 0,
-            unknown: 0,
-            instance: Default::default(),
-        };
-        assert_eq!(placement_height(&placement, Some(100.0), Some(70.0)), 5.0);
-        assert_eq!(placement_height(&placement, None, Some(70.0)), 0.0);
-        placement.flags = 1;
-        assert_eq!(placement_height(&placement, Some(100.0), Some(70.0)), 175.0);
-        assert_eq!(placement_height(&placement, None, None), 105.0);
+        assert_eq!(placement_height(0, 105.0, Some(100.0), Some(70.0)), 5.0);
+        assert_eq!(placement_height(0, 105.0, None, Some(70.0)), 0.0);
+        assert_eq!(placement_height(1, 105.0, Some(100.0), Some(70.0)), 175.0);
+        assert_eq!(placement_height(1, 105.0, None, None), 105.0);
     }
 
     #[test]
@@ -501,14 +539,126 @@ mod tests {
 mod object_tests {
     use super::*;
 
+    fn put(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn position(bytes: &mut [u8], offset: usize, latitude: f64, longitude: f64) {
+        put(
+            bytes,
+            offset,
+            ((longitude + 180.0) / 360.0 * 805_306_368.0) as u32,
+        );
+        put(
+            bytes,
+            offset + 4,
+            ((90.0 - latitude) / 180.0 * 536_870_912.0) as u32,
+        );
+    }
+
+    fn placed(latitude: f64, longitude: f64, guid: [u8; 16]) -> Vec<u8> {
+        let mut record = vec![0u8; 64];
+        record[..2].copy_from_slice(&0x000bu16.to_le_bytes());
+        record[2..4].copy_from_slice(&64u16.to_le_bytes());
+        position(&mut record, 4, latitude, longitude);
+        record[44..60].copy_from_slice(&guid);
+        put(&mut record, 60, 1f32.to_bits());
+        record
+    }
+
+    fn library(guid: [u8; 16]) -> Vec<u8> {
+        let mut body = b"MDLXMDLD".to_vec();
+        body.extend(0u32.to_le_bytes());
+        let mut model = b"RIFF".to_vec();
+        model.extend((body.len() as u32).to_le_bytes());
+        model.extend(body);
+        let mut payload = guid.to_vec();
+        payload.extend(24u32.to_le_bytes());
+        payload.extend((model.len() as u32).to_le_bytes());
+        payload.extend(model);
+        payload
+    }
+
+    fn exclusion(flags: u16) -> Vec<u8> {
+        let mut record = vec![0u8; 20];
+        record[..2].copy_from_slice(&flags.to_le_bytes());
+        position(&mut record, 4, 0.15, 0.05);
+        position(&mut record, 12, 0.05, 0.15);
+        record
+    }
+
+    fn write_bgl(path: &Path, sections: &[(u32, u16, Vec<u8>)]) {
+        let directories = 56 + sections.len() * 20;
+        let mut payload_offset = directories + sections.len() * 16;
+        let mut bytes = vec![0u8; payload_offset];
+        put(&mut bytes, 0, 0x19920201);
+        put(&mut bytes, 4, 56);
+        put(&mut bytes, 16, 0x08051803);
+        put(&mut bytes, 20, sections.len() as u32);
+        for (index, (kind, class, payload)) in sections.iter().enumerate() {
+            let section = 56 + index * 20;
+            put(&mut bytes, section, *kind);
+            bytes[section + 4..section + 6].copy_from_slice(&class.to_le_bytes());
+            put(&mut bytes, section + 8, 1);
+            put(&mut bytes, section + 12, (directories + index * 16) as u32);
+            put(&mut bytes, section + 16, 16);
+            let directory = directories + index * 16;
+            put(&mut bytes, directory + 4, 1);
+            put(&mut bytes, directory + 8, payload_offset as u32);
+            put(&mut bytes, directory + 12, payload.len() as u32);
+            payload_offset += payload.len();
+            bytes.extend(payload);
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn exclusions_remove_lower_placements_and_distant_ones_are_culled() {
+        let root = tempfile::tempdir().unwrap();
+        let guid = [7u8; 16];
+        let mut placements = placed(0.0, 0.0, guid);
+        placements.extend(placed(0.1, 0.1, guid));
+        placements.extend(placed(2.0, 2.0, guid));
+        let low = root.path().join("low.bgl");
+        write_bgl(&low, &[(0x25, 1, placements), (0x2b, 5, library(guid))]);
+        let high = root.path().join("high.bgl");
+        write_bgl(
+            &high,
+            &[
+                (0x2e, 1, exclusion(1 << 7)),
+                (0x25, 1, placed(0.1, 0.1, guid)),
+            ],
+        );
+        let load = |layers: &[Vec<PathBuf>]| {
+            objects(layers, None, 0.0, 0.0, None, None, None)
+                .unwrap()
+                .len()
+        };
+        // The 0.1,0.1 placement from the low layer is excluded, the same
+        // placement in the exclusion's own layer stays, and the placement
+        // at 2,2 is beyond the loading radius.
+        assert_eq!(load(&[vec![low.clone()], vec![high]]), 2);
+        // A windsock-only exclusion does not remove library objects.
+        let windsock = root.path().join("windsock.bgl");
+        write_bgl(
+            &windsock,
+            &[
+                (0x2e, 1, exclusion(1 << 10)),
+                (0x25, 1, placed(0.1, 0.1, guid)),
+            ],
+        );
+        assert_eq!(load(&[vec![low.clone()], vec![windsock]]), 3);
+        // Without any exclusion only the distant placement is culled.
+        assert_eq!(load(&[vec![low]]), 2);
+    }
+
     #[test]
     #[ignore = "requires scenery BGL with a placed model in OPENESP_SCENERY_OBJECT_BGL"]
     fn loads_real_placed_model_from_embedded_library() {
         let path =
             std::env::var_os("OPENESP_SCENERY_OBJECT_BGL").expect("set OPENESP_SCENERY_OBJECT_BGL");
         let objects = objects(
-            Path::new(&path),
-            &[],
+            &[vec![PathBuf::from(&path)]],
             None,
             48.63158628,
             9.43264246,
@@ -536,32 +686,17 @@ mod object_tests {
         let libraries = std::env::var_os("OPENESP_SCENERY_OBJECT_BGLS")
             .expect("set OPENESP_SCENERY_OBJECT_BGLS");
         let libraries: Vec<_> = std::env::split_paths(&libraries).collect();
-        let objects = objects(
-            Path::new(&placement),
-            &libraries,
-            None,
-            41.168,
-            40.835,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut layer = vec![PathBuf::from(&placement)];
+        layer.extend(libraries.iter().cloned());
+        let objects = objects(&[layer], None, 41.168, 40.835, None, None, None).unwrap();
         assert!(!objects.is_empty(), "no placed objects found");
         let mut reversed = libraries.clone();
         reversed.push(placement.clone().into());
         reversed.push(placement.clone().into());
-        let objects_from_library = super::objects(
-            &libraries[0],
-            &reversed,
-            None,
-            41.168,
-            40.835,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut layer = vec![libraries[0].clone()];
+        layer.extend(reversed.iter().cloned());
+        let objects_from_library =
+            super::objects(&[layer], None, 41.168, 40.835, None, None, None).unwrap();
         assert_eq!(
             objects_from_library.len(),
             objects.len(),
