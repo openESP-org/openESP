@@ -1,0 +1,464 @@
+//! Turning autogen annotations into placed instances.
+//!
+//! Building heights follow the annotation height distribution and
+//! vegetation areas are scattered with trees, both picked by a
+//! hash of the position so the same file always places the same
+//! objects. The simulator randomises these per session and takes
+//! tree size and density from its autogen descriptions; without
+//! those definitions the sizes here are the documented defaults
+//! in spirit, not the exact stock values.
+
+use anyhow::Result;
+use esp_formats::autogen::{Annotation, Footprint};
+use esp_formats::bgl::qmid::Qmid;
+use esp_nav::navigation::Origin;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Instance {
+    /// East, ground height, north in the local frame, metres.
+    pub centre: [f64; 3],
+    /// Width along axis, height, depth across axis, metres.
+    pub size: [f32; 3],
+    /// Width axis as (east, north) unit vector.
+    pub axis: [f32; 2],
+    pub colour: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LibraryPlacement {
+    pub guid: Uuid,
+    pub centre: [f64; 3],
+    /// Clockwise from true north, radians.
+    pub heading: f64,
+    pub width: f32,
+    pub depth: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Placed {
+    pub buildings: Vec<Instance>,
+    pub trees: Vec<Instance>,
+    pub library_objects: Vec<LibraryPlacement>,
+    /// Trees dropped by the per-file cap.
+    pub dropped_trees: usize,
+}
+
+const MAX_TREES_PER_FILE: usize = 20_000;
+const WALLS: [[f32; 3]; 6] = [
+    [0.62, 0.55, 0.47],
+    [0.55, 0.38, 0.30],
+    [0.70, 0.64, 0.55],
+    [0.48, 0.47, 0.46],
+    [0.66, 0.52, 0.38],
+    [0.58, 0.58, 0.54],
+];
+
+fn hash(x: f64, z: f64, salt: u64) -> f64 {
+    let mut state = (x * 8.0).round() as i64 as u64
+        ^ ((z * 8.0).round() as i64 as u64).rotate_left(32)
+        ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    state ^= state >> 30;
+    state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    state ^= state >> 27;
+    state = state.wrapping_mul(0x94d0_49bb_1331_11eb);
+    state ^= state >> 31;
+    (state >> 11) as f64 / (1u64 << 53) as f64
+}
+
+struct Frame {
+    origin: Origin,
+    bounds: esp_formats::bgl::qmid::Bounds,
+}
+
+impl Frame {
+    /// Centre-relative cell fractions to local (east, north).
+    fn centre_relative(&self, point: [f32; 2]) -> Result<(f64, f64)> {
+        let latitude = (self.bounds.north + self.bounds.south) * 0.5
+            - f64::from(point[1]) * (self.bounds.north - self.bounds.south);
+        let longitude = (self.bounds.west + self.bounds.east) * 0.5
+            + f64::from(point[0]) * (self.bounds.east - self.bounds.west);
+        let (north, east) = self.origin.local_position(latitude, longitude)?;
+        Ok((east, north))
+    }
+
+    /// North-west-relative cell fractions to local (east, north).
+    fn corner_relative(&self, point: [f32; 2]) -> Result<(f64, f64)> {
+        let latitude =
+            self.bounds.north - f64::from(point[1]) * (self.bounds.north - self.bounds.south);
+        let longitude =
+            self.bounds.west + f64::from(point[0]) * (self.bounds.east - self.bounds.west);
+        let (north, east) = self.origin.local_position(latitude, longitude)?;
+        Ok((east, north))
+    }
+
+    fn cell_size(&self) -> Result<(f64, f64)> {
+        let (west, south) = self.corner_relative([0.0, 1.0])?;
+        let (east, north) = self.corner_relative([1.0, 0.0])?;
+        Ok(((east - west).abs(), (north - south).abs()))
+    }
+}
+
+fn building_height(annotation: &Annotation, east: f64, north: f64) -> f32 {
+    let weights = annotation.building_heights.unwrap_or([10, 10, 10, 10]);
+    let total: i32 = weights.iter().sum();
+    let bands = [(1.0, 2.0), (3.0, 5.0), (6.0, 8.0), (9.0, 12.0)];
+    let (low, high) = if total <= 0 {
+        bands[0]
+    } else {
+        let mut pick = hash(east, north, 1) * f64::from(total);
+        let mut band = bands[3];
+        for (weight, candidate) in weights.iter().zip(bands) {
+            if pick < f64::from(*weight) {
+                band = candidate;
+                break;
+            }
+            pick -= f64::from(*weight);
+        }
+        band
+    };
+    let floors = low + hash(east, north, 2) * (high - low + 1.0);
+    (floors.floor().min(high) * 3.1 + 0.6) as f32
+}
+
+fn footprint_box(
+    frame: &Frame,
+    footprint: &Footprint,
+) -> Result<Option<([f64; 2], [f32; 2], [f32; 2])>> {
+    let first = frame.centre_relative(footprint.position)?;
+    let second = frame.centre_relative([
+        footprint.position[0] + footprint.direction[0],
+        footprint.position[1] + footprint.direction[1],
+    ])?;
+    let opposite = frame.centre_relative([
+        footprint.position[0] + footprint.offset[0],
+        footprint.position[1] + footprint.offset[1],
+    ])?;
+    let axis = [second.0 - first.0, second.1 - first.1];
+    let width = axis[0].hypot(axis[1]);
+    let depth_edge = [opposite.0 - second.0, opposite.1 - second.1];
+    let depth = depth_edge[0].hypot(depth_edge[1]);
+    if !(0.5..=500.0).contains(&width) || !(0.5..=500.0).contains(&depth) {
+        return Ok(None);
+    }
+    let centre = [(first.0 + opposite.0) * 0.5, (first.1 + opposite.1) * 0.5];
+    Ok(Some((
+        centre,
+        [width as f32, depth as f32],
+        [(axis[0] / width) as f32, (axis[1] / width) as f32],
+    )))
+}
+
+/// Place one annotation file. Instances whose centre is beyond
+/// `radius_m` from the local origin are culled. `height` gives
+/// the ground height at an (east, north) position.
+pub fn place(
+    annotation: &Annotation,
+    cell: Qmid,
+    latitude: f64,
+    longitude: f64,
+    radius_m: f64,
+    height: &dyn Fn(f64, f64) -> f64,
+) -> Result<Placed> {
+    let frame = Frame {
+        origin: Origin::new(latitude, longitude)?,
+        bounds: cell.bounds(),
+    };
+    let mut placed = Placed::default();
+    let near = |east: f64, north: f64| east.hypot(north) <= radius_m;
+
+    let mut add_building = |centre: [f64; 2], size: [f32; 2], axis: [f32; 2], height_m: f32| {
+        if !near(centre[0], centre[1]) {
+            return;
+        }
+        let pick = (hash(centre[0], centre[1], 3) * WALLS.len() as f64) as usize;
+        placed.buildings.push(Instance {
+            centre: [centre[0], height(centre[0], centre[1]), centre[1]],
+            size: [size[0], height_m, size[1]],
+            axis,
+            colour: WALLS[pick.min(WALLS.len() - 1)],
+        });
+    };
+
+    for building in &annotation.buildings {
+        if let Some((centre, size, axis)) = footprint_box(&frame, &building.footprint)? {
+            let height_m = building_height(annotation, centre[0], centre[1]);
+            add_building(centre, size, axis, height_m);
+        }
+    }
+    for row_house in &annotation.row_houses {
+        if let Some((centre, size, axis)) = footprint_box(&frame, row_house)? {
+            let height_m = 6.5 + (hash(centre[0], centre[1], 4) * 3.0) as f32;
+            add_building(centre, size, axis, height_m);
+        }
+    }
+    for poly in &annotation.poly_buildings {
+        let points = poly
+            .vertices
+            .iter()
+            .map(|vertex| frame.corner_relative(*vertex))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some((centre, size, axis)) = polygon_box(&points) {
+            // The extrusion profile GUID carries the storey count
+            // in the simulator autogen definitions, which are not
+            // decoded yet; fall back to the height distribution.
+            let height_m = building_height(annotation, centre[0], centre[1]);
+            add_building(centre, size, axis, height_m);
+        }
+    }
+    for object in &annotation.library_objects {
+        let footprint = Footprint {
+            position: object.position,
+            direction: object.direction,
+            offset: object.offset.unwrap_or(object.direction),
+        };
+        if let Some((centre, size, axis)) = footprint_box(&frame, &footprint)?
+            && near(centre[0], centre[1])
+        {
+            placed.library_objects.push(LibraryPlacement {
+                guid: object.guid,
+                centre: [centre[0], height(centre[0], centre[1]), centre[1]],
+                heading: f64::from(axis[0]).atan2(f64::from(axis[1])),
+                width: size[0],
+                depth: size[1],
+            });
+        }
+    }
+
+    let (cell_width, cell_height) = frame.cell_size()?;
+    let spacing = match &annotation.fs9_vegetation {
+        Some(fs9) if fs9.max_density <= 0 => None,
+        Some(fs9) => Some(16.0 - 9.0 * f64::from(fs9.max_density) / 100.0),
+        None => Some(11.0),
+    };
+    if let Some(spacing) = spacing {
+        let mut scatter = |placed: &mut Placed, east: f64, north: f64| {
+            if !near(east, north) {
+                return;
+            }
+            if placed.trees.len() >= MAX_TREES_PER_FILE {
+                placed.dropped_trees += 1;
+                return;
+            }
+            let height_m = match &annotation.fs9_vegetation {
+                Some(fs9) => {
+                    let class =
+                        usize::from(hash(east, north, 5) * 100.0 >= f64::from(fs9.percent_class1));
+                    let [low, high] = fs9.heights[class];
+                    low + (hash(east, north, 6) as f32) * (high - low).max(0.0)
+                }
+                None => 7.0 + (hash(east, north, 6) * 8.0) as f32,
+            }
+            .clamp(2.0, 40.0);
+            let shade = 0.75 + (hash(east, north, 7) * 0.5) as f32;
+            placed.trees.push(Instance {
+                centre: [east, height(east, north), north],
+                size: [height_m * 0.55, height_m, height_m * 0.55],
+                axis: {
+                    let angle = hash(east, north, 8) * std::f64::consts::PI;
+                    [angle.sin() as f32, angle.cos() as f32]
+                },
+                colour: [0.10 * shade, 0.22 * shade, 0.07 * shade],
+            });
+        };
+        for rect in &annotation.vegetation_rects {
+            let (x0, x1) = (
+                rect.position[0].min(rect.position[0] + rect.offset[0]),
+                rect.position[0].max(rect.position[0] + rect.offset[0]),
+            );
+            let (y0, y1) = (
+                rect.position[1].min(rect.position[1] + rect.offset[1]),
+                rect.position[1].max(rect.position[1] + rect.offset[1]),
+            );
+            let columns = ((f64::from(x1 - x0) * cell_width) / spacing).ceil() as i64;
+            let rows = ((f64::from(y1 - y0) * cell_height) / spacing).ceil() as i64;
+            for row in 0..rows.max(0) {
+                for column in 0..columns.max(0) {
+                    let fx = x0 + (x1 - x0) * (column as f32 + 0.5) / columns.max(1) as f32;
+                    let fy = y0 + (y1 - y0) * (row as f32 + 0.5) / rows.max(1) as f32;
+                    let (east, north) = frame.centre_relative([fx, fy])?;
+                    let jitter = spacing * 0.35;
+                    scatter(
+                        &mut placed,
+                        east + (hash(east, north, 9) - 0.5) * 2.0 * jitter,
+                        north + (hash(east, north, 10) - 0.5) * 2.0 * jitter,
+                    );
+                }
+            }
+        }
+        for poly in &annotation.vegetation_polys {
+            let points = poly
+                .vertices
+                .iter()
+                .map(|vertex| frame.corner_relative(*vertex))
+                .collect::<Result<Vec<_>>>()?;
+            let (mut min, mut max) = ([f64::MAX; 2], [f64::MIN; 2]);
+            for point in &points {
+                min = [min[0].min(point.0), min[1].min(point.1)];
+                max = [max[0].max(point.0), max[1].max(point.1)];
+            }
+            if !min[0].is_finite() || max[0] <= min[0] || max[1] <= min[1] {
+                continue;
+            }
+            let columns = ((max[0] - min[0]) / spacing).ceil() as i64;
+            let rows = ((max[1] - min[1]) / spacing).ceil() as i64;
+            for row in 0..rows.max(0) {
+                for column in 0..columns.max(0) {
+                    let east = min[0] + (column as f64 + 0.5) * spacing;
+                    let north = min[1] + (row as f64 + 0.5) * spacing;
+                    let east = east + (hash(east, north, 9) - 0.5) * spacing * 0.7;
+                    let north = north + (hash(east, north, 10) - 0.5) * spacing * 0.7;
+                    if inside_polygon(&points, east, north) {
+                        scatter(&mut placed, east, north);
+                    }
+                }
+            }
+        }
+    }
+    Ok(placed)
+}
+
+fn polygon_box(points: &[(f64, f64)]) -> Option<([f64; 2], [f32; 2], [f32; 2])> {
+    let mut axis = [1.0, 0.0];
+    let mut longest = 0.0;
+    for pair in points.windows(2) {
+        let edge = [pair[1].0 - pair[0].0, pair[1].1 - pair[0].1];
+        let length = edge[0].hypot(edge[1]);
+        if length > longest {
+            longest = length;
+            axis = [edge[0] / length, edge[1] / length];
+        }
+    }
+    if longest < 0.5 {
+        return None;
+    }
+    let across = [-axis[1], axis[0]];
+    let (mut min, mut max) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for point in points {
+        let along = point.0 * axis[0] + point.1 * axis[1];
+        let side = point.0 * across[0] + point.1 * across[1];
+        min = [min[0].min(along), min[1].min(side)];
+        max = [max[0].max(along), max[1].max(side)];
+    }
+    let size = [max[0] - min[0], max[1] - min[1]];
+    if size.iter().any(|value| !(0.5..=500.0).contains(value)) {
+        return None;
+    }
+    let centre_along = (min[0] + max[0]) * 0.5;
+    let centre_side = (min[1] + max[1]) * 0.5;
+    Some((
+        [
+            axis[0] * centre_along + across[0] * centre_side,
+            axis[1] * centre_along + across[1] * centre_side,
+        ],
+        [size[0] as f32, size[1] as f32],
+        [axis[0] as f32, axis[1] as f32],
+    ))
+}
+
+fn inside_polygon(points: &[(f64, f64)], east: f64, north: f64) -> bool {
+    let mut inside = false;
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if (a.1 > north) != (b.1 > north) && east < a.0 + (north - a.1) / (b.1 - a.1) * (b.0 - a.0)
+        {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use esp_formats::autogen::{Building, PolyVegetation, RectVegetation};
+
+    fn cell_at(latitude: f64, longitude: f64) -> Qmid {
+        let u = ((longitude + 180.0) / 0.0146484375).floor() as u32;
+        let v = ((90.0 - latitude) / 0.010986328125).floor() as u32;
+        Qmid::new(15, u, v).unwrap()
+    }
+
+    fn annotation() -> Annotation {
+        Annotation {
+            building_heights: Some([20, 0, 0, 0]),
+            buildings: vec![Building {
+                roof: Uuid::nil(),
+                footprint: Footprint {
+                    position: [-0.05, -0.05],
+                    direction: [0.1, 0.0],
+                    offset: [0.1, 0.1],
+                },
+            }],
+            vegetation_rects: vec![RectVegetation {
+                kind: Some(Uuid::nil()),
+                position: [-0.5, 0.1],
+                offset: [0.4, 0.4],
+            }],
+            vegetation_polys: vec![PolyVegetation {
+                kind: Uuid::nil(),
+                vertices: vec![
+                    [0.6, 0.6],
+                    [0.95, 0.6],
+                    [0.95, 0.95],
+                    [0.6, 0.95],
+                    [0.6, 0.6],
+                ],
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn places_buildings_and_scatters_trees_deterministically() {
+        let (latitude, longitude) = (41.17, 40.84);
+        let cell = cell_at(latitude, longitude);
+        let ground = |east: f64, _north: f64| east * 0.001;
+        let placed = place(&annotation(), cell, latitude, longitude, 50_000.0, &ground).unwrap();
+        assert_eq!(placed.buildings.len(), 1);
+        let building = placed.buildings[0];
+        // 0.1 of a LOD13 cell at this latitude is about 122 m east
+        // by 122 m north, and the height band is 1-2 floors.
+        assert!((building.size[0] - 122.0).abs() < 6.0, "{building:?}");
+        assert!((building.size[2] - 122.0).abs() < 6.0, "{building:?}");
+        assert!(building.size[1] <= 2.0 * 3.1 + 0.6, "{building:?}");
+        assert!((building.axis[0] - 1.0).abs() < 0.01);
+        // Footprint centre is the cell centre, east and north of
+        // the origin near the cell south-west corner.
+        assert!((550.0..650.0).contains(&building.centre[0]), "{building:?}");
+        assert!((100.0..180.0).contains(&building.centre[2]), "{building:?}");
+        assert!(placed.trees.len() > 500, "{}", placed.trees.len());
+        assert!(placed.trees.iter().all(|tree| tree.size[1] >= 2.0));
+        assert_eq!(placed.dropped_trees, 0);
+        let again = place(&annotation(), cell, latitude, longitude, 50_000.0, &ground).unwrap();
+        assert_eq!(placed, again);
+    }
+
+    #[test]
+    fn culls_beyond_the_radius_and_honours_fs9_density() {
+        let (latitude, longitude) = (41.17, 40.84);
+        let cell = cell_at(latitude, longitude);
+        let flat = |_east: f64, _north: f64| 0.0;
+        let culled = place(&annotation(), cell, latitude, longitude, 10.0, &flat).unwrap();
+        assert!(culled.buildings.is_empty());
+        assert!(culled.trees.len() < 20);
+        let mut fs9 = annotation();
+        fs9.fs9_vegetation = Some(esp_formats::autogen::Fs9Vegetation {
+            classes: [1, 2],
+            percent_class1: 100,
+            max_density: 0,
+            heights: [[5.0, 6.0], [9.0, 10.0]],
+        });
+        let placed = place(&fs9, cell, latitude, longitude, 50_000.0, &flat).unwrap();
+        assert!(placed.trees.is_empty());
+        fs9.fs9_vegetation.as_mut().unwrap().max_density = 100;
+        let placed = place(&fs9, cell, latitude, longitude, 50_000.0, &flat).unwrap();
+        assert!(!placed.trees.is_empty());
+        assert!(
+            placed
+                .trees
+                .iter()
+                .all(|tree| (5.0..=6.0).contains(&tree.size[1]))
+        );
+    }
+}

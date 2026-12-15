@@ -924,6 +924,7 @@ dependencies = [
  "anyhow",
  "esp-formats",
  "esp-nav",
+ "uuid",
 ]
 
 [[package]]

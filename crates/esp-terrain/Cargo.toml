@@ -7,3 +7,4 @@ edition = "2024"
 anyhow = "1"
 esp-formats = { path = "../esp-formats" }
 esp-nav = { path = "../esp-nav" }
+uuid = "1.29.0"

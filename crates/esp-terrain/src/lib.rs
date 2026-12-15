@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use esp_formats::bgl::{Bgl, qmid::Bounds};
 use std::path::Path;
 
+pub mod autogen;
 pub mod elevation;
 pub mod landclass;
 pub mod mesh;
