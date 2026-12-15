@@ -57,6 +57,8 @@ struct App {
     simconnect_camera: esp_simconnect::CameraOffset,
     simconnect_facilities_scan: Option<mpsc::Receiver<Vec<esp_simconnect::Facility>>>,
     simconnect_facilities_centre: Option<(f64, f64)>,
+    simconnect_overlay: simconnect_overlay::Painter,
+    simconnect_open_menu: Option<u32>,
     live_weather: Option<LiveWeatherReceiver>,
     weather_position: Option<Arc<std::sync::Mutex<(f64, f64)>>>,
     weather_stations: Vec<esp_weather::StationObservation>,
@@ -124,6 +126,34 @@ impl App {
     /// offset since the last frame, in aircraft axes. The offset
     /// is absolute from the eyepoint, so only the difference
     /// moves the camera; a disconnect returns it to zero.
+    /// A left click on the SimConnect menu bar or an open
+    /// dropdown. Parents toggle their dropdown; other items
+    /// deliver their event to the owning client.
+    fn simconnect_menu_click(&mut self) -> bool {
+        let Some((x, y)) = self.cursor else {
+            return false;
+        };
+        let Some(hit) = self.simconnect_overlay.hit(x, y) else {
+            if self.simconnect_open_menu.take().is_some() {
+                return true;
+            }
+            return false;
+        };
+        if hit.parent {
+            self.simconnect_open_menu = if self.simconnect_open_menu == Some(hit.event_id) {
+                None
+            } else {
+                Some(hit.event_id)
+            };
+        } else {
+            self.simconnect_open_menu = None;
+            if let Some(hub) = &mut self.simconnect {
+                hub.select_menu_item(hit.event_id);
+            }
+        }
+        true
+    }
+
     fn apply_simconnect_camera(&mut self, offset: esp_simconnect::CameraOffset) {
         let applied = self.simconnect_camera;
         if offset == applied {
@@ -868,6 +898,32 @@ impl App {
         if let Some(offset) = simconnect_camera {
             self.apply_simconnect_camera(offset);
         }
+        if let (Some(hub), Some(window)) = (&self.simconnect, &self.window) {
+            let overlay = hub.overlay();
+            if self.simconnect_open_menu.is_some_and(|open| {
+                !overlay
+                    .menu_items
+                    .iter()
+                    .any(|item| item.event_id == open && !item.sub_items.is_empty())
+            }) {
+                self.simconnect_open_menu = None;
+            }
+            let size = window.inner_size();
+            if let Some(image) = self.simconnect_overlay.image(
+                &overlay,
+                self.simconnect_open_menu,
+                size.width,
+                size.height,
+            ) && let Some(renderer) = &mut self.renderer
+            {
+                let image = image
+                    .as_ref()
+                    .map(|image| (image.width(), image.height(), image.as_raw().as_slice()));
+                if let Err(error) = renderer.set_overlay(image) {
+                    eprintln!("simconnect overlay: {error}");
+                }
+            }
+        }
         if let Some(renderer) = &mut self.renderer {
             if let Some(state) = &self.exterior_state {
                 renderer.update_model(false, &state.transforms, &state.visible)?;
@@ -988,6 +1044,8 @@ impl ApplicationHandler for App {
                     if let Err(error) = self.cockpit_mouse(MouseEvent::LeftRelease) {
                         eprintln!("cockpit release: {error}");
                     }
+                } else if self.simconnect_menu_click() {
+                    // Picked a SimConnect menu item; not a cockpit click.
                 } else if self.arguments.cockpit
                     && !self.mouse_look
                     && let Err(error) = self.cockpit_mouse(MouseEvent::LeftSingle)
@@ -1141,6 +1199,32 @@ impl ApplicationHandler for App {
                                         eprintln!("gear input: {error}");
                                     }
                                 }
+                                KeyCode::Digit1
+                                | KeyCode::Digit2
+                                | KeyCode::Digit3
+                                | KeyCode::Digit4
+                                | KeyCode::Digit5
+                                | KeyCode::Digit6
+                                | KeyCode::Digit7
+                                | KeyCode::Digit8
+                                | KeyCode::Digit9
+                                | KeyCode::Digit0 => {
+                                    let choice = match key {
+                                        KeyCode::Digit1 => 1,
+                                        KeyCode::Digit2 => 2,
+                                        KeyCode::Digit3 => 3,
+                                        KeyCode::Digit4 => 4,
+                                        KeyCode::Digit5 => 5,
+                                        KeyCode::Digit6 => 6,
+                                        KeyCode::Digit7 => 7,
+                                        KeyCode::Digit8 => 8,
+                                        KeyCode::Digit9 => 9,
+                                        _ => 10,
+                                    };
+                                    if let Some(hub) = &mut self.simconnect {
+                                        hub.select_text_menu(choice);
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -1194,12 +1278,14 @@ mod live_weather;
 mod scenery_cache;
 mod scenery_discovery;
 mod scenery_folder;
+mod simconnect_overlay;
 mod spawn;
 mod terrain;
 
-/// Scan stock and scenery-layer BGLs for airports within 200 km
-/// of a centre on a background thread, for SimConnect facilities
-/// lists. The loaded airport list stays in place until it lands.
+/// Scan stock and scenery-layer BGLs for airports and navaids
+/// within 200 km of a centre on a background thread, for
+/// SimConnect facilities lists. The loaded airport list stays in
+/// place until it lands.
 fn spawn_facilities_scan(
     arguments: &Arguments,
     centre: (f64, f64),
@@ -1640,6 +1726,8 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         simconnect_camera: esp_simconnect::CameraOffset::default(),
         simconnect_facilities_scan,
         simconnect_facilities_centre,
+        simconnect_overlay: simconnect_overlay::Painter::new(),
+        simconnect_open_menu: None,
         live_weather,
         weather_position,
         weather_stations: Vec::new(),
@@ -2071,6 +2159,8 @@ mod tests {
             simconnect_camera: esp_simconnect::CameraOffset::default(),
             simconnect_facilities_scan: None,
             simconnect_facilities_centre: None,
+            simconnect_overlay: simconnect_overlay::Painter::new(),
+            simconnect_open_menu: None,
             live_weather: None,
             weather_position: None,
             weather_stations: Vec::new(),

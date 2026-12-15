@@ -17,7 +17,7 @@ mod facilities;
 mod pipe;
 mod weather;
 
-pub use calls::CameraOffset;
+pub use calls::{CameraOffset, MenuItem, Overlay, OverlayText};
 use esp_script::{Host, Reference, Value};
 use esp_sim::variables::Variables;
 use std::{
@@ -62,6 +62,8 @@ pub const SUPPORTED: &[&str] = &[
     "SimConnect_WeatherSetObservation (wind, visibility, temperature, pressure)",
     "SimConnect_WeatherRequestCloudState (uniform cover grid)",
     "SimConnect_RequestSystemState (AircraftLoaded, Sim, DialogMode, FlightLoaded, FlightPlan)",
+    "SimConnect_MenuAddItem / MenuDeleteItem / MenuAddSubItem / MenuDeleteSubItem (drawn in the sim menu bar)",
+    "SimConnect_Text (print, scroll and menu text drawn over the scene; digit keys pick menu choices)",
 ];
 
 const PROTOCOL: u32 = 4;
@@ -256,6 +258,8 @@ pub struct Hub {
     last_facilities: Vec<Facility>,
     created_stations: HashMap<String, weather::CreatedStation>,
     camera: Option<(u64, CameraOffset)>,
+    menu_items: Vec<(u64, MenuItem)>,
+    text: Option<calls::TextState>,
 }
 
 impl Default for Hub {
@@ -278,6 +282,8 @@ impl Hub {
             last_facilities: Vec::new(),
             created_stations: HashMap::new(),
             camera: None,
+            menu_items: Vec::new(),
+            text: None,
         }
     }
 
@@ -342,6 +348,7 @@ impl Hub {
                     if self.camera.is_some_and(|(owner, _)| owner == id) {
                         self.camera = None;
                     }
+                    self.clear_overlay(id);
                 }
                 Message::Packet(id, packet) => self.handle(id, &packet, variables, frame),
             }
@@ -352,6 +359,7 @@ impl Hub {
         self.last_title = frame.aircraft_title.to_owned();
         self.last_paused = frame.paused;
         self.facilities_changed(frame);
+        self.expire_text(frame.simulation_seconds);
         let clients: Vec<u64> = self.sessions.keys().copied().collect();
         for client in clients {
             self.periodic(client, variables, frame);
@@ -495,6 +503,7 @@ impl Hub {
                 if self.camera.is_some_and(|(owner, _)| owner == client) {
                     self.camera = None;
                 }
+                self.clear_overlay(client);
             }
             REQUEST_NOTIFICATION_GROUP => {
                 // Events are requested for dialog mode, which never
@@ -822,7 +831,7 @@ impl Hub {
                 self.handle_weather(client, kind, send_id, body, variables, frame)
             }
             kind if Self::is_named_call(kind) => {
-                self.handle_named_call(client, kind, send_id, body)
+                self.handle_named_call(client, kind, send_id, body, frame)
             }
             _ => self.exception(client, EXCEPTION_ERROR, send_id, kind),
         }
@@ -2153,7 +2162,7 @@ mod tests {
     }
 
     #[test]
-    fn ai_menu_text_input_and_flight_calls_fail_honestly() {
+    fn ai_input_and_flight_calls_fail_honestly() {
         let (mut hub, mut client, mut variables) = connect();
         // Well-formed bodies per the SDK signatures; every call
         // must answer with an exception, never silence or success.
@@ -2171,11 +2180,6 @@ mod tests {
             (calls::FLIGHT_SAVE, 516, EXCEPTION_ERROR),
             (calls::FLIGHT_PLAN_LOAD, 256, 23),
             (calls::SET_SYSTEM_STATE, 520, EXCEPTION_ERROR),
-            (calls::MENU_ADD_ITEM, 264, EXCEPTION_ERROR),
-            (calls::MENU_DELETE_ITEM, 4, EXCEPTION_ERROR),
-            (calls::MENU_ADD_SUB_ITEM, 268, EXCEPTION_ERROR),
-            (calls::MENU_DELETE_SUB_ITEM, 8, EXCEPTION_ERROR),
-            (calls::TEXT, 16, EXCEPTION_ERROR),
             (calls::MAP_INPUT_EVENT, 280, EXCEPTION_ERROR),
             (calls::SET_INPUT_GROUP_PRIORITY, 8, EXCEPTION_ERROR),
             (calls::REMOVE_INPUT_EVENT, 260, EXCEPTION_ERROR),
@@ -2217,6 +2221,118 @@ mod tests {
         let reply = read_packet(&mut client);
         assert_eq!(u32_at(&reply, 12), EXCEPTION_ERROR);
         assert_eq!(u32_at(&reply, 16), 101);
+    }
+
+    #[test]
+    fn menu_and_text_overlay_round_trip() {
+        let (mut hub, mut client, mut variables) = connect();
+        // Menu item with a sub-item.
+        let mut add = fixed_string("Add-ons", 256);
+        add.extend(words(&[50, 7]));
+        client
+            .write_all(&packet(calls::MENU_ADD_ITEM, 1, &add))
+            .unwrap();
+        let mut sub = words(&[50]);
+        sub.extend(fixed_string("Say hello", 256));
+        sub.extend(words(&[51, 9]));
+        client
+            .write_all(&packet(calls::MENU_ADD_SUB_ITEM, 2, &sub))
+            .unwrap();
+        // Sub-item under a missing parent, and deleting a missing
+        // item, are unrecognized-id exceptions.
+        let mut orphan = words(&[99]);
+        orphan.extend(fixed_string("Orphan", 256));
+        orphan.extend(words(&[52, 0]));
+        client
+            .write_all(&packet(calls::MENU_ADD_SUB_ITEM, 3, &orphan))
+            .unwrap();
+        client
+            .write_all(&packet(calls::MENU_DELETE_ITEM, 4, &words(&[99])))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        for send_id in [3, 4] {
+            let reply = read_packet(&mut client);
+            assert_eq!(u32_at(&reply, 8), RECV_EXCEPTION);
+            assert_eq!(u32_at(&reply, 12), EXCEPTION_UNRECOGNIZED_ID);
+            assert_eq!(u32_at(&reply, 16), send_id);
+        }
+        let overlay = hub.overlay();
+        assert_eq!(overlay.menu_items.len(), 1);
+        assert_eq!(overlay.menu_items[0].label, "Add-ons");
+        assert_eq!(overlay.menu_items[0].sub_items[0].label, "Say hello");
+        assert!(overlay.text.is_none());
+        // Picking the sub-item delivers its event and data.
+        assert!(hub.select_menu_item(51));
+        assert!(!hub.select_menu_item(99));
+        let reply = read_packet(&mut client);
+        assert_eq!(u32_at(&reply, 8), RECV_EVENT);
+        assert_eq!(u32_at(&reply, 16), 51);
+        assert_eq!(u32_at(&reply, 20), 9);
+        // Print text shows with a displayed event, then times out.
+        let mut text = words(&[0x101]);
+        text.extend(5.0f32.to_le_bytes());
+        text.extend(words(&[60, 6]));
+        text.extend(b"Hello\0");
+        client.write_all(&packet(calls::TEXT, 5, &text)).unwrap();
+        let shown_at = Frame {
+            simulation_seconds: 100.0,
+            ..frame()
+        };
+        pump_frame(&mut hub, &mut variables, shown_at);
+        let reply = read_packet(&mut client);
+        assert_eq!(u32_at(&reply, 8), RECV_EVENT);
+        assert_eq!(u32_at(&reply, 16), 60);
+        assert_eq!(u32_at(&reply, 20), 0x0001_0000);
+        let shown = hub.overlay().text.expect("text shown");
+        assert_eq!(shown.text, "Hello");
+        assert_eq!(shown.color, [255, 255, 255]);
+        assert!(!shown.menu);
+        let later = Frame {
+            simulation_seconds: 106.0,
+            ..frame()
+        };
+        pump_frame(&mut hub, &mut variables, later);
+        let reply = read_packet(&mut client);
+        assert_eq!(u32_at(&reply, 20), 0x0001_0004);
+        assert!(hub.overlay().text.is_none());
+        // Menu text: digit choice delivers MENU_SELECT_2 and
+        // takes the text down.
+        let mut menu_text = words(&[0x200]);
+        menu_text.extend(0.0f32.to_le_bytes());
+        menu_text.extend(words(&[61, 14]));
+        menu_text.extend(b"Pick\n1. A\n2. B\0");
+        client
+            .write_all(&packet(calls::TEXT, 6, &menu_text))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let reply = read_packet(&mut client);
+        assert_eq!(u32_at(&reply, 20), 0x0001_0000);
+        assert!(hub.overlay().text.expect("menu text").menu);
+        assert!(hub.select_text_menu(2));
+        let reply = read_packet(&mut client);
+        assert_eq!(u32_at(&reply, 16), 61);
+        assert_eq!(u32_at(&reply, 20), 1);
+        assert!(hub.overlay().text.is_none());
+        // An unknown text type is an invalid-enum exception.
+        let mut bad = words(&[0x300]);
+        bad.extend(0.0f32.to_le_bytes());
+        bad.extend(words(&[62, 2]));
+        bad.extend(b"X\0");
+        client.write_all(&packet(calls::TEXT, 7, &bad)).unwrap();
+        pump(&mut hub, &mut variables);
+        let reply = read_packet(&mut client);
+        assert_eq!(u32_at(&reply, 8), RECV_EXCEPTION);
+        assert_eq!(u32_at(&reply, 12), EXCEPTION_INVALID_ENUM);
+        // Deleting the sub-item and the item empties the bar, and
+        // closing clears what a client left behind.
+        client
+            .write_all(&packet(calls::MENU_DELETE_SUB_ITEM, 8, &words(&[50, 51])))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        assert!(hub.overlay().menu_items[0].sub_items.is_empty());
+        client.write_all(&packet(CLOSE, 9, &[])).unwrap();
+        pump(&mut hub, &mut variables);
+        assert!(hub.overlay().menu_items.is_empty());
     }
 
     #[test]

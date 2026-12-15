@@ -110,6 +110,20 @@ naming the send id, never silence or a faked success.
   DialogMode, FlightLoaded and FlightPlan
 - `SimConnect_RequestNotificationGroup` is accepted; dialog mode
   never happens here, so there is nothing to deliver
+- Menus and text: `MenuAddItem`, `MenuDeleteItem`,
+  `MenuAddSubItem` and `MenuDeleteSubItem` put items in a menu
+  bar drawn over the scene; clicking an item sends its event id
+  with its data value, and clicking a parent opens its
+  sub-items. Re-adding an event id replaces the item; deleting
+  an unknown id returns UNRECOGNIZED_ID. `SimConnect_Text`
+  draws print, scroll and menu text over the scene in the
+  requested colour for the requested duration (zero stays until
+  replaced or removed with empty text), sends DISPLAYED, and
+  sends REPLACED, REMOVED or TIMEOUT as the text comes down.
+  Scroll text is shown as a static block, not scrolled. While
+  menu text is up, the digit keys pick a choice and the client
+  gets MENU_SELECT_1 to MENU_SELECT_10 as event data. Items and
+  text are removed when their client closes or disconnects.
 - `SimConnect_CameraSetRelative6DOF`: the offset from the eyepoint
   (delta in meters, clamped to 5 m per axis; pitch, bank and
   heading in degrees, clamped to the SDK ranges) moves and turns
@@ -152,16 +166,20 @@ add-on test has to check.
 
 - FSUIPC offsets and its shared-memory IPC.
 - AI object creation, control and data requests on objects other
-  than the user aircraft. There is no AI traffic and no renderer
-  support for extra objects, so the four create calls return
+  than the user aircraft. The renderer builds its draw list once
+  at load (user aircraft, scenery placements, terrain) and
+  cannot add a model at runtime, and there is no lookup from a
+  container title to a model in the install, so a created
+  object could not be rendered or simulated; state-only objects
+  would be faked traffic. The four create calls return
   CREATE_OBJECT_FAILED and no assigned object id is ever sent;
   release, remove and set-flight-plan return UNRECOGNIZED_ID, or
   ILLEGAL_OPERATION for the user aircraft.
-- Menus, text, mission calls, flight load/save and flight plan
-  load, input mapping, `SetSystemState`, weather thermals and
-  weather mode calls, the EX1 event calls, and reserved keys. These are parsed and return exceptions
-  (LOAD_FLIGHTPLAN_FAILED for a flight plan load); there is no
-  menu or text overlay to show them on.
+- Mission calls, flight load/save and flight plan load, input
+  mapping, `SetSystemState`, weather thermals and weather mode
+  calls, the EX1 event calls, and reserved keys. These are
+  parsed and return exceptions (LOAD_FLIGHTPLAN_FAILED for a
+  flight plan load).
 - Waypoint, init-position and marker-state datum types, and
   variable-length strings.
 - Loading `dll.xml` modules in-process or launching `exe.xml`
