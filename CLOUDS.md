@@ -50,3 +50,37 @@ or config values were copied. Our equivalents are the regional
 formation mask, boiling detail, octave scattering ladder and
 adaptive march above; a real authored weather map, light volume
 and lightning remain future work.
+
+Second pass (muse-clouds3), tuned against real cloud photos
+(cumulus from airliner windows, CB anvils, stratocumulus decks,
+sunset cumulus, virga, mammatus; reference notes with sources in
+the showcase folder, no photos in the repo):
+
+- The first pass was soft because detail octaves were filtered
+  out by march step length, which is far longer than a pixel
+  footprint. Octaves now survive to kilometre steps, the march
+  is 24 to 64 exponentially spaced steps, and edge hardness is
+  per type: cumulus turns over in a few percent of a billow
+  width, cirrus over half.
+- Shape is three octaves (billow, lobe, tuft) carved by two
+  cellular scales at physical sizes, with a two-octave weather
+  field plus open lanes so coverage forms streets, clusters
+  and clear slots instead of one uniform field.
+- Lighting contrast follows photo ratios: sunlit tops near
+  white without clipping, blue-grey shadow that never takes
+  the sun tint, dark flat cumulus bases, pink sunset tops
+  after bases go grey, narrow silver lining only near the sun.
+- Types: fair cumulus, convective towers with anvil, virga and
+  mammatus pouches under deck and anvil bases, stratocumulus
+  cellular seams that thin but do not open at high coverage,
+  altocumulus lens cells, cirrus fibres. Lightning flashes
+  inside convective layers as a double pulse every few seconds.
+- Quality tiers already exist as the cloud divisor: full
+  resolution (1) for screenshots and strong GPUs, half (2,
+  default) and quarter (4) with bilateral upsample and
+  temporal reprojection. Measured offscreen on llvmpipe in
+  the showcase notes; no GPU frame-time claim.
+
+Still missing: authored weather map, time-sliced light volume,
+froxel fog, condensation over the wing, windshield droplets
+in cloud. Cloud shadows remain a per-fragment solar integral.
