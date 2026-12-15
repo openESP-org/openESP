@@ -49,6 +49,7 @@ pub(super) fn render_state(
                 .unwrap_or([0.0; 2])
         },
         moon: [0.0; 4],
+        season: 0.0,
     }
 }
 

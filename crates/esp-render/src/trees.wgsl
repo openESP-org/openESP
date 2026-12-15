@@ -16,7 +16,7 @@ struct Camera {
 struct Trees {
     // Snapped centre (x, z), radius in metres, fade 0..1.
     centre: vec4<f32>,
-    // Exact camera position (x, z, height), unused.
+    // Exact camera position (x, z, height), season -1..1.
     camera_position: vec4<f32>,
     exclusion_origin: array<vec4<f32>, 16>,
     exclusion_size: array<vec4<f32>, 16>,
@@ -27,10 +27,13 @@ struct Trees {
 struct Output {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    // 0 trunk, 1 canopy, 2 ground shadow.
     @location(1) kind: f32,
     @location(2) shade: f32,
     @location(3) distance: f32,
     @location(4) ray: vec3<f32>,
+    // 0 broadleaf, 1 conifer, 2 pale birch-like.
+    @location(5) species: f32,
 }
 
 fn tree_hash(p: vec2<f32>) -> f32 {
@@ -39,10 +42,12 @@ fn tree_hash(p: vec2<f32>) -> f32 {
     return fract((q.x + q.y) * q.z);
 }
 
-// One instanced tree per grid cell: crossed trunk quads and crossed
-// canopy quads, placed by the ground field so forest land classes
-// grow dense, water and aprons stay clear, and canopies sit on the
-// terrain height instead of the airport plane.
+// One instanced tree per grid cell: crossed trunk quads, crossed
+// canopy quads and a sun-projected ground shadow quad, placed by
+// the ground field so forest land classes grow dense, water and
+// aprons stay clear, and canopies sit on the terrain height
+// instead of the airport plane. Species follows density: dense
+// forest grows mostly conifers, open ground mostly broadleaf.
 @vertex fn vs_main(
     @builtin(vertex_index) vertex: u32,
     @builtin(instance_index) instance: u32,
@@ -75,65 +80,138 @@ fn tree_hash(p: vec2<f32>) -> f32 {
     ) / 14.0;
     if length(slope) > 0.85 { scale = 0.0; }
 
+    let species_roll = tree_hash(world_cell + vec2(41.0, 3.0));
+    var species = 0.0;
+    if species_roll < 0.25 + 0.55 * density {
+        species = 1.0;
+    } else if species_roll > 0.92 {
+        species = 2.0;
+    }
+    let conifer = select(0.0, 1.0, species > 0.5 && species < 1.5);
     let height = (7.5 + 9.0 * tree_hash(world_cell + vec2(3.0, 17.0)))
-        * (0.7 + 0.55 * density) * scale;
-    // Four crossed quads, six vertices each: trunk, trunk, canopy,
-    // canopy.
+        * (0.7 + 0.55 * density) * mix(1.0, 1.3, conifer) * scale;
+    // Five quads, six vertices each: trunk, trunk, canopy, canopy,
+    // shadow.
     let quad = vertex / 6u;
     let corner = vertex % 6u;
     let side = array(-1.0, 1.0, -1.0, -1.0, 1.0, 1.0)[corner];
     let up = array(0.0, 0.0, 1.0, 1.0, 0.0, 1.0)[corner];
-    let canopy = select(0.0, 1.0, quad >= 2u);
+    let canopy = select(0.0, 1.0, quad >= 2u && quad < 4u);
     let angle = tree_hash(world_cell + vec2(13.0, 5.0)) * 3.14159265
         + f32(quad % 2u) * 1.5707963;
     let direction = vec2(cos(angle), sin(angle));
-    let width = mix(0.16, height * 0.34, canopy);
-    let base_height = mix(0.0, height * 0.22, canopy);
-    let quad_height = mix(height * 0.42, height * 0.78, canopy);
+    let canopy_width = height * mix(0.34, 0.20, conifer);
+    let width = mix(0.16, canopy_width, canopy);
+    let base_height = mix(0.0, height * mix(0.22, 0.08, conifer), canopy);
+    let quad_height = mix(height * 0.42, height * mix(0.78, 0.92, conifer), canopy);
     let y = base_height + up * quad_height;
     // Canopy sway in wind, growing with height.
     let wind = clamp(camera.ground.w / 12.0, 0.0, 1.5);
     let sway = sin(camera.world.z * (0.9 + wind * 0.6) + base.x * 0.03 + base.y * 0.021)
         * (0.04 + 0.16 * wind) * canopy * up;
-    let local = vec3(
+    var local = vec3(
         base.x - trees.camera_position.x + direction.x * side * width + sway,
         field.r + y - trees.camera_position.z,
         base.y - trees.camera_position.y + direction.y * side * width + sway * 0.6,
     );
+    var kind = canopy;
+    var uv = vec2(side, up);
+    if quad >= 4u {
+        // Ground shadow: an ellipse stretched away from the sun by
+        // the canopy height, capped so low sun does not smear it
+        // across the whole field. This is a blob shadow, not a
+        // shadow map; it grounds the tree at low altitude.
+        kind = 2.0;
+        let sun_horizontal = vec2(camera.sun.x, camera.sun.z);
+        let sun_length = max(length(sun_horizontal), 0.001);
+        let away = -sun_horizontal / sun_length;
+        let stretch = clamp(height * 0.55 / max(camera.sun.y, 0.08), 0.0, height * 2.2);
+        let centre = base + away * stretch * 0.5;
+        let along = away * (canopy_width + stretch * 0.5);
+        let across = vec2(-away.y, away.x) * canopy_width;
+        let point = centre + along * (up * 2.0 - 1.0) + across * side;
+        local = vec3(
+            point.x - trees.camera_position.x,
+            field.r + 0.07 - trees.camera_position.z,
+            point.y - trees.camera_position.y,
+        );
+        uv = vec2(side, up * 2.0 - 1.0);
+    }
     var out: Output;
     out.position = camera.view_projection * vec4(local, 1.0);
-    out.uv = vec2(side, up);
-    out.kind = canopy;
+    out.uv = uv;
+    out.kind = kind;
     out.shade = 0.7 + 0.55 * tree_hash(world_cell + vec2(29.0, 2.0));
     out.distance = length(local);
     out.ray = normalize(local);
+    out.species = species;
     return out;
 }
 
 @fragment fn fs_main(input: Output) -> @location(0) vec4<f32> {
     let daylight = smoothstep(-0.105, 0.087, camera.sun.y);
+    let fade = trees.centre.w
+        * (1.0 - smoothstep(trees.centre.z * 0.72, trees.centre.z, input.distance));
+    if fade <= 0.01 { discard; }
+    if input.kind > 1.5 {
+        if length(input.uv) > 1.0 { discard; }
+        let strength = 0.38 * daylight
+            * smoothstep(0.02, 0.25, camera.sun.y)
+            * (1.0 - length(input.uv) * 0.45);
+        if strength <= 0.01 { discard; }
+        return vec4(vec3(0.02, 0.03, 0.04), fade * strength);
+    }
+    let season = trees.camera_position.w;
     var colour: vec3<f32>;
     if input.kind > 0.5 {
         // Procedural canopy silhouette: an ellipse eroded by cell
         // noise, so edges read as foliage instead of a card.
-        let p = vec2(input.uv.x, (input.uv.y - 0.52) * 1.75);
+        // Conifers taper to a point; broadleaf canopies are round.
+        let taper = select(1.0, 1.0 - input.uv.y * 0.72,
+            input.species > 0.5 && input.species < 1.5);
+        let p = vec2(input.uv.x / max(taper, 0.2), (input.uv.y - 0.52) * 1.75);
         let noise = tree_hash(floor(vec2(input.uv.x * 13.0, input.uv.y * 20.0))
             + vec2(input.shade * 37.0, input.shade * 11.0));
-        if length(p) + (noise - 0.5) * 0.30 > 1.0 { discard; }
+        // Bare broadleaf branches in winter: the silhouette thins
+        // out instead of staying a green card.
+        let bare = select(0.0, (1.0 - smoothstep(-0.85, -0.25, season)),
+            input.species < 0.5 || input.species > 1.5);
+        if length(p) + (noise - 0.5) * 0.30 + bare * noise * 0.85 > 1.0 { discard; }
         let leaf = 0.75 + 0.5 * noise;
-        colour = mix(vec3(0.035, 0.085, 0.028), vec3(0.15, 0.29, 0.095), input.uv.y)
-            * input.shade * leaf;
+        var low = vec3(0.035, 0.085, 0.028);
+        var high = vec3(0.15, 0.29, 0.095);
+        if input.species > 0.5 && input.species < 1.5 {
+            low = vec3(0.02, 0.06, 0.03);
+            high = vec3(0.07, 0.17, 0.07);
+            // Snow dusting on conifer tops in winter.
+            high = mix(high, vec3(0.55, 0.60, 0.65),
+                (1.0 - smoothstep(-0.95, -0.4, season)) * input.uv.y * 0.55);
+        } else if input.species > 1.5 {
+            low = vec3(0.10, 0.16, 0.05);
+            high = vec3(0.30, 0.42, 0.14);
+        }
+        // Autumn colour on the way into winter, spring green on
+        // the way out; summer is the base palette.
+        let autumn = (1.0 - smoothstep(-0.15, 0.25, season)) * smoothstep(-0.95, -0.45, season);
+        let spring = smoothstep(-0.45, 0.15, season) * (1.0 - smoothstep(0.35, 0.85, season));
+        if input.species < 0.5 || input.species > 1.5 {
+            low = mix(low, vec3(0.22, 0.09, 0.02), autumn * 0.8);
+            high = mix(high, vec3(0.48, 0.22, 0.04), autumn * 0.8);
+            high = mix(high, vec3(0.28, 0.45, 0.13), spring * 0.55);
+            low = mix(low, vec3(0.16, 0.13, 0.10), bare * 0.75);
+            high = mix(high, vec3(0.24, 0.20, 0.16), bare * 0.75);
+        }
+        colour = mix(low, high, input.uv.y) * input.shade * leaf;
     } else {
-        colour = vec3(0.16, 0.11, 0.07) * input.shade;
+        // Birch trunks are pale; the rest are brown.
+        colour = select(vec3(0.16, 0.11, 0.07), vec3(0.62, 0.60, 0.55),
+            input.species > 1.5) * input.shade;
     }
     colour *= mix(0.05, 1.0, daylight);
     if camera.moon.w > 0.01 {
         let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
         colour += colour * vec3(0.55, 0.65, 0.85) * camera.moon.w * night * 0.6;
     }
-    let fade = trees.centre.w
-        * (1.0 - smoothstep(trees.centre.z * 0.72, trees.centre.z, input.distance));
-    if fade <= 0.01 { discard; }
     if camera.lighting.y > 0.0 {
         let fog = 1.0 - exp(-3.912 * input.distance / max(camera.lighting.y, 1.0));
         colour = mix(colour, haze_colour(input.ray), fog);

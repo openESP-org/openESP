@@ -625,6 +625,7 @@ mod tests {
                 simulation_seconds: 0.0,
                 wind: [0.0; 2],
                 moon: [0.0; 4],
+                season: 0.0,
             };
             let uniforms = crate::sky::uniform(&camera, matrix, Vec3::Y, false, weather, false);
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
