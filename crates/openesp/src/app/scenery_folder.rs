@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::scenery_cache::{Index, ObjectEntry, Stamp};
+use super::scenery_cache::{AirportSummary, Index, ObjectEntry, Stamp};
 use crate::cli::Arguments;
 
 struct Discovery {
@@ -48,7 +48,7 @@ pub(super) fn configure(arguments: &mut Arguments) -> Result<()> {
 pub(super) struct FolderScan {
     pub(super) directory: PathBuf,
     pub(super) files: usize,
-    pub(super) airports: Vec<(PathBuf, Airport)>,
+    pub(super) airports: Vec<(PathBuf, AirportSummary)>,
     pub(super) objects: Vec<ObjectFile>,
 }
 
@@ -112,16 +112,26 @@ pub(super) fn scan(folder: &Path, strict: bool, index: &mut Index) -> Result<Fol
     for entry in
         std::fs::read_dir(&directory).with_context(|| format!("reading {}", directory.display()))?
     {
-        let path = entry?.path();
-        if path.is_file()
+        let entry = entry?;
+        let path = entry.path();
+        let is_file = entry
+            .file_type()
+            .map(|kind| kind.is_file() || (kind.is_symlink() && path.is_file()))
+            .unwrap_or_else(|_| path.is_file());
+        if is_file
             && path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("bgl"))
         {
-            files.push(path);
+            let stamp = if index.enabled() {
+                entry.metadata().ok().and_then(|m| Stamp::from_metadata(&m))
+            } else {
+                None
+            };
+            files.push((path, stamp));
         }
     }
-    files.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut scan = FolderScan {
         directory,
         files: files.len(),
@@ -129,11 +139,17 @@ pub(super) fn scan(folder: &Path, strict: bool, index: &mut Index) -> Result<Fol
         objects: Vec::new(),
     };
     let mut seen = std::collections::HashSet::new();
-    for path in files {
-        let key = Index::key(&path);
-        seen.insert(key.clone());
-        let stamp = Stamp::of(&path);
-        if let Some((airports, object)) = index.lookup(&key, stamp) {
+    for (path, stamp) in files {
+        let key = if index.enabled() {
+            let key = Index::key(&path);
+            seen.insert(key.clone());
+            Some(key)
+        } else {
+            None
+        };
+        if let Some(key) = &key
+            && let Some((airports, object)) = index.lookup(key, stamp)
+        {
             scan.airports
                 .extend(airports.into_iter().map(|airport| (path.clone(), airport)));
             if let Some(object) = object {
@@ -143,14 +159,18 @@ pub(super) fn scan(folder: &Path, strict: bool, index: &mut Index) -> Result<Fol
         }
         match scan_file(&path) {
             Ok((airports, objects)) => {
-                index.insert(
-                    key,
-                    stamp,
-                    airports.clone(),
-                    objects.as_ref().map(ObjectFile::entry),
-                );
+                let summaries: Vec<AirportSummary> =
+                    airports.iter().map(AirportSummary::from_airport).collect();
+                if let Some(key) = key {
+                    index.insert(
+                        key,
+                        stamp,
+                        summaries.clone(),
+                        objects.as_ref().map(ObjectFile::entry),
+                    );
+                }
                 scan.airports
-                    .extend(airports.into_iter().map(|airport| (path.clone(), airport)));
+                    .extend(summaries.into_iter().map(|airport| (path.clone(), airport)));
                 if let Some(objects) = objects {
                     scan.objects.push(objects);
                 }
@@ -159,7 +179,9 @@ pub(super) fn scan(folder: &Path, strict: bool, index: &mut Index) -> Result<Fol
             Err(error) => eprintln!("scenery: skipping {}: {error:#}", path.display()),
         }
     }
-    index.retain_directory(&scan.directory, &seen);
+    if index.enabled() {
+        index.retain_directory(&scan.directory, &seen);
+    }
     Ok(scan)
 }
 
@@ -207,6 +229,25 @@ fn scan_file(path: &Path) -> Result<(Vec<Airport>, Option<ObjectFile>)> {
         .airports()
         .with_context(|| format!("decoding airports in {}", path.display()))?;
     Ok((airports, objects))
+}
+
+/// Full records for one airport in a scanned folder, parsed on demand:
+/// scans and the index only carry summaries, so geometry is read only
+/// for the airport being selected.
+pub(super) fn layer_airports(scan: &FolderScan, ident: &str) -> Result<Vec<Airport>> {
+    let mut records = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (path, airport) in &scan.airports {
+        if airport.ident().eq_ignore_ascii_case(ident) && seen.insert(path.clone()) {
+            let (airports, _) = scan_file(path)?;
+            records.extend(
+                airports
+                    .into_iter()
+                    .filter(|airport| airport.ident.eq_ignore_ascii_case(ident)),
+            );
+        }
+    }
+    Ok(records)
 }
 
 /// Merge definitions of one airport across scenery layers, highest
@@ -306,24 +347,24 @@ fn discover(
     );
     let mut idents: Vec<String> = Vec::new();
     for (_, airport) in &scan.airports {
-        if ident.is_none_or(|ident| airport.ident.eq_ignore_ascii_case(ident))
+        if ident.is_none_or(|ident| airport.ident().eq_ignore_ascii_case(ident))
             && !idents
                 .iter()
-                .any(|seen| seen.eq_ignore_ascii_case(&airport.ident))
+                .any(|seen| seen.eq_ignore_ascii_case(airport.ident()))
         {
-            idents.push(airport.ident.clone());
+            idents.push(airport.ident().to_owned());
         }
     }
-    let selected = idents.iter().find_map(|ident| {
-        let records: Vec<Airport> = scan
-            .airports
-            .iter()
-            .filter(|(_, airport)| airport.ident.eq_ignore_ascii_case(ident))
-            .map(|(_, airport)| airport.clone())
-            .collect();
-        let merged = merge_airports(&[records])?;
-        (!merged.runways.is_empty() || !merged.helipads.is_empty()).then_some(merged)
-    });
+    let mut selected = None;
+    for ident in &idents {
+        let records = layer_airports(&scan, ident)?;
+        if let Some(merged) = merge_airports(&[records])
+            && (!merged.runways.is_empty() || !merged.helipads.is_empty())
+        {
+            selected = Some(merged);
+            break;
+        }
+    }
     let merged = selected.with_context(|| {
         format!(
             "airport {} not found in {}",
@@ -334,7 +375,7 @@ fn discover(
     let airport_path = scan
         .airports
         .iter()
-        .find(|(_, airport)| airport.ident.eq_ignore_ascii_case(&merged.ident))
+        .find(|(_, airport)| airport.ident().eq_ignore_ascii_case(&merged.ident))
         .map(|(path, _)| path.clone())
         .expect("merged airport came from the scan");
     let objects: Vec<PathBuf> = scan
@@ -451,7 +492,7 @@ mod tests {
         assert_eq!((hits, misses), (0, 4));
         assert_eq!(scanned.files, 4);
         assert_eq!(scanned.airports.len(), 1);
-        assert_eq!(scanned.airports[0].1.ident, "AAAA");
+        assert_eq!(scanned.airports[0].1.ident(), "AAAA");
         assert_eq!(scanned.objects.len(), 2);
         assert!(scanned.objects.iter().any(|file| file.library));
         assert!(cache.is_file());
@@ -460,7 +501,7 @@ mod tests {
         // Second scan is served from the index and does not rewrite it.
         let (scanned, hits, misses) = scan_once(&cache);
         assert_eq!((hits, misses), (4, 0));
-        assert_eq!(scanned.airports[0].1.ident, "AAAA");
+        assert_eq!(scanned.airports[0].1.ident(), "AAAA");
         assert_eq!(scanned.objects.len(), 2);
         assert_eq!(std::fs::read(&cache).unwrap(), populated);
 
@@ -471,13 +512,13 @@ mod tests {
         let (scanned, hits, misses) = scan_once(&cache);
         assert_eq!((hits, misses), (3, 1));
         assert_eq!(scanned.airports.len(), 2);
-        assert_eq!(scanned.airports[0].1.ident, "BBBB");
+        assert_eq!(scanned.airports[0].1.ident(), "BBBB");
 
         // A corrupt index falls back to a full scan and is rebuilt.
         std::fs::write(&cache, b"garbage, not an index").unwrap();
         let (scanned, hits, misses) = scan_once(&cache);
         assert_eq!((hits, misses), (0, 4));
-        assert_eq!(scanned.airports[0].1.ident, "BBBB");
+        assert_eq!(scanned.airports[0].1.ident(), "BBBB");
         let (_, hits, misses) = scan_once(&cache);
         assert_eq!((hits, misses), (4, 0));
 
@@ -491,7 +532,7 @@ mod tests {
         // A disabled index and an unwritable cache path never break scans.
         let mut index = Index::disabled();
         assert_eq!(scan(root.path(), false, &mut index).unwrap().files, 3);
-        assert_eq!((index.hits, index.misses), (0, 3));
+        assert_eq!((index.hits, index.misses), (0, 0));
         let blocker = root.path().join("blocker");
         std::fs::write(&blocker, b"x").unwrap();
         let (scanned, _, misses) = scan_once(&blocker.join("scenery-index.bin"));

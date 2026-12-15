@@ -90,7 +90,7 @@ without parsing, as are individual placements beyond it. The radius is
 files are kept, but only models a retained placement references are decoded.
 
 Folder scans are indexed persistently: the first scan of a folder records
-each BGL file's size, modification time, header bounds and parsed airports
+each BGL file's size, modification time, header bounds and airport summaries
 in `scenery-index.bin` in the user cache directory (`%LOCALAPPDATA%\openESP`
 on Windows, `~/Library/Caches/openesp` on macOS, `$XDG_CACHE_HOME/openesp`
 or `~/.cache/openesp` elsewhere). Later startups reuse entries whose size

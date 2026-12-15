@@ -55,38 +55,38 @@ pub(super) fn configure(arguments: &mut Arguments) -> Result<()> {
     let mut idents: Vec<String> = Vec::new();
     for (_, scan) in &scans {
         for (_, airport) in &scan.airports {
-            if ident.is_none_or(|ident| airport.ident.eq_ignore_ascii_case(ident))
+            if ident.is_none_or(|ident| airport.ident().eq_ignore_ascii_case(ident))
                 && !idents
                     .iter()
-                    .any(|seen| seen.eq_ignore_ascii_case(&airport.ident))
+                    .any(|seen| seen.eq_ignore_ascii_case(airport.ident()))
             {
-                idents.push(airport.ident.clone());
+                idents.push(airport.ident().to_owned());
             }
         }
     }
-    let selected = idents.iter().find_map(|ident| {
-        let layers: Vec<Vec<_>> = scans
-            .iter()
-            .map(|(_, scan)| {
-                scan.airports
-                    .iter()
-                    .filter(|(_, airport)| airport.ident.eq_ignore_ascii_case(ident))
-                    .map(|(_, airport)| airport.clone())
-                    .collect()
-            })
-            .collect();
-        let merged = scenery_folder::merge_airports(&layers)?;
-        if merged.runways.is_empty() && merged.helipads.is_empty() {
-            return None;
+    let mut selected = None;
+    for ident in &idents {
+        let mut layers = Vec::new();
+        for (_, scan) in &scans {
+            layers.push(scenery_folder::layer_airports(scan, ident)?);
         }
-        let (folder, airport_path) = scans.iter().find_map(|(folder, scan)| {
+        let Some(merged) = scenery_folder::merge_airports(&layers) else {
+            continue;
+        };
+        if merged.runways.is_empty() && merged.helipads.is_empty() {
+            continue;
+        }
+        let Some((folder, airport_path)) = scans.iter().find_map(|(folder, scan)| {
             scan.airports
                 .iter()
-                .find(|(_, airport)| airport.ident.eq_ignore_ascii_case(ident))
+                .find(|(_, airport)| airport.ident().eq_ignore_ascii_case(ident))
                 .map(|(path, _)| (*folder, path.clone()))
-        })?;
-        Some((folder, airport_path, merged))
-    });
+        }) else {
+            continue;
+        };
+        selected = Some((folder, airport_path, merged));
+        break;
+    }
     let Some((folder, airport_path, airport)) = selected else {
         bail!(
             "airport {} not found in {} scenery folders from scenery.cfg/add-on packages",
