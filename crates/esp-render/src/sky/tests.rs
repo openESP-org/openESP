@@ -606,7 +606,7 @@ fn cloud_resolution_error_and_cost_offscreen() {
                 max = max.max(*diffs.iter().max().unwrap());
                 over10 += usize::from(diffs.iter().any(|d| *d > 10));
             }
-            mean /= (512.0 * 256.0) as f64;
+            mean /= 512.0 * 256.0;
             eprintln!(
                 "{name} divisor {}: mean abs error {mean:.3}, max {max}, pixels over 10: {over10}",
                 [1, 2, 4][slot]
