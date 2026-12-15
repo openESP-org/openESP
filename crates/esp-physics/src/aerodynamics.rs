@@ -66,6 +66,8 @@ pub struct Controls {
     pub sound_speed: Option<f64>,
     /// Normalized structural ice accumulation.
     pub structural_ice: f64,
+    /// Rate of change of angle of attack, radians per second.
+    pub alpha_dot: f64,
 }
 
 impl Curve {
@@ -424,6 +426,10 @@ impl Aerodynamics {
             "invalid structural ice"
         );
         ensure!(
+            controls.alpha_dot.is_finite() && controls.alpha_dot.abs() <= 10.0,
+            "invalid alpha rate"
+        );
+        ensure!(
             controls
                 .ground_height
                 .is_none_or(|height| height.is_finite() && height >= 0.0),
@@ -464,6 +470,7 @@ impl Aerodynamics {
         let pressure_psf = dynamic_pressure / 47.88025898033584;
         let p = -angular_velocity.x * self.span / (2.0 * speed);
         let q = -angular_velocity.y * self.chord / (2.0 * speed);
+        let alpha_dot = controls.alpha_dot * self.chord / (2.0 * speed);
         let r = angular_velocity.z * self.span / (2.0 * speed);
         let scaled = |index: usize, angle: f64, effectiveness: f64| {
             let angle_factor = self.control_scaling[index]
@@ -504,7 +511,8 @@ impl Aerodynamics {
                 + c.lift.cl_spoiler * spoiler
                 + c.lift.cl_de * elevator
                 + c.lift.cl_ih * self.incidence
-                + c.pitch.cl_q * q);
+                + c.pitch.cl_q * q
+                + c.pitch.cl_adot * alpha_dot);
         let cd = self.drag_scalar
             * (c.drag.cd0
                 + drag_mach
@@ -532,7 +540,8 @@ impl Aerodynamics {
             + c.pitch.cm_gear * controls.gear
             + c.pitch.cm_ih * self.incidence
             + c.pitch.cm_flap * flap.z
-            + c.pitch.cm_q * q * self.stability.y;
+            + c.pitch.cm_q * q * self.stability.y
+            + c.pitch.cm_adot * alpha_dot * self.stability.y;
         let yaw = c.yaw.cn_beta * beta * angle_factor(2)
             + c.yaw.cn_delta_aileron * aileron
             + c.yaw.cn_delta_rudder * rudder

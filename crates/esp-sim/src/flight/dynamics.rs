@@ -274,6 +274,23 @@ impl Flight {
             *surface += (target - *surface).clamp(-travel, travel);
         }
         let spoilers = (self.spoiler_surfaces[0] + self.spoiler_surfaces[1]) * 0.5;
+        // Alpha rate for the cl_adot and cm_adot derivatives, filtered
+        // because it is a finite difference of the flight state. One
+        // step of lag keeps it explicit inside the RK4 force calls.
+        if dt > 0.0 {
+            let velocity = self.current.air_velocity(wind);
+            if velocity.length() > 5.0 {
+                let alpha = velocity.z.atan2(velocity.x);
+                if let Some(previous) = self.previous_alpha {
+                    let delta = (alpha - previous + std::f64::consts::PI)
+                        .rem_euclid(2.0 * std::f64::consts::PI)
+                        - std::f64::consts::PI;
+                    let raw = (delta / dt).clamp(-3.0, 3.0);
+                    self.alpha_dot += (raw - self.alpha_dot) * (1.0 - (-dt / 0.08).exp());
+                }
+                self.previous_alpha = Some(alpha);
+            }
+        }
         let controls = Controls {
             elevator: elevator_input * authority[0],
             aileron,
@@ -287,6 +304,7 @@ impl Flight {
             ground_height: None,
             sound_speed: None,
             structural_ice: self.structural_ice,
+            alpha_dot: self.alpha_dot,
         };
         let ground_controls = GroundControls {
             steering: rudder_input,
@@ -379,11 +397,7 @@ impl Flight {
                     variables
                         .read(&Reference::new(
                             'A',
-                            &indexed_name(
-                                SELECTOR_NAMES,
-                                "FUEL TANK SELECTOR",
-                                selector_index,
-                            ),
+                            &indexed_name(SELECTOR_NAMES, "FUEL TANK SELECTOR", selector_index),
                             Some("enum"),
                         ))?
                         .number()? as u32
