@@ -154,6 +154,27 @@ pub(super) fn apply(variables: &mut Variables, report: &esp_weather::Observation
     }
 }
 
+pub(super) fn apply_aloft(variables: &mut Variables, profile: &esp_weather::aloft::WindProfile) {
+    for index in 1..=9 {
+        let level = profile.levels.get(index - 1);
+        variables.set_number(
+            &format!("OPENESP WIND ALOFT ALT:{index}"),
+            "meters",
+            level.map_or(0.0, |level| level.altitude_m),
+        );
+        variables.set_number(
+            &format!("OPENESP WIND ALOFT DIR:{index}"),
+            "degrees",
+            level.map_or(0.0, |level| level.direction_degrees),
+        );
+        variables.set_number(
+            &format!("OPENESP WIND ALOFT SPEED:{index}"),
+            "knots",
+            level.map_or(0.0, |level| level.speed_knots),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

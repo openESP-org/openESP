@@ -47,7 +47,14 @@ struct App {
     variables: Variables,
     simconnect: Option<esp_simconnect::Hub>,
     simconnect_facilities: Vec<esp_simconnect::Facility>,
-    live_weather: Option<mpsc::Receiver<anyhow::Result<Vec<esp_weather::StationObservation>>>>,
+    live_weather: Option<
+        mpsc::Receiver<
+            anyhow::Result<(
+                Vec<esp_weather::StationObservation>,
+                Option<esp_weather::aloft::WindProfile>,
+            )>,
+        >,
+    >,
     weather_position: Option<Arc<std::sync::Mutex<(f64, f64)>>>,
     weather_stations: Vec<esp_weather::StationObservation>,
     weather_applied_at: Option<(f64, f64)>,
@@ -278,10 +285,17 @@ impl App {
         if self.aircraft.is_some() {
             if let Some(receiver) = &self.live_weather {
                 match receiver.try_recv() {
-                    Ok(Ok(stations)) => {
+                    Ok(Ok((stations, aloft))) => {
                         eprintln!("weather: {} METAR station(s) in area", stations.len());
                         self.weather_stations = stations;
                         self.weather_applied_at = None;
+                        if let Some(profile) = &aloft {
+                            eprintln!(
+                                "weather: winds aloft, {} levels (Open-Meteo, CC BY 4.0)",
+                                profile.levels.len()
+                            );
+                            live_weather::apply_aloft(&mut self.variables, profile);
+                        }
                     }
                     Ok(Err(error)) => {
                         eprintln!("weather: {error:#}; retaining current conditions")
@@ -1335,6 +1349,17 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
                             }
                             Err(_) => follow.record_failure(now),
                         }
+                        // Winds aloft are best effort: a failed
+                        // profile fetch keeps the previous profile
+                        // and never blocks the METAR update.
+                        let report = report.map(|stations| {
+                            let aloft = esp_weather::aloft::fetch(latitude, longitude)
+                                .inspect_err(|error| {
+                                    eprintln!("weather: winds aloft unavailable: {error:#}")
+                                })
+                                .ok();
+                            (stations, aloft)
+                        });
                         if sender.send(report).is_err() {
                             break;
                         }

@@ -2,6 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use std::time::Duration;
 
+pub mod aloft;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Observation {
     pub station: String,

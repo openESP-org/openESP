@@ -218,6 +218,26 @@ pub fn wind(variables: &mut Variables) -> Result<DVec3> {
     // Use a bounded, smooth deterministic approximation around the mean.
     let variation = ((time * 0.41).sin() + 0.5 * (time * 0.19).sin()) / 1.5;
     let mut wind = vector(direction, (speed + (peak - speed) * variation).max(0.0))?;
+    // Winds aloft: the surface report governs near the ground and
+    // the pressure-level profile takes over with height, so a
+    // jet-stream cruise does not fly in the departure METAR wind.
+    // Gust variation above is part of the surface wind and dilutes
+    // with the same blend.
+    if let Some(aloft) = wind_aloft(variables) {
+        let height = variables
+            .read(&Reference::new(
+                'A',
+                "PLANE ALT ABOVE GROUND",
+                Some("meters"),
+            ))
+            .ok()
+            .and_then(|value| value.number().ok())
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .unwrap_or(0.0);
+        let blend = ((height - 150.0) / 650.0).clamp(0.0, 1.0);
+        let blend = blend * blend * (3.0 - 2.0 * blend);
+        wind = wind * (1.0 - blend) + aloft * blend;
+    }
     let turbulence = variables
         .read(&Reference::new('A', "OPENESP TURBULENCE", Some("number")))
         .ok()
@@ -251,6 +271,54 @@ pub fn wind(variables: &mut Variables) -> Result<DVec3> {
         wind += DVec3::new(lateral * radians.sin(), -lateral * radians.cos(), vertical);
     }
     Ok(wind)
+}
+
+/// Pressure-level wind at the aircraft altitude from the
+/// OPENESP WIND ALOFT variables, as a NED vector in m/s. Levels are
+/// stored lowest first; empty slots have zero altitude.
+fn wind_aloft(variables: &mut Variables) -> Option<DVec3> {
+    let altitude = variables
+        .read(&Reference::new('A', "PLANE ALTITUDE", Some("meters")))
+        .ok()
+        .and_then(|value| value.number().ok())
+        .filter(|value| value.is_finite())?;
+    let mut levels = Vec::new();
+    for index in 1..=9 {
+        let read = |variables: &mut Variables, kind: &str, unit: &str| {
+            variables
+                .read(&Reference::new(
+                    'A',
+                    &format!("OPENESP WIND ALOFT {kind}:{index}"),
+                    Some(unit),
+                ))
+                .ok()
+                .and_then(|value| value.number().ok())
+                .filter(|value| value.is_finite())
+        };
+        if let (Some(level_altitude), Some(direction), Some(speed)) = (
+            read(variables, "ALT", "meters"),
+            read(variables, "DIR", "degrees"),
+            read(variables, "SPEED", "knots"),
+        ) && level_altitude > 0.0
+            && speed >= 0.0
+        {
+            levels.push((level_altitude, vector(direction, speed).ok()?));
+        }
+    }
+    if levels.len() < 2 {
+        return None;
+    }
+    levels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if altitude <= levels[0].0 {
+        return Some(levels[0].1);
+    }
+    if altitude >= levels[levels.len() - 1].0 {
+        return Some(levels[levels.len() - 1].1);
+    }
+    let upper = levels.iter().position(|level| level.0 >= altitude)?;
+    let (low, high) = (levels[upper - 1], levels[upper]);
+    let fraction = (altitude - low.0) / (high.0 - low.0);
+    Some(low.1 + (high.1 - low.1) * fraction)
 }
 
 pub fn publish(state: &State, wind: DVec3, variables: &mut Variables) {
@@ -426,6 +494,52 @@ mod tests {
             high = high.max(sample(&mut variables, f64::from(step) * 0.1).z.abs());
         }
         assert!(high < max_vertical * 0.5 && high > 0.3, "{high}");
+    }
+
+    #[test]
+    fn winds_aloft_take_over_with_height() {
+        let mut variables = Variables::default();
+        variables.set_number("AMBIENT WIND DIRECTION", "degrees", 270.0);
+        variables.set_number("AMBIENT WIND VELOCITY", "knots", 10.0);
+        for (index, altitude, direction, speed) in [
+            (1, 800.0, 300.0, 25.0),
+            (2, 3000.0, 300.0, 40.0),
+            (3, 9000.0, 270.0, 90.0),
+        ] {
+            variables.set_number(
+                &format!("OPENESP WIND ALOFT ALT:{index}"),
+                "meters",
+                altitude,
+            );
+            variables.set_number(
+                &format!("OPENESP WIND ALOFT DIR:{index}"),
+                "degrees",
+                direction,
+            );
+            variables.set_number(&format!("OPENESP WIND ALOFT SPEED:{index}"), "knots", speed);
+        }
+        let knots = |wind: DVec3| wind.length() * 3600.0 / 1852.0;
+        variables.set_number("PLANE ALTITUDE", "meters", 100.0);
+        variables.set_number("PLANE ALT ABOVE GROUND", "meters", 0.0);
+        assert!((knots(wind(&mut variables).unwrap()) - 10.0).abs() < 0.01);
+        // At cruise the profile wind replaces the surface report.
+        variables.set_number("PLANE ALTITUDE", "meters", 9000.0);
+        variables.set_number("PLANE ALT ABOVE GROUND", "meters", 9000.0);
+        let cruise = wind(&mut variables).unwrap();
+        assert!((knots(cruise) - 90.0).abs() < 0.01, "{cruise:?}");
+        assert!(cruise.y > 40.0, "westerly aloft blows east: {cruise:?}");
+        // Halfway up the blend the wind sits between the two.
+        variables.set_number("PLANE ALTITUDE", "meters", 9000.0);
+        variables.set_number("PLANE ALT ABOVE GROUND", "meters", 475.0);
+        let middle = knots(wind(&mut variables).unwrap());
+        assert!(middle > 30.0 && middle < 80.0, "{middle}");
+        // Without a profile the surface wind holds at any height.
+        let mut plain = Variables::default();
+        plain.set_number("AMBIENT WIND DIRECTION", "degrees", 270.0);
+        plain.set_number("AMBIENT WIND VELOCITY", "knots", 10.0);
+        plain.set_number("PLANE ALTITUDE", "meters", 9000.0);
+        plain.set_number("PLANE ALT ABOVE GROUND", "meters", 9000.0);
+        assert!((knots(wind(&mut plain).unwrap()) - 10.0).abs() < 0.01);
     }
 
     #[test]
