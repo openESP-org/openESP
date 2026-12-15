@@ -307,3 +307,110 @@ fn addon_package_reports_components_and_checks_scenery() {
         assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
     }
 }
+
+fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = id.to_vec();
+    out.extend((data.len() as u32).to_le_bytes());
+    out.extend(data);
+    out
+}
+
+/// PV44 model with one PBR material carrying dropped trailing data, an
+/// unknown section, and a BC7 diffuse texture.
+fn pbr_mdl() -> Vec<u8> {
+    let mut text = vec![0u8; 64];
+    text[..8].copy_from_slice(b"diff.dds");
+    let mut pbrm = vec![0u8; 184];
+    for (word, value) in [
+        (1, 1.0f32.to_bits()),
+        (2, 1.0f32.to_bits()),
+        (3, 1.0f32.to_bits()),
+        (4, 1.0f32.to_bits()),
+        (5, 0.5f32.to_bits()),
+        (6, 0.5f32.to_bits()),
+        (11, 0),
+        (12, u32::MAX),
+        (13, u32::MAX),
+        (14, u32::MAX),
+        (15, u32::MAX),
+        (16, 7),
+    ] {
+        pbrm[word * 4..word * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut body = chunk(b"TEXT", &text);
+    body.extend(chunk(b"PBRM", &pbrm));
+    body.extend(chunk(b"WHAT", &[1, 2, 3]));
+    let mut riff_body = b"PV44".to_vec();
+    riff_body.extend(chunk(b"MDLD", &body));
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend((riff_body.len() as u32).to_le_bytes());
+    bytes.extend(riff_body);
+    bytes
+}
+
+fn bc7_dds() -> Vec<u8> {
+    let mut bytes = vec![0u8; 128 + 20 + 16];
+    bytes[..4].copy_from_slice(b"DDS ");
+    put_u32(&mut bytes, 4, 124);
+    put_u32(&mut bytes, 8, 0x000a1007);
+    put_u32(&mut bytes, 12, 4);
+    put_u32(&mut bytes, 16, 4);
+    put_u32(&mut bytes, 28, 1);
+    put_u32(&mut bytes, 76, 32);
+    put_u32(&mut bytes, 80, 4);
+    bytes[84..88].copy_from_slice(b"DX10");
+    put_u32(&mut bytes, 108, 0x401008);
+    put_u32(&mut bytes, 128, 98);
+    put_u32(&mut bytes, 132, 3);
+    put_u32(&mut bytes, 140, 1);
+    bytes
+}
+
+#[test]
+fn matrix_reports_pbr_bc7_and_dropped_v6_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("plane");
+    aircraft(&root, "[fltsim.0]\ntitle=PBR Plane\n");
+    write(&root.join("model/test.mdl"), pbr_mdl());
+    write(&root.join("texture/diff.dds"), bc7_dds());
+    let (code, text) = run(&[&root]);
+    assert_eq!(code, 0, "{text}");
+    for expected in [
+        "compatibility matrix",
+        "MDL form PV44",
+        "PBR materials (PBRM)",
+        "BC7 textures",
+        "unknown MDL section WHAT",
+        "warning: PBR materials carry data this loader drops",
+        "warning: MDL section WHAT is preserved but not consumed",
+        "result: ok",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+}
+
+#[test]
+fn matrix_reports_speedtree_and_unknown_bgl_sections() {
+    let temp = tempfile::tempdir().unwrap();
+    let addon = temp.path().join("addon");
+    let bytes = bgl(&[
+        (0x25, 1, 1, placed_payload([7u8; 16])),
+        (0x99, 1, 1, vec![0u8; 4]),
+    ]);
+    write(&addon.join("Scenery/objects.bgl"), bytes);
+    write(&addon.join("Scenery/oak.srt"), b"tree".as_slice());
+    write(&addon.join("Texture/trees.agn"), b"autogen".as_slice());
+    let (code, text) = run(&[&addon]);
+    assert_eq!(code, 0, "{text}");
+    for expected in [
+        "compatibility matrix",
+        "SpeedTree vegetation (.srt)",
+        "autogen data (.agn/.spb)",
+        "BGL section kind 0x99",
+        "warning: SpeedTree .srt vegetation is not rendered here",
+        "warning: BGL section kind 0x99 is not decoded",
+        "result: ok",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+}

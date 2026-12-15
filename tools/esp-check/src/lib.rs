@@ -2,6 +2,7 @@
 //! the simulator uses, and reports every failure it finds.
 
 mod aircraft;
+mod compat;
 mod report;
 mod scenery;
 
@@ -22,6 +23,8 @@ options:
   -h, --help         show this help
 
 exit codes: 0 clean, 1 failures reported, 2 usage error.
+Each package ends with a compatibility matrix: what it uses, and how
+FSX, Prepar3D v3, v4.5, v5 and v6 and openESP handle it.
 Warnings (omitted gauges, unresolved library GUIDs, missing panel or
 sound) do not change the exit code.";
 
@@ -88,6 +91,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let mut report = Report::new(out);
     for path in &options.paths {
         check_path(&mut report, path, options.fsx_root.as_deref());
+        report.print_matrix();
     }
     report.line(
         "",

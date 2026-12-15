@@ -70,7 +70,12 @@ cargo test --workspace
 To check an aircraft or scenery package without launching the simulator,
 run `cargo run -p esp-check -- <path>...`. It loads every variant and
 BGL file, reports decode failures and missing pieces, and exits nonzero
-when anything fails.
+when anything fails. Each package ends with a compatibility matrix:
+what it uses (model form, PBR materials, texture formats, gauges, BGL
+sections, SpeedTree or autogen files) and how FSX, Prepar3D v3, v4.5,
+v5 and v6 and openESP handle it. Prepar3D v6 still exports PV44
+models; its extra PBR options and vertex colours are reported as data
+this loader drops, and SpeedTree vegetation is not rendered.
 
 Tests that need a GPU, a desktop, or real FSX/Prepar3D content are ignored
 by default. Point `OPENESP_FSX_ROOT` at an installation, or

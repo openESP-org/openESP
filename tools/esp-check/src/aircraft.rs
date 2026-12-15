@@ -1,5 +1,9 @@
-use crate::report::Report;
-use esp_assets::{Aircraft, Model, gauge, sound::SoundSet, texture::Texture};
+use crate::{compat::Feature, report::Report};
+use esp_assets::{
+    Aircraft, Model, PathCache, gauge,
+    sound::SoundSet,
+    texture::{Format, Texture},
+};
 use esp_formats::cfg::{self, panel::WindowKind};
 use std::{collections::BTreeMap, path::Path};
 
@@ -34,8 +38,9 @@ pub fn check(report: &mut Report, root: &Path, fsx_root: Option<&Path>) {
         );
         return;
     }
+    let mut cache = PathCache::default();
     for variant in &variants {
-        check_variant(report, root, fsx_root, variant);
+        check_variant(report, root, fsx_root, variant, &mut cache);
     }
 }
 
@@ -71,7 +76,13 @@ fn suffix(value: &Option<String>) -> &str {
     }
 }
 
-fn check_variant(report: &mut Report, root: &Path, fsx_root: Option<&Path>, variant: &Variant) {
+fn check_variant(
+    report: &mut Report,
+    root: &Path,
+    fsx_root: Option<&Path>,
+    variant: &Variant,
+    cache: &mut PathCache,
+) {
     report.line(
         "  ",
         &format!(
@@ -100,18 +111,22 @@ fn check_variant(report: &mut Report, root: &Path, fsx_root: Option<&Path>, vari
         Some(interior) => model_line(report, "interior model", interior),
         None => report.line("    ", "interior model: none"),
     }
-    check_textures(report, &aircraft);
+    check_textures(report, &aircraft, cache);
     check_panel(report, &aircraft);
     match SoundSet::load(root, variant.index, fsx_root) {
-        Ok(sound) => report.line(
-            "    ",
-            &format!("sound: present ({})", sound.directory.display()),
-        ),
+        Ok(sound) => {
+            report.record(Feature::Sound);
+            report.line(
+                "    ",
+                &format!("sound: present ({})", sound.directory.display()),
+            );
+        }
         Err(error) => report.warning("    ", &format!("sound: not loaded: {error:#}")),
     }
 }
 
 fn model_line(report: &mut Report, name: &str, model: &Model) {
+    record_model(report, model);
     let meshes: usize = model.lods.iter().map(|lod| lod.meshes.len()).sum();
     report.line(
         "    ",
@@ -127,7 +142,42 @@ fn model_line(report: &mut Report, name: &str, model: &Model) {
     );
 }
 
-fn check_textures(report: &mut Report, aircraft: &Aircraft) {
+pub fn record_model(report: &mut Report, model: &Model) {
+    let compat = &model.compat;
+    if compat.form != [0; 4] {
+        report.record(Feature::MdlForm(
+            String::from_utf8_lossy(&compat.form).into_owned(),
+        ));
+    }
+    if compat.pbr_materials > 0 {
+        report.record(Feature::PbrMaterials);
+    }
+    if compat.pbr_extra_data {
+        report.record(Feature::PbrExtraData);
+    }
+    if compat.material3 {
+        report.record(Feature::Material3);
+    }
+    if compat.index32 {
+        report.record(Feature::Index32);
+    }
+    for id in &compat.unknown_sections {
+        report.record(Feature::UnknownMdlSection(
+            String::from_utf8_lossy(id).into_owned(),
+        ));
+    }
+    if !model.animations.is_empty() {
+        report.record(Feature::Animations);
+    }
+    if !model.mouse_rectangles.is_empty() {
+        report.record(Feature::MouseRectangles);
+    }
+    if !model.effects.is_empty() {
+        report.record(Feature::AttachedEffects);
+    }
+}
+
+fn check_textures(report: &mut Report, aircraft: &Aircraft, cache: &mut PathCache) {
     let mut names: BTreeMap<String, String> = BTreeMap::new();
     for model in std::iter::once(&aircraft.exterior).chain(aircraft.interior.iter()) {
         for material in &model.materials {
@@ -149,16 +199,36 @@ fn check_textures(report: &mut Report, aircraft: &Aircraft) {
     let panel_textures = names.keys().filter(|name| name.starts_with('$')).count();
     let mut decoded = 0usize;
     for name in names.values().filter(|name| !name.starts_with('$')) {
-        match aircraft.texture_path(name) {
+        match aircraft.texture_path_with(name, cache) {
             Ok(Some(path)) => match Texture::load(&path, true) {
-                Ok(_) => decoded += 1,
+                Ok(texture) => {
+                    decoded += 1;
+                    report.record(Feature::Texture(
+                        match texture.format {
+                            Format::Rgba8 => "uncompressed/BMP",
+                            Format::Bc1 => "BC1",
+                            Format::Bc2 => "BC2",
+                            Format::Bc3 => "BC3",
+                            Format::Bc4 => "BC4",
+                            Format::Bc5 => "BC5",
+                            Format::Bc7 => "BC7",
+                        }
+                        .into(),
+                    ));
+                }
                 Err(error) => report.failure(
                     "    ",
                     &format!("texture {name} ({}): {error:#}", path.display()),
                 ),
             },
-            Ok(None) => report.warning("    ", &format!("texture {name}: not resolved")),
-            Err(_) => report.failure("    ", &format!("missing texture {name}")),
+            Ok(None) => {
+                report.record(Feature::TextureMissing);
+                report.warning("    ", &format!("texture {name}: not resolved"));
+            }
+            Err(_) => {
+                report.record(Feature::TextureMissing);
+                report.failure("    ", &format!("missing texture {name}"));
+            }
         }
     }
     report.line(
@@ -187,6 +257,9 @@ fn check_panel(report: &mut Report, aircraft: &Aircraft) {
         .iter()
         .map(|window| window.gauges.len())
         .sum();
+    if gauges > 0 {
+        report.record(Feature::XmlGauges);
+    }
     let cockpit = layout
         .windows
         .iter()
@@ -245,6 +318,9 @@ fn check_panel(report: &mut Report, aircraft: &Aircraft) {
                         image.omitted_gauges, image.omitted_elements
                     ),
                 );
+                if image.omitted_gauges > 0 || image.omitted_elements > 0 {
+                    report.record(Feature::GaugesOmitted);
+                }
                 if image.omitted_gauges > 0 {
                     report.warning(
                         "      ",
@@ -255,6 +331,11 @@ fn check_panel(report: &mut Report, aircraft: &Aircraft) {
                     );
                 }
                 for dll in &image.dll_gauges {
+                    report.record(match dll.architecture {
+                        Some(esp_formats::pe::Architecture::X86) => Feature::DllGaugeX86,
+                        Some(esp_formats::pe::Architecture::X64) => Feature::DllGaugeX64,
+                        _ => Feature::DllGaugeOther,
+                    });
                     report.line("        ", &dll_gauge_line(dll));
                     if let Some(error) = &dll.loader_error {
                         report.warning(
