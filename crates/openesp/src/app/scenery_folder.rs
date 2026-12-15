@@ -268,6 +268,7 @@ pub(super) fn merge_airports(layers: &[Vec<Airport>]) -> Option<Airport> {
         taxi_paths: Vec::new(),
         aprons: Vec::new(),
         delete: None,
+        uses_v5_records: layers.iter().flatten().any(|a| a.uses_v5_records),
     };
     let mut deleted = DeleteAirport::default();
     for layer in layers {
@@ -601,6 +602,7 @@ mod tests {
                 indices: vec![],
             }],
             delete,
+            uses_v5_records: false,
         }
     }
 

@@ -14,6 +14,8 @@ pub struct Airport {
     pub taxi_paths: Vec<TaxiPath>,
     pub aprons: Vec<Apron>,
     pub delete: Option<DeleteAirport>,
+    /// A Prepar3D v5 airport or taxi record (0xab to 0xb0) was present.
+    pub uses_v5_records: bool,
 }
 
 /// Parts of a lower-priority definition of the same airport to remove
@@ -338,6 +340,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Airport>, Error> {
                 taxi_paths: Vec::new(),
                 aprons: Vec::new(),
                 delete: None,
+                uses_v5_records: kind == 0x00ab,
             };
             while suboffset < record.len() {
                 let child_kind = u16_at(record, suboffset)?;
@@ -351,6 +354,9 @@ pub fn parse(data: &[u8]) -> Result<Vec<Airport>, Error> {
                 let child = range(record, suboffset as u64, child_size as u64)?;
                 if matches!(child_kind, 0x0004 | 0x003e) {
                     airport.runways.push(runway(child)?);
+                }
+                if matches!(child_kind, 0x00ac..=0x00b0) {
+                    airport.uses_v5_records = true;
                 }
                 match child_kind {
                     0x0026 => airport.helipads.push(helipad(child)?),
@@ -536,6 +542,7 @@ mod tests {
         assert_eq!(airports[0].runways[0].primary_number, 9);
         assert_eq!(airports[0].runways[0].length_m, 3000.0);
         assert_eq!(airports[0].runways[0].width_m, 45.0);
+        assert!(airports[0].uses_v5_records);
         for end in 1..bytes.len() {
             assert!(parse(&bytes[..end]).is_err());
         }
