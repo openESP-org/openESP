@@ -103,7 +103,7 @@ pub fn check_addon(report: &mut Report, package: &Path, fsx_root: Option<&Path>)
         ),
     );
     for launch_name in ["dll.xml", "exe.xml"] {
-        if let Ok(path) = esp_assets::resolve_path(&root, launch_name)
+        if let Ok(path) = esp_assets::resolve_path(root, launch_name)
             && let Ok(text) = std::fs::read_to_string(&path)
         {
             match esp_formats::launch::parse(&text) {
