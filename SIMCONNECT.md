@@ -1,61 +1,130 @@
 # SimConnect compatibility
 
-openESP can serve SimConnect clients over TCP so existing FSX and
-Prepar3D add-on programs can connect to it. Start it with
-`--simconnect-port <port>`; it binds loopback only and is off by
-default. Point the add-on's SimConnect client configuration at that
-port, the same way a networked Prepar3D setup is configured.
+openESP can serve SimConnect clients so existing FSX and Prepar3D
+add-on programs can connect to it. Two transports, both off by
+default:
+
+- `--simconnect-port <port>` binds loopback TCP. Point the add-on's
+  SimConnect client configuration at that port, the same way a
+  networked Prepar3D setup is configured.
+- `--simconnect-pipe <name>` (Windows only) serves a named pipe,
+  the local transport Prepar3D clients use by default. Use a name
+  such as `openESP/SimConnect` and point the client configuration
+  at it with `Protocol=Pipe` and `Port=openESP/SimConnect`.
+  Registry-based pipe discovery is not implemented, so a client
+  with no configuration at all will not find openESP.
 
 The server speaks the FSX SP2 wire protocol (protocol version 4)
-that Prepar3D inherited. It is a tested core subset, not the whole
-API. Anything outside the subset gets a SIMCONNECT_EXCEPTION reply
+that Prepar3D inherited. It is a tested subset, not the whole API.
+Anything outside the subset gets a SIMCONNECT_EXCEPTION reply
 naming the send id, never silence or a faked success.
 
 ## Supported
 
 - `SimConnect_Open` (protocol versions 2 to 4 accepted)
-- `SimConnect_MapClientEventToSimEvent`
+- `SimConnect_MapClientEventToSimEvent`; an empty event name is a
+  client-only custom event
 - `SimConnect_TransmitClientEvent` for the user aircraft; event
   names dispatch into the same key-event handling XML gauges use,
-  and unknown names return an exception
+  unknown names return an exception, and the event is delivered to
+  every client that mapped that name, including the sender.
+  Events originating from the keyboard or gauges are not delivered
+  to clients.
 - `SimConnect_SetSystemEventState`
+- Notification groups (`AddClientEventToNotificationGroup`,
+  `RemoveClientEvent`, `SetNotificationGroupPriority`,
+  `ClearNotificationGroup`) are accepted and stored, but priority
+  masking is not applied: a masked event still reaches the sim.
+  `RequestReservedKey` returns an exception.
 - `SimConnect_AddToDataDefinition` and
   `SimConnect_ClearDataDefinition`; datum names are validated at
-  definition time against the variables the simulator actually
-  publishes, so a bad name fails there, not later
+  definition time against the variables the simulator publishes
+  (some only for some aircraft or flight phases; those read as
+  zero until published), so a bad name fails there, not later.
+  `L:` local variables are accepted, read as zero until a gauge or
+  client sets them, and can be written.
 - `SimConnect_RequestDataOnSimObject` for the user object with
   never, once, visual frame, sim frame and second periods, the
   changed and tagged flags, origin, interval and limit
+- `SimConnect_RequestDataOnSimObjectType`: the user aircraft is
+  the only object in the world, so user, all and aircraft types
+  return it once (object id 0) and helicopter, boat and ground
+  types return no packets. The radius is ignored.
 - `SimConnect_SetDataOnSimObject` for numeric and fixed-string
-  datums
+  datums, including `L:` variables. Struct datums are read-only.
 - `SimConnect_SubscribeToSystemEvent` for Frame, Sim, Pause,
-  SimStart, SimStop and AircraftLoaded
+  SimStart, SimStop, AircraftLoaded, 1sec, 4sec, 6hz,
+  FlightLoaded, FlightSaved, FlightPlanActivated, ObjectAdded,
+  ObjectRemoved, Crash, CrashReset, Sound and View. Events that
+  cannot happen here (crash, flight load, object add/remove with
+  no AI traffic) are accepted and never fire.
 - `SimConnect_UnsubscribeFromSystemEvent`
+- Client data areas: `MapClientDataNameToID`, `CreateClientData`
+  (including the read-only flag), `AddToClientDataDefinition`
+  (explicit offsets and auto offsets), `ClearClientDataDefinition`,
+  `RequestClientData` (all periods including on-set, changed and
+  tagged flags, origin, interval, limit) and `SetClientData`
+  (untagged and tagged; only the first unit of a multi-unit set is
+  applied). Areas are shared between clients, persist for the
+  session, and are zero filled until set; requesting an area
+  nobody created yet returns zeros rather than an exception.
+  Areas are capped at 8192 bytes.
+- Facilities: `RequestFacilitiesList`, `SubscribeToFacilities`
+  and `UnsubscribeToFacilities`. The world currently holds the
+  loaded airport only, so airport lists carry that airport (ident,
+  position, elevation; region is empty) and waypoint, NDB and VOR
+  lists are empty. There is no world facilities database yet.
+- Weather: `WeatherRequestInterpolatedObservation`,
+  `WeatherRequestObservationAtStation`,
+  `WeatherRequestObservationAtNearestStation`,
+  `WeatherCreateStation`, `WeatherRemoveStation`,
+  `WeatherSetObservation` and `WeatherRequestCloudState`.
+  Observations are METAR strings. With live weather, station
+  observations come from the real reports; otherwise the current
+  ambient conditions are formatted as METAR, with no time group
+  rather than a fabricated one. Interpolated requests return the
+  ambient observation; there is no spatial interpolation model.
+  SetObservation applies wind, visibility, temperature/dewpoint
+  and pressure immediately; the transition time is ignored.
+  Cloud state is a uniform 64 by 64 grid at the modelled cloud
+  cover, not a sampled cloud field. Create and remove station
+  send no reply packet; failures return an exception.
 - `SimConnect_RequestSystemState` for AircraftLoaded, Sim,
   DialogMode, FlightLoaded and FlightPlan
 
-Data types are int32, int64, float32, float64 and the fixed string
-types. Simulation variables resolve against the simulator variable
-set (the same names and units XML gauges read), plus TITLE and
-SIMULATION TIME. A variable the simulator does not publish is
-rejected at definition time rather than returned as a fake zero.
+Data types are int32, int64, float32, float64, the fixed string
+types, LatLonAlt (plane latitude/longitude in degrees, altitude in
+meters) and XYZ (body-axis velocity in meters per second).
+Simulation variables resolve against the simulator variable set
+(the same names and units XML gauges read), plus TITLE,
+SIMULATION TIME, SIMULATION RATE and IS SLEW ACTIVE (always 0;
+there is no slew mode). A variable the simulator does not publish
+is rejected at definition time rather than returned as a fake
+zero.
+
+Packet ids for client data, facilities and weather calls follow
+the FSX SP2 function order; they are covered by synthetic client
+tests but have not been verified against a real add-on yet.
 
 ## Not supported
 
-- Named-pipe transport. Local Prepar3D clients that only look for
-  the pipe will not find openESP; TCP-configured clients will.
 - FSUIPC offsets and its shared-memory IPC.
-- AI objects, weather station calls, facilities subscriptions,
-  client data areas, menus, text, camera and mission calls, flight
-  load/save, input mapping and notification groups.
-- Data requests on objects other than the user aircraft, and
-  `RequestDataOnSimObjectType`.
-- LatLonAlt, XYZ, waypoint, init-position and marker-state datum
-  types, and variable-length strings.
+- AI object creation, control and data requests on objects other
+  than the user aircraft. There is no AI traffic to report.
+- Menus, text, camera and mission calls, flight load/save, input
+  mapping, `SetSystemState`, the EX1 event calls, and reserved
+  keys. These return exceptions.
+- Waypoint, init-position and marker-state datum types, and
+  variable-length strings.
 - Loading `dll.xml` modules in-process or launching `exe.xml`
   programs. Native modules are never executed; external programs
-  connect over TCP. `esp-check` reports these entries per package.
+  connect over TCP or the pipe. `esp-check` reports these entries
+  per package.
 
 No real Prepar3D add-on has been tested against this server yet;
 verification so far is synthetic clients speaking the wire format
-in the `esp-simconnect` tests. Report what a real add-on does.
+in the `esp-simconnect` tests. The named-pipe module was
+cross-compiled for the Windows MSVC target on its own (a full
+crate check needs the MSVC SDK headers for a C dependency), and
+has not had a runtime test on Windows.
+Report what a real add-on does.
