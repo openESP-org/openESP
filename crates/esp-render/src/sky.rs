@@ -63,7 +63,11 @@ impl Default for PhotoSettings {
 pub fn target_exposure(sun_y: f32, coverage: f32, visibility_m: f32, cockpit: bool) -> f32 {
     let dusk = ((0.25 - sun_y) / 0.45).clamp(0.0, 1.0);
     let dusk = dusk * dusk * (3.0 - 2.0 * dusk);
-    let mut ev = -0.1 + 1.5 * dusk;
+    // Past twilight the meter stops opening: night stays night,
+    // and only actual light sources lift anything out of black.
+    let night = ((-0.04 - sun_y) / 0.20).clamp(0.0, 1.0);
+    let night = night * night * (3.0 - 2.0 * night);
+    let mut ev = -0.1 + 1.35 * dusk - 0.85 * night;
     ev += 0.25 * coverage.clamp(0.0, 1.0) * (1.0 - dusk);
     if visibility_m < 3000.0 {
         ev -= 0.3 * (1.0 - visibility_m.max(0.0) / 3000.0);
@@ -89,6 +93,8 @@ pub fn adapt_exposure(current: f32, target: f32, dt: f64) -> f32 {
 pub struct CloudLayer {
     pub base_msl: f64,
     pub coverage: f64,
+    /// Cumulonimbus or towering cumulus reported for this layer.
+    pub convective: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -120,7 +126,12 @@ pub fn season(month: u8, latitude: f64) -> f32 {
 /// scattered and broken low layers are usually cumulus with real
 /// towers, overcast is a deck, and high layers are cirrus, so only
 /// the first group gets a thick slab for the tower field to fill.
-fn layer_thickness(base_msl: f64, coverage: f64) -> f32 {
+fn layer_thickness(base_msl: f64, coverage: f64, convective: bool) -> f32 {
+    if convective {
+        // A convective cell towers kilometres above its base; the
+        // anvil spreads in the top of the slab.
+        return 4200.0;
+    }
     if base_msl > 5500.0 {
         return 600.0;
     }
@@ -165,9 +176,13 @@ pub(super) fn uniform(
                 .map_or([0.0; 4], |layer| {
                     [
                         layer.base_msl as f32,
-                        layer_thickness(layer.base_msl, layer.coverage.clamp(0.0, 1.0)),
+                        layer_thickness(
+                            layer.base_msl,
+                            layer.coverage.clamp(0.0, 1.0),
+                            layer.convective,
+                        ),
                         layer.coverage.clamp(0.0, 1.0) as f32,
-                        0.0,
+                        f32::from(layer.convective),
                     ]
                 })
         }),
