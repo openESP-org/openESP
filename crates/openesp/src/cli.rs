@@ -38,6 +38,13 @@ pub(crate) struct Arguments {
     pub(crate) scenery_library: Vec<PathBuf>,
     #[arg(long, help = "Texture directory for scenery model libraries")]
     pub(crate) scenery_textures: Option<PathBuf>,
+    /// Object BGLs grouped by scenery priority, lowest first, filled in by
+    /// folder and discovery loading. Empty for explicit file options.
+    #[arg(skip)]
+    pub(crate) scenery_layers: Vec<Vec<PathBuf>>,
+    /// Airport merged across scenery layers, filled in by discovery.
+    #[arg(skip)]
+    pub(crate) scenery_airport: Option<esp_formats::bgl::airport::Airport>,
     #[arg(long, default_value_t = 0)]
     pub(crate) variant: u32,
     #[arg(long)]

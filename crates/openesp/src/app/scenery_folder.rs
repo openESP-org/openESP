@@ -195,8 +195,7 @@ mod tests {
         assert!(args.scenery_objects.is_some());
         assert!(args.latitude.abs() > 1.0 && args.longitude.abs() > 1.0);
         let models = crate::scenery::objects(
-            args.scenery_objects.as_deref().unwrap(),
-            &args.scenery_library,
+            &args.scenery_layers,
             None,
             args.latitude,
             args.longitude,
@@ -231,8 +230,7 @@ mod tests {
         );
         let ground = super::super::terrain::ground(mesh, &scene);
         let grounded = crate::scenery::objects(
-            args.scenery_objects.as_deref().unwrap(),
-            &args.scenery_library,
+            &args.scenery_layers,
             None,
             args.latitude,
             args.longitude,
@@ -242,8 +240,7 @@ mod tests {
         )
         .unwrap();
         let with_global = crate::scenery::objects(
-            args.scenery_objects.as_deref().unwrap(),
-            &args.scenery_library,
+            &args.scenery_layers,
             None,
             args.latitude,
             args.longitude,
