@@ -5,6 +5,7 @@ mod content_tables;
 pub mod flaps;
 pub mod flight;
 pub mod ground;
+pub mod helicopter;
 pub mod lookup;
 pub mod piston;
 pub mod propeller;
