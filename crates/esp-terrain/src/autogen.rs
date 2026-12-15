@@ -228,6 +228,7 @@ pub fn place(
 /// description grouping for each vegetation class where one
 /// resolves. The base size stays the fallback documented at
 /// the top of this module; only the relative scale is real.
+#[allow(clippy::too_many_arguments)]
 pub fn place_with_descriptions(
     annotation: &Annotation,
     cell: Qmid,

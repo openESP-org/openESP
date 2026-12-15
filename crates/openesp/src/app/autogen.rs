@@ -44,10 +44,11 @@ const RELOAD_M: f64 = 1_200.0;
 /// load circle plus the eviction ring is about 700 cells.
 const MAX_TILES: usize = 900;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Source {
     Photo,
     LandClass { fallback_variant: bool },
+    #[default]
     None,
 }
 
@@ -61,12 +62,6 @@ struct Tile {
     dropped_trees: usize,
     description_scaled_trees: usize,
     failed: bool,
-}
-
-impl Default for Source {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 #[derive(Default)]

@@ -157,7 +157,7 @@ impl Descriptions {
     pub fn scale(&self, class: Uuid, pick: f64, within: f64) -> Option<f32> {
         let grouping = self.groupings.get(&class)?;
         let total: f64 = grouping.references.iter().map(|r| r.weight).sum();
-        if !(total > 0.0) {
+        if total <= 0.0 || !total.is_finite() {
             return None;
         }
         let mut rest = pick.clamp(0.0, 1.0) * total;
