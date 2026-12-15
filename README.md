@@ -1,0 +1,92 @@
+# openESP
+
+A flight simulator built to run FSX and Prepar3D-era content: aircraft,
+scenery, gauges and panel configuration from those ecosystems, loaded
+unmodified. Written in Rust, rendered with wgpu.
+
+openESP does not ship any simulator content. You point it at aircraft and
+scenery folders from an FSX or Prepar3D installation or add-on you already
+have, and it reads them in place. Content access is read-only.
+
+## Status
+
+This is a working simulator core, not a finished FSX replacement. What
+exists today:
+
+- Aircraft loading from `aircraft.cfg` / `sim.cfg`, `.air` files and MDL
+  models, with animations, mouse interaction, effects and sound.
+- A flight model with piston, turboprop and turbine propulsion, ground
+  handling, autopilot, electrical and hydraulic systems, and the simulator
+  variables and key events that XML gauges and model animations use.
+- XML gauges from panel folders and `.cab` cabinets, rendered live with
+  mouse areas, plus fallback instruments for some missing stock gauges.
+  DLL gauges (`.gau` / `.dll`) do not execute yet.
+- Add-on scenery BGL loading: airports, runways, parking, placed library
+  objects and textures. See `SCENERY.md`.
+- Terrain elevation, land class and photoreal ground from an installed
+  simulator, with seasonal texture selection.
+- Weather from live METAR or manual settings: wind, pressure, temperature,
+  visibility, precipitation, and ray-marched volumetric cloud layers with
+  cloud shadows.
+- Navigation: airports, VOR, ILS and DME facilities, magnetic variation.
+
+What is missing, in roughly the order it hurts:
+
+- No launcher or menus yet. Everything is command line.
+- No joystick or gamepad input yet. Keyboard and mouse only.
+- DLL gauges (`.gau` / `.dll`) are not executed.
+- Add-on discovery through `scenery.cfg` and `addon.xml` is not done;
+  scenery is passed on the command line.
+- Plenty of simulator variables, events and model features are still
+  unimplemented and are reported as unsupported rather than faked.
+
+`ARCHITECTURE.md` describes how the crates fit together and what is
+planned next. `CODE_STANDARDS.md` is the bar every commit has to meet.
+
+## Building
+
+You need a Rust toolchain and a C compiler (one vendored decoder is built
+from C sources).
+
+```sh
+cargo build --release -p openesp
+cargo test --workspace
+```
+
+Tests that need a GPU, a desktop, or real FSX/Prepar3D content are ignored
+by default. Point `OPENESP_FSX_ROOT` at an installation, or
+`OPENESP_AIRCRAFT_PATHS` at aircraft folders, to run the content tests.
+
+## Running
+
+An aircraft folder is the one required argument:
+
+```sh
+cargo run --release -p openesp -- --aircraft /path/to/SimObjects/Airplanes/B737_800 --cockpit --airspeed 0 --engines-running
+```
+
+Useful options:
+
+- `--fsx-root <path>` simulator installation to resolve shared gauges,
+  fonts, scenery libraries and base terrain from. On Windows, registered
+  FSX and Prepar3D installations are also detected automatically.
+- `--airport LTFO --runway 24` spawn at a runway of an installed or
+  add-on airport. `--parking 0` spawns at a parking stand instead.
+- `--scenery <path>` load an add-on scenery folder. See `SCENERY.md`.
+- `--live-weather` fetch METAR weather for the selected airport.
+- `--utc-time 14:30` set the starting time of day.
+- `--screenshot frame.png --frames 120` render a fixed number of frames,
+  save the last one and exit. Handy for checking graphics changes.
+- `--help` lists everything, including wind, visibility, fuel, payload,
+  VOR/ILS setup and startup variables and events.
+
+Controls: arrow keys pitch and roll, `Z`/`X` rudder, `F1` to `F4`
+throttle, `F5` to `F8` flaps, `G` gear, `B` brakes, `Tab` toggles the
+cockpit view, `Esc` quits. Mouse drag looks around; clicking works on
+panel mouse areas and model click spots.
+
+## Layout
+
+The workspace is twelve crates in three layers, app on top, formats at the
+bottom. The full map and the rules that keep it that way are in
+`ARCHITECTURE.md`.
