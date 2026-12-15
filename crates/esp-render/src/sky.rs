@@ -457,13 +457,15 @@ impl Sky {
             return;
         }
         uniform.temporal[3] = self.divisor as f32;
-        // Sub-texel Halton jitter, plus/minus 0.3 texel: wider
-        // measured worse against the full-resolution march, narrower
-        // barely supersamples. Accumulation turns it into edge
-        // supersampling instead of shimmer.
+        // Sub-texel Halton jitter, plus/minus 0.3 texel at half
+        // resolution and 0.225 at quarter: wider measured worse
+        // against the full-resolution march at both, because the
+        // accumulation box-filters the texel. Accumulation turns
+        // it into edge supersampling instead of shimmer.
+        let span = if self.divisor >= 4 { 0.9 } else { 1.2 };
         let index = self.frame % 8 + 1;
-        uniform.temporal[0] = (halton(index, 2) - 0.5) * 1.2 / self.cloud_size.0 as f32;
-        uniform.temporal[1] = (halton(index, 3) - 0.5) * 1.2 / self.cloud_size.1 as f32;
+        uniform.temporal[0] = (halton(index, 2) - 0.5) * span / self.cloud_size.0 as f32;
+        uniform.temporal[1] = (halton(index, 3) - 0.5) * span / self.cloud_size.1 as f32;
         if let Some(previous) = &self.previous {
             self.current = 1 - self.current;
             if history_compatible(previous, uniform) {

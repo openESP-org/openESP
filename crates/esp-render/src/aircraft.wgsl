@@ -112,6 +112,50 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
     }
     return result;
 }
+fn ground_noise(p: vec2<f32>) -> f32 {
+    let cell = floor(p);
+    let f = fract(p);
+    let s = f * f * (vec2(3.0) - 2.0 * f);
+    let a = precipitation_hash(cell);
+    let b = precipitation_hash(cell + vec2(1.0, 0.0));
+    let c = precipitation_hash(cell + vec2(0.0, 1.0));
+    let d = precipitation_hash(cell + vec2(1.0, 1.0));
+    return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+
+// Procedural detail for flat ground surfaces, anchored to world
+// coordinates so it stays planted as the camera moves. Terrain
+// colour is flat per 234 m mesh cell and its texture repeats
+// every 1200 m, so near an airport the ground reads as smooth
+// plastic without this. Each octave fades out once the pixel
+// footprint approaches its cell size, which keeps it from
+// aliasing at grazing angles or from altitude. The mean is
+// preserved: the noise is centred before it scales the colour.
+fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3<f32> {
+    let world_xz = position.xz + camera.ground.xy;
+    let footprint = length(fwidth(world_xz));
+    var detail = 0.0;
+    var weight = 0.0;
+    let cells = array(2.3, 9.0, 36.0);
+    let weights = array(0.45, 0.35, 0.20);
+    for (var i = 0; i < 3; i += 1) {
+        let fade = 1.0 - smoothstep(cells[i] * 0.30, cells[i] * 0.85, footprint);
+        if fade <= 0.001 { continue; }
+        let offset = vec2(f32(i) * 17.0, f32(i) * 29.0);
+        detail += weights[i] * fade
+            * (ground_noise(world_xz / cells[i] + offset) - 0.5) * 2.0;
+        weight += weights[i] * fade;
+    }
+    if weight <= 0.001 { return colour; }
+    let d = detail / weight;
+    // Coarse octave also shifts the tint warm to cool, so large
+    // patches read as soil and vegetation variation, not just
+    // brightness noise.
+    let coarse = (ground_noise(world_xz / 36.0 + vec2(34.0, 58.0)) - 0.5) * 2.0;
+    return colour * (1.0 + amplitude * d)
+        * vec3(1.0 + 0.04 * coarse, 1.0, 1.0 - 0.04 * coarse);
+}
+
 @vertex fn vs_main(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) tangent: vec4<f32>) -> Output {
     var output: Output;
     output.position = camera.view_projection * draw.model * vec4(position, 1.0);
@@ -170,6 +214,21 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
     }
     if draw.settings.y > 4.5 && draw.settings.y < 5.5 {
         colour.a = clamp(input.tangent.w, 0.0, 1.0);
+    }
+    // Ground detail on flat surfaces: terrain modes strongest,
+    // pavement and photo tiles weaker, water left to its glint.
+    let surface_mode = draw.settings.y;
+    if surface_mode > 1.5 && surface_mode < 5.5
+        && abs(normalize(input.normal).y) > 0.6 {
+        let water = select(0.0, 1.0, surface_mode > 2.5)
+            * smoothstep(0.04, 0.12, input.tangent.b - input.tangent.r);
+        let amplitude = select(0.10, 0.28, surface_mode > 2.5) * (1.0 - water);
+        if amplitude > 0.001 {
+            colour = vec4(
+                ground_detail(colour.rgb, input.camera_relative_position, amplitude),
+                colour.a,
+            );
+        }
     }
     let daylight = smoothstep(-0.105, 0.087, camera.sun.y);
     var emission = vec3(0.0);

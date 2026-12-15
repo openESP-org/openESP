@@ -292,35 +292,53 @@ struct StoredCloud {
     distance: f32,
 }
 
-// Bilateral upsample of the reduced cloud target: bilinear weights
-// cut by cloud-distance disagreement with the nearest tap, so a near
-// cloud edge does not bleed over sky (or a far deck) while smooth
-// regions stay bilinear. Reads the cloud_colour and cloud_distance
-// globals each including shader declares.
+// Upsample of the reduced cloud target. Colour uses a
+// Catmull-Rom cubic over the 4x4 neighbourhood, clamped to the
+// tap range so the negative lobes sharpen edges without ringing
+// past them: bilinear blur was most of the quarter-resolution
+// error against the full-resolution march, and cutting taps by
+// cloud-distance disagreement made it worse, because the
+// accumulated texel alpha is edge coverage and rejecting the
+// sky-side taps throws that coverage away. Distance stays
+// bilinear over the central taps, since the geometry gate that
+// reads it wants a mean, not a sharpened value. Reads the
+// cloud_colour and cloud_distance globals each including
+// shader declares.
+fn cubic_weight(d: f32) -> f32 {
+    if d < 1.0 { return 1.5 * d * d * d - 2.5 * d * d + 1.0; }
+    if d < 2.0 { return -0.5 * d * d * d + 2.5 * d * d - 4.0 * d + 2.0; }
+    return 0.0;
+}
+
 fn upsampled_clouds(uv: vec2<f32>) -> StoredCloud {
     let dims = vec2<f32>(textureDimensions(cloud_colour));
     let texel = uv * dims - 0.5;
     let base = floor(texel);
     let frac = texel - base;
-    let nearest = clamp(vec2<i32>(round(texel)), vec2(0), vec2<i32>(dims) - 1);
-    let reference = textureLoad(cloud_distance, nearest, 0).r;
     var sum = vec4(0.0);
+    var lo = vec4(1e9);
+    var hi = vec4(-1e9);
     var distance_sum = 0.0;
     var weight_sum = 0.0;
-    for (var y = 0; y < 2; y += 1) {
-        for (var x = 0; x < 2; x += 1) {
+    for (var y = -1; y < 3; y += 1) {
+        for (var x = -1; x < 3; x += 1) {
             let offset = vec2(f32(x), f32(y));
             let coord = clamp(vec2<i32>(base + offset), vec2(0), vec2<i32>(dims) - 1);
-            let spatial = (1.0 - abs(frac.x - offset.x)) * (1.0 - abs(frac.y - offset.y));
-            let distance = textureLoad(cloud_distance, coord, 0).r;
-            let scale = 0.15 * reference + 0.005;
-            let range = exp(-pow((distance - reference) / scale, 2.0));
-            let weight = spatial * range;
-            sum += weight * textureLoad(cloud_colour, coord, 0);
-            distance_sum += weight * distance;
-            weight_sum += weight;
+            let tap = textureLoad(cloud_colour, coord, 0);
+            sum += cubic_weight(abs(frac.x - offset.x))
+                * cubic_weight(abs(frac.y - offset.y)) * tap;
+            lo = min(lo, tap);
+            hi = max(hi, tap);
+            if x >= 0 && x < 2 && y >= 0 && y < 2 {
+                let bilinear = (1.0 - abs(frac.x - offset.x))
+                    * (1.0 - abs(frac.y - offset.y));
+                distance_sum += bilinear * textureLoad(cloud_distance, coord, 0).r;
+                weight_sum += bilinear;
+            }
         }
     }
-    let inv = 1.0 / max(weight_sum, 0.0001);
-    return StoredCloud(sum * inv, distance_sum * inv);
+    return StoredCloud(
+        clamp(sum, lo, hi),
+        distance_sum / max(weight_sum, 0.0001),
+    );
 }

@@ -1027,6 +1027,25 @@ fn temporal_cloud_accumulation_offscreen() {
         quarter_mean < quarter_plain_mean,
         "quarter accumulated {quarter_mean} vs plain quarter {quarter_plain_mean}"
     );
+    assert!(
+        quarter_mean < plain_mean * 1.55,
+        "quarter accumulated {quarter_mean} vs plain half {plain_mean}"
+    );
+    // Quarter-resolution pan: reprojection at four-pixel texels
+    // must not ghost worse than the static error it removes.
+    offscreen.set_divisor(4);
+    let mut quarter_panned = Vec::new();
+    for frame in 0..12 {
+        quarter_panned =
+            offscreen.render_temporal(&scene(frame as f64 * 0.01, frame as f32 * 0.016));
+    }
+    let quarter_fresh = offscreen.render(&scene(0.11, 0.176));
+    let (quarter_pan_mean, quarter_pan_max, _) = image_error(&quarter_fresh, &quarter_panned);
+    eprintln!("quarter pan ghosting vs fresh: mean {quarter_pan_mean:.3} max {quarter_pan_max}");
+    assert!(
+        quarter_pan_mean < 1.5,
+        "quarter pan ghosting mean {quarter_pan_mean}"
+    );
 
     // Slow pan: reprojection should track without visible ghosting,
     // measured against a fresh march at the final pose.

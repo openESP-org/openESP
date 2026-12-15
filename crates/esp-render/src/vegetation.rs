@@ -101,11 +101,13 @@ fn vegetation_density(class: Option<u8>) -> f32 {
     }
 }
 
-// 768 texels over the 60 km terrain mesh is about 78 m per texel,
-// half the previous 156 m, so tree and grass placement follows
-// land-class and water boundaries near airports more closely. The
-// field is 9.4 MB and re-rasterises only when terrain streams in.
-const FIELD_TEXELS: usize = 768;
+// 1536 texels over the 60 km terrain mesh is about 39 m per texel,
+// so tree and grass placement follows land-class and water
+// boundaries near airports more closely and bilinear height
+// sampling stays nearer the mesh. The field is 37.7 MB and
+// re-rasterises only when terrain streams in; the scanline fill
+// below keeps that cost near the old 768-texel bounding-box fill.
+const FIELD_TEXELS: usize = 1536;
 
 /// Terrain height, vegetation density and water flag rasterised
 /// from the terrain mesh. Grass and trees sample it in the vertex
@@ -265,8 +267,6 @@ fn rasterise(terrain: Option<&crate::TerrainMesh>) -> ([f32; 4], usize, Vec<f32>
         let classes: [Option<u8>; 3] = triangle.map(|i| terrain.land_classes[i as usize]);
         let xs = points.map(|p| (p.x - min.x) * scale);
         let zs = points.map(|p| (p.z - min.z) * scale);
-        let x_range = (xs.iter().copied().fold(f64::MAX, f64::min).floor() as i64)
-            ..=(xs.iter().copied().fold(f64::MIN, f64::max).ceil() as i64);
         let z_range = (zs.iter().copied().fold(f64::MAX, f64::min).floor() as i64)
             ..=(zs.iter().copied().fold(f64::MIN, f64::max).ceil() as i64);
         let denominator = (zs[1] - zs[2]) * (xs[0] - xs[2]) + (xs[2] - xs[1]) * (zs[0] - zs[2]);
@@ -275,9 +275,10 @@ fn rasterise(terrain: Option<&crate::TerrainMesh>) -> ([f32; 4], usize, Vec<f32>
         }
         // Barycentric weights and the interpolated values are all
         // linear in x, so step them across each row instead of
-        // recomputing them per texel. At 768 texels over a 256-cell
-        // mesh this loop is the terrain-streaming hitch if it is
-        // written naively.
+        // recomputing them per texel, and scan only the x interval
+        // the triangle crosses on that row. At 1536 texels over a
+        // 256-cell mesh this loop is the terrain-streaming hitch
+        // if it walks bounding boxes naively.
         let da_dx = (zs[1] - zs[2]) / denominator;
         let db_dx = (zs[2] - zs[0]) / denominator;
         let heights = points.map(|point| point.y);
@@ -291,19 +292,33 @@ fn rasterise(terrain: Option<&crate::TerrainMesh>) -> ([f32; 4], usize, Vec<f32>
                 continue;
             }
             let pz = z as f64 + 0.5;
-            let x_start = *x_range.start();
+            // X interval where this row crosses the triangle, from
+            // the edges that straddle pz. One texel of margin each
+            // side preserves the barycentric tolerance below.
+            let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+            for edge in 0..3 {
+                let (x0, z0) = (xs[edge], zs[edge]);
+                let (x1, z1) = (xs[(edge + 1) % 3], zs[(edge + 1) % 3]);
+                if (z0 <= pz && pz < z1) || (z1 <= pz && pz < z0) {
+                    let x = x0 + (x1 - x0) * (pz - z0) / (z1 - z0);
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                }
+            }
+            if lo > hi {
+                continue;
+            }
+            let x_start = ((lo.floor() as i64) - 1).max(0);
+            let x_end = ((hi.ceil() as i64) + 1).min(texels as i64 - 1);
             let px = x_start as f64 + 0.5;
             let mut a =
                 ((zs[1] - zs[2]) * (px - xs[2]) + (xs[2] - xs[1]) * (pz - zs[2])) / denominator;
             let mut b =
                 ((zs[2] - zs[0]) * (px - xs[2]) + (xs[0] - xs[2]) * (pz - zs[2])) / denominator;
-            for x in x_range.clone() {
+            for x in x_start..=x_end {
                 let (weight_a, weight_b) = (a, b);
                 a += da_dx;
                 b += db_dx;
-                if x < 0 || x >= texels as i64 {
-                    continue;
-                }
                 let c = 1.0 - weight_a - weight_b;
                 if weight_a < -0.01 || weight_b < -0.01 || c < -0.01 {
                     continue;
@@ -314,8 +329,18 @@ fn rasterise(terrain: Option<&crate::TerrainMesh>) -> ([f32; 4], usize, Vec<f32>
                     continue;
                 }
                 data[index] = height;
-                data[index + 1] = value(densities, weight_a, weight_b) as f32;
-                data[index + 2] = value(waters, weight_a, weight_b) as f32;
+                // Most triangles share one land class; skip the
+                // interpolation where it cannot change anything.
+                data[index + 1] = if densities[0] == densities[1] && densities[1] == densities[2] {
+                    densities[0] as f32
+                } else {
+                    value(densities, weight_a, weight_b) as f32
+                };
+                data[index + 2] = if waters[0] == waters[1] && waters[1] == waters[2] {
+                    waters[0] as f32
+                } else {
+                    value(waters, weight_a, weight_b) as f32
+                };
             }
         }
     }
@@ -576,6 +601,41 @@ mod tests {
     }
 
     #[test]
+    fn field_rasterise_scanline_leaves_no_holes_on_a_slope() {
+        // Height linear in x across two triangles: every texel is
+        // covered, the centre row rises monotonically, and the
+        // sampled heights track the plane to within a texel step.
+        let terrain = crate::TerrainMesh {
+            vertices: vec![
+                glam::DVec3::new(-1000.0, 0.0, -1000.0),
+                glam::DVec3::new(1000.0, 100.0, -1000.0),
+                glam::DVec3::new(1000.0, 100.0, 1000.0),
+                glam::DVec3::new(-1000.0, 0.0, 1000.0),
+            ],
+            normals: vec![glam::DVec3::Y; 4],
+            land_classes: vec![Some(20); 4],
+            texture_sets: vec![None; 4],
+            textures: Default::default(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        let (bounds, texels, data) = rasterise(Some(&terrain));
+        let row = texels / 2;
+        let mut previous = f32::MIN;
+        for x in 0..texels {
+            let height = data[(row * texels + x) * 4];
+            assert!(height >= previous, "height fell at texel {x}");
+            let expected = (x as f32 + 0.5) / texels as f32 * 100.0;
+            assert!(
+                (height - expected).abs() < 1.0,
+                "texel {x}: height {height}, plane {expected}"
+            );
+            previous = height;
+        }
+        assert!(data.iter().step_by(4).all(|h| (0.0..=100.0).contains(h)));
+        assert_eq!(bounds[2], 2000.0);
+    }
+
+    #[test]
     fn field_rasterise_cost_at_streaming_mesh_size() {
         // The streaming terrain mesh: 256 cells over 60 km.
         let side = 257;
@@ -620,7 +680,7 @@ mod tests {
             start.elapsed().as_secs_f64() * 1000.0
         );
         assert_eq!(texels, FIELD_TEXELS);
-        assert!(bounds[2] / (texels as f32) < 80.0);
+        assert!(bounds[2] / (texels as f32) < 40.0);
         assert!(data.iter().step_by(4).all(|height| height.is_finite()));
     }
 
