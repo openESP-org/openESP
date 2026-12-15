@@ -20,7 +20,7 @@ exists today:
   variables and key events that XML gauges and model animations use.
 - XML gauges from panel folders and `.cab` cabinets, rendered live with
   mouse areas, plus fallback instruments for some missing stock gauges.
-  DLL gauges (`.gau` / `.dll`) do not execute yet.
+  DLL gauges (`.gau` / `.dll`) are inspected and reported, but do not execute yet.
 - Add-on scenery BGL loading: airports, runways, parking, placed library
   objects and textures. See `SCENERY.md`.
 - Terrain elevation, land class and photoreal ground from an installed
@@ -33,7 +33,7 @@ exists today:
 What is missing, in roughly the order it hurts:
 
 - No launcher or menus yet. Everything is command line.
-- DLL gauges (`.gau` / `.dll`) are not executed.
+- DLL gauges (`.gau` / `.dll`) are inspected, not executed. Running them needs a Windows PE host with the panel interface.
 - Add-on discovery through `scenery.cfg` and `addon.xml` is not done;
   scenery is passed on the command line.
 - Plenty of simulator variables, events and model features are still
@@ -51,6 +51,11 @@ from C sources).
 cargo build --release -p openesp
 cargo test --workspace
 ```
+
+To check an aircraft or scenery package without launching the simulator,
+run `cargo run -p esp-check -- <path>...`. It loads every variant and
+BGL file, reports decode failures and missing pieces, and exits nonzero
+when anything fails.
 
 Tests that need a GPU, a desktop, or real FSX/Prepar3D content are ignored
 by default. Point `OPENESP_FSX_ROOT` at an installation, or
