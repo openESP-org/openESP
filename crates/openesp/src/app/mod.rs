@@ -530,6 +530,13 @@ impl App {
                         self.arguments.msaa,
                         self.arguments.cloud_divisor,
                     ))?;
+                    renderer.set_photo(esp_render::PhotoSettings {
+                        exposure: self.arguments.exposure as f32,
+                        saturation: self.arguments.saturation as f32,
+                        contrast: self.arguments.contrast as f32,
+                        white_balance: self.arguments.white_balance as f32,
+                        gamma: self.arguments.gamma as f32,
+                    });
                     if let Some(effects) = &effects
                         && let Err(error) = renderer.set_light_effects(effects)
                     {

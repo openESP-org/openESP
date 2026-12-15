@@ -28,6 +28,8 @@ const AIRCRAFT_SHADER: &str = concat!(
     "\n",
     include_str!("clouds.wgsl"),
     "\n",
+    include_str!("grade.wgsl"),
+    "\n",
     include_str!("precipitation.wgsl")
 );
 const SKY_SHADER: &str = concat!(
@@ -35,11 +37,13 @@ const SKY_SHADER: &str = concat!(
     "\n",
     include_str!("clouds.wgsl"),
     "\n",
+    include_str!("grade.wgsl"),
+    "\n",
     include_str!("precipitation.wgsl")
 );
 pub use overlay::Overlay;
 pub use placements::{Beacon, EffectParticle, EffectPlacement, Placements, Windsock};
-pub use sky::{CloudLayer, Weather, season};
+pub use sky::{CloudLayer, PhotoSettings, Weather, season};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -123,6 +127,8 @@ pub struct Renderer {
     previous_camera: Option<(DVec3, f64)>,
     camera_velocity: DVec3,
     wetness: f32,
+    photo: PhotoSettings,
+    adapted_ev: Option<f32>,
     pub centre: Vec3,
     pub radius: f32,
     pub aircraft_origin: DVec3,
@@ -581,6 +587,10 @@ impl Renderer {
                 rain: [0.0, -9.0, 0.0, 0.0],
                 ground: [0.0; 4],
                 spotlights: [[[0.0; 4]; 4]; 8],
+                photo: [0.6, 1.0, 1.0, 0.0],
+                photo2: [1.0, 0.0, 0.0, 0.0],
+                interact: [0.0; 4],
+                interact2: [0.0; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -1174,12 +1184,18 @@ impl Renderer {
             previous_camera: None,
             camera_velocity: DVec3::ZERO,
             wetness: 0.0,
+            photo: PhotoSettings::default(),
+            adapted_ev: None,
             centre,
             radius,
             aircraft_origin,
             aircraft_rotation: Mat4::IDENTITY,
             cockpit_eye,
         })
+    }
+
+    pub fn set_photo(&mut self, photo: PhotoSettings) {
+        self.photo = photo;
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -1295,6 +1311,46 @@ impl Renderer {
         camera_uniform.rain[1] -= self.camera_velocity.y as f32;
         camera_uniform.rain[2] -= self.camera_velocity.z as f32;
         camera_uniform.rain[3] = self.wetness;
+        let coverage = weather
+            .clouds
+            .iter()
+            .flatten()
+            .map(|layer| layer.coverage)
+            .fold(0.0, f64::max) as f32;
+        let target = sky::target_exposure(sun.y, coverage, weather.visibility_m as f32, cockpit);
+        let adapted = match self.adapted_ev {
+            Some(current) => sky::adapt_exposure(current, target, dt),
+            None => target,
+        };
+        self.adapted_ev = Some(adapted);
+        camera_uniform.photo = [
+            adapted + self.photo.exposure,
+            self.photo.saturation,
+            self.photo.contrast,
+            self.photo.white_balance,
+        ];
+        // Dew: wet ground under a low sun, or a still clear morning
+        // after a wet night. Drives droplet sparkle on grass.
+        let low_sun = (1.0 - (sun.y / 0.35).clamp(0.0, 1.0)).max(0.0);
+        camera_uniform.photo2 = [
+            self.photo.gamma,
+            (self.wetness * low_sun).clamp(0.0, 1.0),
+            0.0,
+            0.0,
+        ];
+        let speed = self.camera_velocity.length() as f32;
+        camera_uniform.interact = [
+            self.aircraft_origin.x as f32,
+            self.aircraft_origin.z as f32,
+            self.radius.max(2.0),
+            1.0,
+        ];
+        camera_uniform.interact2 = [
+            self.camera_velocity.x as f32,
+            self.camera_velocity.z as f32,
+            (speed / 25.0).clamp(0.0, 1.0),
+            self.aircraft_origin.y as f32,
+        ];
         if let Some(effects) = &self.effects {
             camera_uniform.spotlights = effects.spotlight_uniforms(
                 camera,

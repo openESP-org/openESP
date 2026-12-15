@@ -1,16 +1,3 @@
-// Haze colour for a view ray: blue-grey by day, dark at night, and
-// warm toward a low sun, so fog and sky haze agree and distant
-// terrain takes the sunset tint instead of a flat grey.
-fn haze_colour(ray: vec3<f32>) -> vec3<f32> {
-    let sun = normalize(camera.sun.xyz);
-    let daylight = smoothstep(-0.105, 0.087, sun.y);
-    var colour = mix(vec3(0.015, 0.02, 0.03), vec3(0.57, 0.64, 0.70), daylight);
-    let mu = max(dot(ray, sun), 0.0);
-    let warm = pow(mu, 6.0) * (0.25 + 0.75 * exp(-max(sun.y, 0.0) * 6.0));
-    colour = mix(colour, vec3(0.95, 0.55, 0.32) * max(daylight, 0.15), warm * 0.55);
-    return colour;
-}
-
 // Screen-space precipitation: three parallax rain layers and two
 // snow layers, brightness scaled by daylight so night rain is not
 // glowing. Cockpit surfaces are excluded by the caller so
@@ -115,6 +102,16 @@ fn precipitation(colour: vec3<f32>, screen: vec2<f32>) -> vec3<f32> {
     let daylight = smoothstep(-0.105, 0.087, camera.sun.y);
     if camera.lighting.z > 0.0 {
         if camera.world.w > 0.5 {
+            // Dust and wipe smears on the glass catch low sun and
+            // scatter it, the milky patch every real windshield
+            // has. Only toward the sun, only in the cockpit.
+            let forward = normalize((camera.inverse_view_projection
+                * vec4(0.0, 0.0, 1.0, 1.0)).xyz);
+            let toward_sun = pow(max(dot(forward, normalize(camera.sun.xyz)), 0.0), 3.0);
+            let smear = fog_noise(screen / 130.0) * 0.6
+                + fog_noise(screen / 34.0 + vec2(9.0)) * 0.4;
+            result += vec3(1.0, 0.88, 0.72) * smear * toward_sun
+                * daylight * 0.10 * height_factor;
             let drops = windshield_drops(screen) * height_factor;
             let drop_colour = mix(vec3(0.10, 0.12, 0.16), vec3(0.75, 0.82, 0.90), daylight);
             result = mix(result, drop_colour, drops * 0.55);

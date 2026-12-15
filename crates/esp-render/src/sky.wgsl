@@ -12,6 +12,10 @@ struct Camera {
     rain: vec4<f32>,
     ground: vec4<f32>,
     spotlights: array<mat4x4<f32>, 8>,
+    photo: vec4<f32>,
+    photo2: vec4<f32>,
+    interact: vec4<f32>,
+    interact2: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 // Reduced-resolution cloud colour (premultiplied) and mean cloud
@@ -143,7 +147,9 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
                 * night;
         }
     }
-    var colour = vec3(1.0) - exp(-radiance);
+    // Radiance stays linear for the photographic grade; the old
+    // exponential curve clipped the sky around the sun flat.
+    var colour = radiance * 0.5;
     if ground_distance > 0.0 {
         // Earth surface under the haze, where no terrain geometry
         // covers the ray: dark sea/land average, fading into the
@@ -162,11 +168,18 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
 
 fn finish(color_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>, screen: vec2<f32>) -> vec4<f32> {
     var color = color_in;
+    // Veiling glare: looking near the sun lifts the whole frame
+    // toward warm white and eats contrast, the squint a captain
+    // makes on a westbound evening arrival. Restrained, and only
+    // in the forward lobe.
+    let mu = max(dot(ray, sun), 0.0);
+    let daylight = smoothstep(-0.105, 0.087, sun.y);
+    color += vec3(1.0, 0.82, 0.62) * pow(mu, 10.0) * daylight * 0.10;
     if camera.lighting.y > 0.0 {
         let haze = (1.0 - exp(-5000.0 / max(camera.lighting.y, 1.0))) * exp(-max(ray.y, 0.0) * 6.0);
         color = mix(color, haze_colour(ray), haze);
     }
-    return vec4(precipitation(color, screen), 1.0);
+    return vec4(photo_grade(precipitation(color, screen)), 1.0);
 }
 
 // Full-resolution path: march inline, as before the reduced pass existed.

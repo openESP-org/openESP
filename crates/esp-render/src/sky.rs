@@ -21,6 +21,68 @@ pub(super) struct CameraUniform {
     /// Camera ground position (east, north, height) and wind speed.
     pub ground: [f32; 4],
     pub spotlights: [[[f32; 4]; 4]; 8],
+    /// Exposure stops, saturation, contrast, white balance.
+    pub photo: [f32; 4],
+    /// Gamma trim, dew 0..1, unused, unused.
+    pub photo2: [f32; 4],
+    /// Aircraft world east/north, interaction radius, strength.
+    pub interact: [f32; 4],
+    /// Aircraft velocity east/north, wash strength, height above ground.
+    pub interact2: [f32; 4],
+}
+
+/// User photographic trims. Defaults are the calibrated look; the
+/// hooks exist so a monitor calibration screen can drive them.
+#[derive(Clone, Copy, Debug)]
+pub struct PhotoSettings {
+    pub exposure: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub white_balance: f32,
+    pub gamma: f32,
+}
+
+impl Default for PhotoSettings {
+    fn default() -> Self {
+        Self {
+            exposure: 0.0,
+            saturation: 1.0,
+            contrast: 1.0,
+            white_balance: 0.0,
+            gamma: 1.0,
+        }
+    }
+}
+
+/// Metered exposure in stops for the scene, before the user offset.
+/// Noon seats white paint just under clip; dusk and night open up
+/// like an eye or a camera meter, bounded so night stays night.
+/// Overcast opens a little, bright fog closes a little, and the
+/// cockpit meters for the sky so the panel sits darker, the way a
+/// head-mounted camera exposes.
+pub fn target_exposure(sun_y: f32, coverage: f32, visibility_m: f32, cockpit: bool) -> f32 {
+    let dusk = ((0.25 - sun_y) / 0.45).clamp(0.0, 1.0);
+    let dusk = dusk * dusk * (3.0 - 2.0 * dusk);
+    let mut ev = 0.6 + 2.0 * dusk;
+    ev += 0.45 * coverage.clamp(0.0, 1.0) * (1.0 - dusk);
+    if visibility_m < 3000.0 {
+        ev -= 0.3 * (1.0 - visibility_m.max(0.0) / 3000.0);
+    }
+    if cockpit {
+        ev -= 0.3;
+    }
+    ev
+}
+
+/// Eye adaptation: fast when the scene brightens (exposure closing),
+/// slow into darkness. Returns the new adapted exposure.
+pub fn adapt_exposure(current: f32, target: f32, dt: f64) -> f32 {
+    if !(0.0..=2.0).contains(&dt) || dt == 0.0 {
+        return if dt == 0.0 { current } else { target };
+    }
+    let rate = if target < current { 1.4 } else { 0.4 };
+    let blend = 1.0 - (-rate * dt).exp();
+    current + (target - current) * blend as f32
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -132,6 +194,10 @@ pub(super) fn uniform(
             (weather.wind[0].powi(2) + weather.wind[1].powi(2)).sqrt() as f32,
         ],
         spotlights: [[[0.0; 4]; 4]; 8],
+        photo: [0.6, 1.0, 1.0, 0.0],
+        photo2: [1.0, 0.0, 0.0, 0.0],
+        interact: [0.0; 4],
+        interact2: [0.0; 4],
     }
 }
 

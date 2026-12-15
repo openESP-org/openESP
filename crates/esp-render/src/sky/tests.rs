@@ -276,6 +276,10 @@ fn sky_uniform(
         rain: [0.0, -9.0, 0.0, 0.0],
         ground: [0.0; 4],
         spotlights: [[[0.0; 4]; 4]; 8],
+        photo: [0.6, 1.0, 1.0, 0.0],
+        photo2: [1.0, 0.0, 0.0, 0.0],
+        interact: [0.0; 4],
+        interact2: [0.0; 4],
     }
 }
 
@@ -1830,4 +1834,104 @@ fn moon_terminator_and_moonlit_clouds_offscreen() {
         moonlit_lum > dark_lum * 1.5 + 1.0,
         "moonlight does not lift night clouds: {moonlit_lum:.2} vs {dark_lum:.2}"
     );
+}
+
+#[test]
+fn exposure_adapts_like_an_eye() {
+    let noon = target_exposure(0.8, 0.0, 50_000.0, false);
+    let dusk = target_exposure(0.0, 0.0, 50_000.0, false);
+    let night = target_exposure(-0.3, 0.0, 50_000.0, false);
+    assert!(noon < dusk && dusk < night, "{noon} {dusk} {night}");
+    assert!(night - noon < 2.6, "night stays night");
+    assert!(target_exposure(0.8, 1.0, 50_000.0, false) > noon);
+    assert!(target_exposure(0.8, 0.0, 50_000.0, true) < noon);
+    // Closing down into bright light is faster than opening into dark.
+    let closing = adapt_exposure(2.0, 0.5, 0.5);
+    let opening = adapt_exposure(0.5, 2.0, 0.5);
+    assert!(2.0 - closing > opening - 0.5);
+    assert_eq!(adapt_exposure(1.0, 2.0, 0.0), 1.0);
+    assert_eq!(adapt_exposure(1.0, 2.0, 10.0), 2.0);
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn photo_grade_showcase_offscreen() {
+    let offscreen = Offscreen::new(1024, 512);
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../openesp-showcase/photo");
+    std::fs::create_dir_all(&dir).unwrap();
+    // name, sun direction and altitude, visibility, rain, clouds, exposure
+    let scenes: [(&str, [f32; 4], f32, f32, [[f32; 4]; 3]); 5] = [
+        (
+            "noon-clear",
+            [0.35, 0.85, 0.39, 120.0],
+            60_000.0,
+            0.0,
+            [[0.0; 4]; 3],
+        ),
+        (
+            "golden-hour",
+            [0.92, 0.10, 0.38, 120.0],
+            40_000.0,
+            0.0,
+            [[900.0, 900.0, 0.35, 0.0], [0.0; 4], [0.0; 4]],
+        ),
+        (
+            "fog-morning",
+            [0.92, 0.16, 0.35, 60.0],
+            700.0,
+            0.0,
+            [[0.0; 4]; 3],
+        ),
+        (
+            "overcast-rain",
+            [0.35, 0.55, 0.75, 120.0],
+            4_000.0,
+            0.8,
+            [[600.0, 800.0, 0.95, 0.0], [0.0; 4], [0.0; 4]],
+        ),
+        (
+            "dusk-blue-hour",
+            [0.92, -0.04, 0.38, 120.0],
+            50_000.0,
+            0.0,
+            [[0.0; 4]; 3],
+        ),
+    ];
+    for (name, sun, visibility, rain, clouds) in scenes {
+        let mut uniform = sky_uniform(
+            glam::DVec3::new(0.0, 120.0, 0.0),
+            glam::DVec3::new(900.0, 110.0, 380.0),
+            sun,
+            clouds,
+        );
+        uniform.lighting[1] = visibility;
+        uniform.lighting[2] = rain;
+        uniform.rain = [3.0, -9.0, 1.0, rain];
+        let coverage = clouds.iter().map(|c| c[2]).fold(0.0, f32::max);
+        uniform.photo[0] = target_exposure(sun[1], coverage, visibility, false);
+        let image = offscreen.render(&uniform);
+        let mean = luminance(&image);
+        let clipped = image
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] >= 254 && p[1] >= 254 && p[2] >= 254)
+            .count() as f64
+            / (image.len() / 4) as f64;
+        eprintln!(
+            "photo {name}: mean {mean:.1} clipped {:.4} exposure {:.2}",
+            clipped, uniform.photo[0]
+        );
+        assert!(mean > 4.0 && mean < 235.0, "{name} mean {mean}");
+        assert!(clipped < 0.02, "{name} clipped {clipped}");
+        image::save_buffer(
+            dir.join(format!("{name}.png")),
+            &image,
+            1024,
+            512,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
 }

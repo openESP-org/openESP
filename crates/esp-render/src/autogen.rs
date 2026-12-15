@@ -180,6 +180,8 @@ impl AutogenDraw {
                 concat!(
                     include_str!("autogen.wgsl"),
                     "\n",
+                    include_str!("grade.wgsl"),
+                    "\n",
                     include_str!("precipitation.wgsl")
                 )
                 .into(),
@@ -354,6 +356,8 @@ mod tests {
     fn autogen_shader_is_valid_wgsl() {
         let shader = naga::front::wgsl::parse_str(concat!(
             include_str!("autogen.wgsl"),
+            "\n",
+            include_str!("grade.wgsl"),
             "\n",
             include_str!("precipitation.wgsl")
         ))
