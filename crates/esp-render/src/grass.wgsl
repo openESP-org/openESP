@@ -18,10 +18,8 @@ struct Grass {
     centre: vec4<f32>,
     // Exact camera position (x, z, height above ground), unused.
     camera_position: vec4<f32>,
-    // Per runway: threshold x, z, heading sin, heading cos.
-    runway_origin: array<vec4<f32>, 4>,
-    // Per runway: length, half width, unused, unused.
-    runway_size: array<vec4<f32>, 4>,
+    exclusion_origin: array<vec4<f32>, 16>,
+    exclusion_size: array<vec4<f32>, 16>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(1) @binding(0) var<uniform> grass: Grass;
@@ -56,20 +54,21 @@ fn grass_hash(p: vec2<f32>) -> f32 {
         grass_hash(world_cell + vec2(19.0, 7.0)),
     );
     let base = (world_cell + 0.15 + 0.7 * jitter) * spacing;
-    // Patchiness: bare earth between grass patches.
+    // Patchiness: bare earth between grass patches, thinner where
+    // the land class grows little and absent on water, pavement
+    // and steep slopes. Blades sit on the terrain height.
+    let field = field_sample(base);
     let patchiness = grass_hash(floor(base / 23.0));
     var scale = select(0.0, 0.55 + 0.7 * grass_hash(world_cell + vec2(3.0, 11.0)), patchiness > 0.32);
-    for (var i = 0; i < 4; i += 1) {
-        let size = grass.runway_size[i];
-        if size.x <= 0.0 { continue; }
-        let origin = grass.runway_origin[i];
-        let offset = base - origin.xy;
-        let along = offset.x * origin.z + offset.y * origin.w;
-        let across = -offset.x * origin.w + offset.y * origin.z;
-        if along > -30.0 && along < size.x + 30.0 && abs(across) < size.y + 12.0 {
-            scale = 0.0;
-        }
+    scale *= smoothstep(0.02, 0.30, field.g) * (1.0 - field.b);
+    if excluded(base, grass.exclusion_origin, grass.exclusion_size) {
+        scale = 0.0;
     }
+    let slope = vec2(
+        field_sample(base + vec2(6.0, 0.0)).r - field.r,
+        field_sample(base + vec2(0.0, 6.0)).r - field.r,
+    ) / 6.0;
+    scale *= 1.0 - smoothstep(0.55, 1.1, length(slope));
     // Two crossed quads, six vertices each.
     let quad = vertex / 6u;
     let corner = vertex % 6u;
@@ -86,9 +85,11 @@ fn grass_hash(p: vec2<f32>) -> f32 {
         * (0.03 + 0.07 * wind) * height * height;
     // World placement, rendered camera-relative like all geometry.
     let local = vec3(
-        base.x - grass.camera_position.x + direction.x * side * width + sway,
-        height * 0.45 * scale - grass.camera_position.z,
-        base.y - grass.camera_position.y + direction.y * side * width + sway * 0.6,
+        base.x - grass.camera_position.x + direction.x * side * width + sway
+            - slope.x * height * 0.10 * scale,
+        field.r + height * 0.45 * scale - grass.camera_position.z,
+        base.y - grass.camera_position.y + direction.y * side * width + sway * 0.6
+            - slope.y * height * 0.10 * scale,
     );
     var out: Output;
     out.position = camera.view_projection * vec4(local, 1.0);
@@ -105,6 +106,10 @@ fn grass_hash(p: vec2<f32>) -> f32 {
     var colour = base_colour * input.shade * mix(0.06, 1.0, daylight);
     // Cloud shadow and moonlight, matching the terrain lighting.
     colour *= 0.35 + 0.65 * daylight;
+    if camera.moon.w > 0.01 {
+        let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
+        colour += colour * vec3(0.55, 0.65, 0.85) * camera.moon.w * night * 0.6;
+    }
     let fade = grass.centre.w * (1.0 - smoothstep(grass.centre.z * 0.65, grass.centre.z, input.distance));
     if fade <= 0.01 { discard; }
     if camera.lighting.y > 0.0 {

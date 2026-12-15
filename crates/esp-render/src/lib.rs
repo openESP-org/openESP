@@ -17,6 +17,7 @@ mod overlay;
 mod placements;
 mod sky;
 mod tangent;
+mod vegetation;
 pub use camera::Camera;
 use draw::make_draw;
 use material::{PipelineKey, texture_format};
@@ -114,6 +115,8 @@ pub struct Renderer {
     placement_dynamics: Vec<placements::Dynamic>,
     effects: Option<effects::Effects>,
     grass: grass::Grass,
+    trees: vegetation::Trees,
+    field: vegetation::GroundField,
     previous_camera: Option<(DVec3, f64)>,
     camera_velocity: DVec3,
     wetness: f32,
@@ -489,12 +492,22 @@ impl Renderer {
                 _ => "half resolution",
             }
         );
+        let field = vegetation::GroundField::new(&device, &queue, terrain);
         let grass = grass::Grass::new(
             &device,
             &camera_layout,
+            field.layout(),
             config.format,
             sample_count,
-            runways,
+            vegetation::exclusions(runways, taxiways, aprons, false),
+        );
+        let trees = vegetation::Trees::new(
+            &device,
+            &camera_layout,
+            field.layout(),
+            config.format,
+            sample_count,
+            vegetation::exclusions(runways, taxiways, aprons, true),
         );
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
@@ -1143,6 +1156,8 @@ impl Renderer {
             placement_dynamics,
             effects: None,
             grass,
+            trees,
+            field,
             previous_camera: None,
             camera_velocity: DVec3::ZERO,
             wetness: 0.0,
@@ -1399,7 +1414,22 @@ impl Renderer {
             for draw in &self.placement_statics {
                 draw_one(&mut pass, draw);
             }
-            self.grass.draw(&self.queue, &mut pass, camera.position);
+            let height_above_ground =
+                camera.position.y - self.field.height_at(camera.position.x, camera.position.z);
+            self.trees.draw(
+                &self.queue,
+                &mut pass,
+                camera.position,
+                height_above_ground,
+                &self.field,
+            );
+            self.grass.draw(
+                &self.queue,
+                &mut pass,
+                camera.position,
+                height_above_ground,
+                &self.field,
+            );
             for draw in draws.iter().filter(|d| d.visible && !d.blended) {
                 draw_one(&mut pass, draw);
             }

@@ -35,6 +35,7 @@ impl Renderer {
             });
         self.ground.count = count;
         self.terrain_draws = draws;
+        self.field.update(&self.device, &self.queue, Some(terrain));
         self.ground_tracks_camera = false;
         Ok(())
     }
