@@ -420,6 +420,7 @@ mod tests {
             simulation_seconds: 1.0,
             wind: [3.0, 0.0],
             moon: [0.0; 4],
+            season: 0.0,
         };
         let uniform = crate::sky::uniform(
             &camera,
