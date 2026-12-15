@@ -160,17 +160,44 @@ pub fn resolve_path_with(base: &Path, name: &str, cache: &mut PathCache) -> Resu
     Ok(path)
 }
 
-/// Resolve a texture name, accepting the alternate BMP/DDS extension.
+/// Alternate file names for a material texture, in preference
+/// order. Materials name BMP where the file is DDS and the other
+/// way round, and Prepar3D v5/v6 packages may ship PNG where a
+/// material names DDS or BMP (or name PNG directly, which resolves
+/// exactly first). The historical BMP/DDS preference comes before
+/// PNG so existing packages resolve as before.
+fn texture_alternatives(name: &str) -> Vec<String> {
+    let path = Path::new(name);
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    let alternatives: &[&str] = match extension.as_deref() {
+        Some("bmp") => &["dds", "png"],
+        Some("dds") => &["bmp", "png"],
+        Some("png") => &["dds", "bmp"],
+        None => &["dds", "bmp", "png"],
+        _ => &[],
+    };
+    alternatives
+        .iter()
+        .map(|alternative| {
+            path.with_extension(alternative)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+/// Resolve a texture name, accepting alternate texture extensions.
 pub fn resolve_texture(base: &Path, name: &str) -> Result<PathBuf> {
     resolve_path(base, name).or_else(|original| {
-        let path = Path::new(name);
-        let extension = path.extension().and_then(|value| value.to_str());
-        let alternative = match extension {
-            Some(value) if value.eq_ignore_ascii_case("bmp") => "dds",
-            Some(value) if value.eq_ignore_ascii_case("dds") => "bmp",
-            _ => return Err(original),
-        };
-        resolve_path(base, &path.with_extension(alternative).to_string_lossy())
+        for alternative in texture_alternatives(name) {
+            if let Ok(path) = resolve_path(base, &alternative) {
+                return Ok(path);
+            }
+        }
+        Err(original)
     })
 }
 
@@ -346,14 +373,10 @@ impl Aircraft {
             if let Ok(path) = resolve_path_with(directory, name, cache) {
                 return Ok(Some(path));
             }
-            let alternative =
-                Path::new(name).with_extension(if name.to_ascii_lowercase().ends_with(".dds") {
-                    "bmp"
-                } else {
-                    "dds"
-                });
-            if let Ok(path) = resolve_path_with(directory, &alternative.to_string_lossy(), cache) {
-                return Ok(Some(path));
+            for alternative in texture_alternatives(name) {
+                if let Ok(path) = resolve_path_with(directory, &alternative, cache) {
+                    return Ok(Some(path));
+                }
             }
         }
         bail!("missing aircraft texture {name}")
@@ -605,9 +628,24 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("sign.dds"), []).unwrap();
         std::fs::write(temp.path().join("water.bmp"), []).unwrap();
+        std::fs::write(temp.path().join("panel.png"), []).unwrap();
         assert!(resolve_texture(temp.path(), "SIGN.BMP").unwrap().is_file());
         assert!(resolve_texture(temp.path(), "WATER.DDS").unwrap().is_file());
-        assert!(resolve_texture(temp.path(), "sign.png").is_err());
+        // PNG names resolve exactly, and fall back to DDS/BMP;
+        // DDS/BMP names fall back to a shipped PNG.
+        assert_eq!(
+            resolve_texture(temp.path(), "PANEL.PNG").unwrap(),
+            temp.path().join("panel.png")
+        );
+        assert_eq!(
+            resolve_texture(temp.path(), "panel.dds").unwrap(),
+            temp.path().join("panel.png")
+        );
+        assert_eq!(
+            resolve_texture(temp.path(), "sign.png").unwrap(),
+            temp.path().join("sign.dds")
+        );
+        assert!(resolve_texture(temp.path(), "missing.png").is_err());
     }
 
     #[test]
