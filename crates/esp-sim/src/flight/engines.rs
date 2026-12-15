@@ -28,7 +28,7 @@ impl Flight {
         if matches!(
             data.configuration
                 .number("GeneralEngineData", "engine_type")?,
-            Some(0.0 | 1.0)
+            Some(0.0 | 1.0 | 5.0)
         ) {
             self.engines = Some(crate::content::propulsion(data)?);
         }
@@ -50,6 +50,20 @@ impl Flight {
             for id in engines.indices() {
                 variables.set_number(&format!("GENERAL ENG STARTER:{id}"), "bool", 0.0);
                 variables.set_number(&format!("GENERAL ENG STARTER ACTIVE:{id}"), "bool", 0.0);
+            }
+            if engines.is_turboprop() {
+                for id in engines.indices() {
+                    variables.set_number(
+                        &format!("GENERAL ENG PROPELLER LEVER POSITION:{id}"),
+                        "percent",
+                        100.0,
+                    );
+                    variables.set_number(
+                        &format!("GENERAL ENG MIXTURE LEVER POSITION:{id}"),
+                        "percent",
+                        100.0,
+                    );
+                }
             }
             if engines.is_piston() {
                 let air = weather.at(self.msl_altitude(&self.current))?;
@@ -105,6 +119,39 @@ impl Flight {
                             "TURB ENG REVERSE NOZZLE PERCENT",
                             "percent over 100",
                             output.reverse_nozzle,
+                        ),
+                        (
+                            "TURB ENG FUEL FLOW PPH",
+                            "pounds per hour",
+                            output.fuel_kilograms_per_second / 0.45359237 * 3600.0,
+                        ),
+                    ] {
+                        variables.set_number(&format!("{name}:{id}"), unit, value);
+                    }
+                }
+                EngineOutput::Turboprop(output) => {
+                    for (name, unit, value) in [
+                        ("TURB ENG N1", "percent", output.ng),
+                        ("TURB ENG CORRECTED N1", "percent", output.corrected_ng),
+                        ("TURB ENG N2", "percent", output.n2),
+                        ("TURB ENG CORRECTED N2", "percent", output.n2),
+                        (
+                            "TURB ENG MAX TORQUE PERCENT",
+                            "percent",
+                            output.torque_percent,
+                        ),
+                        ("ENG TORQUE", "foot pounds", output.torque / 1.3558179483314),
+                        ("GENERAL ENG RPM", "rpm", output.prop_rpm),
+                        ("GENERAL ENG PCT MAX RPM", "percent", output.n2),
+                        ("PROP RPM", "rpm", output.prop_rpm),
+                        ("PROP ROTATION ANGLE", "radians", output.propeller_angle),
+                        ("PROP MAX RPM PERCENT", "percent", output.n2),
+                        ("PROP THRUST", "newtons", output.thrust),
+                        ("PROP BETA", "degrees", output.prop_beta),
+                        (
+                            "TURB ENG ITT",
+                            "rankine",
+                            (output.itt_celsius + 273.15) * 1.8,
                         ),
                         (
                             "TURB ENG FUEL FLOW PPH",

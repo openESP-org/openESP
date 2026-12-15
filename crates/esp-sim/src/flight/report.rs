@@ -13,6 +13,15 @@ impl Flight {
                         "engine {id}: N1={} N2={} thrust={}N fuel={}kg/s",
                         output.n1, output.n2, output.net_thrust, output.fuel_kilograms_per_second
                     ),
+                    EngineOutput::Turboprop(output) => eprintln!(
+                        "engine {id}: Ng={} prop_RPM={} torque={}% power={}W thrust={}N fuel={}kg/s",
+                        output.ng,
+                        output.prop_rpm,
+                        output.torque_percent,
+                        output.shaft_power,
+                        output.thrust,
+                        output.fuel_kilograms_per_second
+                    ),
                     EngineOutput::Piston(output) => eprintln!(
                         "engine {id}: RPM={} prop_RPM={} power={}W thrust={}N fuel={}kg/s",
                         output.rpm,

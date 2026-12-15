@@ -1,9 +1,11 @@
 mod piston;
 mod propeller;
 mod turbine;
+mod turboprop;
 pub use piston::piston_cycle;
 pub use propeller::propeller;
 pub use turbine::turbines;
+pub use turboprop::turboprops;
 
 pub fn pistons(
     data: &esp_assets::flight::FlightData,
@@ -25,6 +27,10 @@ pub fn propulsion(
         }),
         Some(1.0) => Ok(Propulsion::Turbine {
             model: Box::new(turbines(data)?),
+            commands: Vec::new(),
+        }),
+        Some(5.0) => Ok(Propulsion::Turboprop {
+            model: Box::new(turboprops(data)?),
             commands: Vec::new(),
         }),
         kind => anyhow::bail!("unsupported running engine type: {kind:?}"),

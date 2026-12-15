@@ -12,4 +12,5 @@ pub mod propulsion;
 pub mod solar;
 pub mod time;
 pub mod turbine;
+pub mod turboprop;
 pub mod variables;
