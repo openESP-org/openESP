@@ -14,6 +14,7 @@ fn camera_samples_clouds_relative_to_advected_world() {
         precipitation: [0.0; 2],
         simulation_seconds: 0.0,
         wind: [0.0; 2],
+        moon: [0.0; 4],
     };
     let uniforms = uniform(
         &camera,
@@ -190,6 +191,13 @@ impl Offscreen {
         self.sky.draw(&mut pass, has_clouds);
     }
 
+    fn render_temporal(&mut self, uniform: &CameraUniform) -> Vec<u8> {
+        let mut uniform = *uniform;
+        let has_clouds = uniform.clouds.iter().any(|c| c[2] > 0.0);
+        self.sky.prepare(&mut uniform, has_clouds);
+        self.render(&uniform)
+    }
+
     fn set_divisor(&mut self, divisor: u32) {
         self.sky.divisor = divisor;
         self.sky.resize(&self.device, self.width, self.height);
@@ -260,6 +268,10 @@ fn sky_uniform(
         lighting: [0.0, 100_000.0, 0.0, 0.0],
         clouds,
         world: [0.0; 4],
+        previous_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        previous_world: [0.0; 4],
+        temporal: [0.0; 4],
+        moon: [0.0; 4],
         spotlights: [[[0.0; 4]; 4]; 8],
     }
 }
@@ -777,4 +789,883 @@ fn high_cloud_layer_is_thin_and_streaked_offscreen() {
         "high layer coverage {high_covered} vs low {low_covered}"
     );
     assert!(dy > dx * 1.15, "high layer not streaked: dx {dx} dy {dy}");
+}
+
+#[test]
+fn layer_thickness_towers_only_for_scattered_low_layers() {
+    // FEW, SCT and BKN low layers get the full cumulus slab.
+    for coverage in [0.19, 0.44, 0.75] {
+        assert_eq!(layer_thickness(660.0, coverage), 1400.0);
+    }
+    assert_eq!(layer_thickness(660.0, 1.0), 650.0);
+    assert_eq!(layer_thickness(8000.0, 0.44), 600.0);
+    let near_overcast = layer_thickness(660.0, 0.9);
+    assert!((650.0..1400.0).contains(&near_overcast));
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn cumulus_towers_vary_in_height_offscreen() {
+    let mut offscreen = Offscreen::new(512, 256);
+    offscreen.set_divisor(2);
+    // Camera below the base looking up through the layer, so tower
+    // tops and the gaps between them trace the silhouette.
+    let scene = |clouds: [[f32; 4]; 3]| {
+        sky_uniform(
+            glam::DVec3::new(0.0, 200.0, 0.0),
+            glam::DVec3::new(0.0, 666.0, 1000.0),
+            [0.2, 0.85, 0.48, 200.0],
+            clouds,
+        )
+    };
+    let clear = offscreen.render(&scene([[0.0; 4]; 3]));
+    let scattered = offscreen.render(&scene([[660.0, 1400.0, 0.44, 0.0], [0.0; 4], [0.0; 4]]));
+    let overcast = offscreen.render(&scene([[660.0, 650.0, 1.0, 0.0], [0.0; 4], [0.0; 4]]));
+    // Mean and standard deviation of the silhouette top row over the
+    // columns that have cloud above the horizon rows.
+    let silhouette = |image: &[u8]| {
+        let (clear, pixels) = (clear.as_chunks::<4>().0, image.as_chunks::<4>().0);
+        let mut tops = Vec::new();
+        for x in 0..512 {
+            let top = (0..200).find(|&y| {
+                let (a, b) = (&clear[y * 512 + x], &pixels[y * 512 + x]);
+                (0..3).map(|c| f64::from(a[c].abs_diff(b[c]))).sum::<f64>() / 3.0 > 10.0
+            });
+            if let Some(top) = top {
+                tops.push(top as f64);
+            }
+        }
+        let mean = tops.iter().sum::<f64>() / tops.len() as f64;
+        let variance = tops.iter().map(|top| (top - mean).powi(2)).sum::<f64>() / tops.len() as f64;
+        (mean, variance.sqrt(), tops.len())
+    };
+    let (sct_mean, sct_std, sct_columns) = silhouette(&scattered);
+    let (ovc_mean, ovc_std, ovc_columns) = silhouette(&overcast);
+    eprintln!(
+        "silhouette top row: scattered mean {sct_mean:.1} std {sct_std:.1} columns {sct_columns}; overcast mean {ovc_mean:.1} std {ovc_std:.1} columns {ovc_columns}"
+    );
+    image::save_buffer(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/cloud-towers-headless.png"),
+        &scattered,
+        512,
+        256,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    assert!(
+        sct_std > 10.0,
+        "scattered layer silhouette is a flat slab: std {sct_std}"
+    );
+    assert!(
+        sct_std > ovc_std * 1.5,
+        "towers no rougher than overcast deck: {sct_std} vs {ovc_std}"
+    );
+    // The deck fills the frame top in every column; towers leave gaps.
+    assert!(
+        sct_mean > ovc_mean + 3.0,
+        "scattered layer has no gaps between towers: {sct_mean} vs {ovc_mean}"
+    );
+}
+
+#[test]
+fn halton_jitter_stays_inside_the_texel() {
+    for index in 1..=8 {
+        assert!((0.0..1.0).contains(&halton(index, 2)));
+        assert!((0.0..1.0).contains(&halton(index, 3)));
+    }
+    assert_eq!(halton(1, 2), 0.5);
+    assert_eq!(halton(2, 2), 0.25);
+}
+
+#[test]
+fn history_drops_on_teleport_weather_and_time_jumps() {
+    let uniform = sky_uniform(
+        glam::DVec3::new(0.0, 50.0, 0.0),
+        glam::DVec3::new(0.0, 50.0, 1.0),
+        [0.2, 0.85, 0.48, 50.0],
+        [[660.0, 1400.0, 0.75, 0.0], [0.0; 4], [0.0; 4]],
+    );
+    let previous = PreviousFrame {
+        view_projection: uniform.view_projection,
+        position: [0.0, 0.0, 50.0],
+        sun: [0.2, 0.85, 0.48],
+        clouds: uniform.clouds,
+        seconds: 0.0,
+    };
+    assert!(history_compatible(&previous, &uniform));
+    let mut moved = uniform;
+    moved.world[0] = 4000.0;
+    assert!(!history_compatible(&previous, &moved));
+    let mut weather = uniform;
+    weather.clouds[0][2] = 0.19;
+    assert!(!history_compatible(&previous, &weather));
+    let mut sun = uniform;
+    sun.sun = [-0.2, 0.85, -0.48, 50.0];
+    assert!(!history_compatible(&previous, &sun));
+    let mut time = uniform;
+    time.world[2] = 60.0;
+    assert!(!history_compatible(&previous, &time));
+    // The 40960 s wrap is a normal frame step, not a jump.
+    let wrapped = PreviousFrame {
+        seconds: 40959.99,
+        ..previous
+    };
+    let mut after_wrap = uniform;
+    after_wrap.world[2] = 0.01;
+    assert!(history_compatible(&wrapped, &after_wrap));
+}
+
+fn image_error(a: &[u8], b: &[u8]) -> (f64, u8, usize) {
+    let mut mean = 0.0;
+    let mut max = 0u8;
+    let mut over10 = 0usize;
+    for (a, b) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
+        let diffs = [
+            a[0].abs_diff(b[0]),
+            a[1].abs_diff(b[1]),
+            a[2].abs_diff(b[2]),
+        ];
+        mean += diffs.iter().map(|d| f64::from(*d)).sum::<f64>() / 3.0;
+        max = max.max(*diffs.iter().max().unwrap());
+        over10 += usize::from(diffs.iter().any(|d| *d > 10));
+    }
+    (mean / (a.len() / 4) as f64, max, over10)
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn temporal_cloud_accumulation_offscreen() {
+    let mut offscreen = Offscreen::new(512, 256);
+    let scene = |yaw: f64, seconds: f32| {
+        let mut uniform = sky_uniform(
+            glam::DVec3::new(0.0, 50.0, 0.0),
+            glam::DVec3::new(yaw.sin() * 1000.0, 80.0, yaw.cos() * 1000.0),
+            [0.2, 0.85, 0.48, 50.0],
+            [[660.0, 1400.0, 0.75, 0.0], [0.0; 4], [0.0; 4]],
+        );
+        uniform.world[2] = seconds;
+        uniform
+    };
+    // Static camera: jittered accumulation against the full-res march.
+    offscreen.set_divisor(1);
+    let reference = offscreen.render(&scene(0.0, 0.0));
+    offscreen.set_divisor(2);
+    let mut first = Vec::new();
+    let mut accumulated = Vec::new();
+    let mut previous = Vec::new();
+    for frame in 0..16 {
+        let image = offscreen.render_temporal(&scene(0.0, frame as f32 * 0.016));
+        if frame == 0 {
+            first = image.clone();
+        }
+        previous = std::mem::replace(&mut accumulated, image);
+    }
+    let unjittered = offscreen.render(&scene(0.0, 0.256));
+    // Jitter without accumulation is the flicker temporal removes.
+    let jittered = |frame: u32| {
+        let mut uniform = scene(0.0, frame as f32 * 0.016);
+        uniform.temporal[0] = (halton(frame % 8 + 1, 2) - 0.5) * 1.2 / 256.0;
+        uniform.temporal[1] = (halton(frame % 8 + 1, 3) - 0.5) * 1.2 / 128.0;
+        offscreen.render(&uniform)
+    };
+    let flicker_plain = image_error(&jittered(14), &jittered(15)).0;
+    let flicker_temporal = image_error(&previous, &accumulated).0;
+    eprintln!(
+        "static flicker frame to frame: jitter only {flicker_plain:.3}, temporal {flicker_temporal:.3}"
+    );
+    let (first_mean, first_max, _) = image_error(&reference, &first);
+    let (acc_mean, acc_max, acc_over10) = image_error(&reference, &accumulated);
+    let (plain_mean, _, _) = image_error(&reference, &unjittered);
+    eprintln!(
+        "static half-res vs full: first frame mean {first_mean:.3} max {first_max}; unjittered mean {plain_mean:.3}; accumulated mean {acc_mean:.3} max {acc_max} pixels over 10: {acc_over10}"
+    );
+    image::save_buffer(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/cloud-temporal-headless.png"),
+        &accumulated,
+        512,
+        256,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    // Accumulation box-filters the texel, so against a point-sampled
+    // reference it only has to stay in the same band as one plain
+    // half-res frame; what it buys is the flicker reduction above.
+    assert!(
+        acc_mean < plain_mean * 1.05,
+        "accumulated error {acc_mean} vs plain half-res {plain_mean}"
+    );
+    assert!(
+        flicker_temporal < flicker_plain * 0.35,
+        "temporal flicker {flicker_temporal} vs jitter only {flicker_plain}"
+    );
+
+    // Quarter resolution with accumulation improves on plain quarter
+    // but does not reach plain half; that gap is reported, not hidden.
+    offscreen.set_divisor(4);
+    let mut quarter_first = Vec::new();
+    let mut quarter = Vec::new();
+    for frame in 0..16 {
+        let image = offscreen.render_temporal(&scene(0.0, frame as f32 * 0.016));
+        if frame == 0 {
+            quarter_first = image.clone();
+        }
+        quarter = image;
+    }
+    let quarter_plain = offscreen.render(&scene(0.0, 0.256));
+    let (quarter_first_mean, _, _) = image_error(&reference, &quarter_first);
+    let (quarter_plain_mean, _, _) = image_error(&reference, &quarter_plain);
+    let (quarter_mean, quarter_max, _) = image_error(&reference, &quarter);
+    eprintln!(
+        "static quarter-res vs full: first frame mean {quarter_first_mean:.3}; plain mean {quarter_plain_mean:.3}; accumulated mean {quarter_mean:.3} max {quarter_max}; plain half mean {plain_mean:.3}"
+    );
+    assert!(
+        quarter_mean < quarter_plain_mean,
+        "quarter accumulated {quarter_mean} vs plain quarter {quarter_plain_mean}"
+    );
+
+    // Slow pan: reprojection should track without visible ghosting,
+    // measured against a fresh march at the final pose.
+    offscreen.set_divisor(2);
+    let mut panned = Vec::new();
+    for frame in 0..12 {
+        panned = offscreen.render_temporal(&scene(frame as f64 * 0.01, frame as f32 * 0.016));
+    }
+    let fresh = offscreen.render(&scene(0.11, 0.176));
+    let (pan_mean, pan_max, pan_over10) = image_error(&fresh, &panned);
+    eprintln!(
+        "pan ghosting vs fresh: mean {pan_mean:.3} max {pan_max} pixels over 10: {pan_over10}"
+    );
+    assert!(pan_mean < 1.5, "pan ghosting mean {pan_mean}");
+
+    // Sudden turn: most history reprojects off-screen or fails the
+    // distance check, so the frame should stay close to fresh.
+    offscreen.set_divisor(2);
+    for frame in 0..8 {
+        offscreen.render_temporal(&scene(0.0, frame as f32 * 0.016));
+    }
+    let turned = offscreen.render_temporal(&scene(0.5, 0.128));
+    let fresh_turned = offscreen.render(&scene(0.5, 0.128));
+    let (turn_mean, turn_max, turn_over10) = image_error(&fresh_turned, &turned);
+    eprintln!(
+        "sudden turn ghosting vs fresh: mean {turn_mean:.3} max {turn_max} pixels over 10: {turn_over10}"
+    );
+    assert!(turn_mean < 2.0, "sudden turn ghosting mean {turn_mean}");
+
+    // Relative software cost of the temporal blend at half resolution.
+    offscreen.set_divisor(2);
+    offscreen.render_temporal(&scene(0.0, 0.0));
+    let mut temporal_uniform = scene(0.0, 0.016);
+    offscreen.sky.prepare(&mut temporal_uniform, true);
+    let plain_uniform = scene(0.0, 0.016);
+    let mut cost = [f64::MAX; 2];
+    for _ in 0..3 {
+        cost[0] = cost[0].min(offscreen.batch_ms(&plain_uniform, 8));
+        cost[1] = cost[1].min(offscreen.batch_ms(&temporal_uniform, 8));
+    }
+    eprintln!(
+        "offscreen cost ms/frame at 512x256 (relative, software): half plain {:.2}, half temporal {:.2}, ratio {:.3}",
+        cost[0],
+        cost[1],
+        cost[1] / cost[0]
+    );
+    assert!(
+        cost[1] < cost[0] * 1.35,
+        "temporal blend too expensive: {cost:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn geometry_samples_cloud_target_offscreen() {
+    use wgpu::util::DeviceExt;
+    let mut offscreen = Offscreen::new(512, 256);
+    offscreen.set_divisor(2);
+    let device = offscreen.device.clone();
+    let device = &device;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(crate::AIRCRAFT_SHADER.into()),
+    });
+    // Explicit layouts matching the renderer, so the sky cloud bind
+    // group is compatible with the geometry pipeline.
+    let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[
+            Some(&camera_layout),
+            Some(&draw_layout),
+            Some(offscreen.sky.cloud_layout()),
+        ],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<crate::Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4],
+            })],
+        },
+        primitive: wgpu::PrimitiveState {
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let plane_camera_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &camera_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: offscreen.buffer.as_entire_binding(),
+        }],
+    });
+    let white = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+    let draw_uniform = crate::DrawUniform {
+        model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        normal: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        diffuse: [0.35, 0.45, 0.25, 1.0],
+        settings: [0.0; 4],
+        pbr: [0.0; 4],
+        normal_settings: [0.0; 4],
+    };
+    let draw_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::bytes_of(&draw_uniform),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let draw_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &draw_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: draw_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&white),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&white),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&white),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&white),
+            },
+        ],
+    });
+    // A wall of "terrain" at a fixed distance, filling the frame.
+    let plane = |distance: f32| {
+        let vertex = |x: f32, y: f32| crate::Vertex {
+            position: [x, y, distance],
+            normal: [0.0, 0.0, -1.0],
+            uv: [0.0, 0.0],
+            tangent: [0.0; 4],
+        };
+        let extent = distance * 2.0;
+        let vertices = [
+            vertex(-extent, -extent),
+            vertex(extent, -extent),
+            vertex(-extent, extent),
+            vertex(extent, extent),
+        ];
+        (
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&[0u32, 1, 2, 2, 1, 3]),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+        )
+    };
+    let render_plane = |offscreen: &mut Offscreen,
+                        uniform: &CameraUniform,
+                        distance: f32,
+                        sampled: bool|
+     -> Vec<u8> {
+        let mut uniform = *uniform;
+        if sampled {
+            offscreen.sky.prepare(&mut uniform, true);
+        } else {
+            uniform.temporal = [0.0; 4];
+        }
+        offscreen
+            .queue
+            .write_buffer(&offscreen.buffer, 0, bytemuck::bytes_of(&uniform));
+        let (vertices, indices) = plane(distance);
+        let mut encoder = offscreen.device.create_command_encoder(&Default::default());
+        offscreen
+            .sky
+            .march_clouds(&mut encoder, &offscreen.bind, true);
+        {
+            let view = offscreen.target.create_view(&Default::default());
+            let depth_view = offscreen.depth.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &offscreen.bind, &[]);
+            offscreen.sky.draw(&mut pass, true);
+            pass.set_bind_group(0, &plane_camera_bind, &[]);
+            pass.set_bind_group(2, offscreen.sky.cloud_bind(), &[]);
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(1, &draw_bind, &[]);
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..6, 0, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            offscreen.target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &offscreen.output,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(offscreen.width * 4),
+                    rows_per_image: Some(offscreen.height),
+                },
+            },
+            offscreen.target.size(),
+        );
+        offscreen.queue.submit([encoder.finish()]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        offscreen
+            .output
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        offscreen
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        receiver.recv().unwrap().unwrap();
+        let image = offscreen
+            .output
+            .slice(..)
+            .get_mapped_range()
+            .unwrap()
+            .to_vec();
+        offscreen.output.unmap();
+        image
+    };
+    let scene = |altitude: f64, pitch_m: f64, clouds: [[f32; 4]; 3]| {
+        sky_uniform(
+            glam::DVec3::new(0.0, altitude, 0.0),
+            glam::DVec3::new(0.0, altitude + pitch_m, 1000.0),
+            [0.2, 0.85, 0.48, altitude as f32],
+            clouds,
+        )
+    };
+    let broken = [[660.0, 1400.0, 0.75, 0.0], [0.0; 4], [0.0; 4]];
+    let deck = [[660.0, 650.0, 1.0, 0.0], [0.0; 4], [0.0; 4]];
+    let scenes = [
+        // Far terrain under a broken deck, cloud in front of it.
+        ("below deck far", scene(50.0, 30.0, broken), 6000.0),
+        // Ground seen from above the deck, cloud between.
+        ("above deck", scene(3000.0, -700.0, broken), 4000.0),
+        // Surface just above a deck that is mostly behind it.
+        ("peak over deck", scene(1200.0, -60.0, deck), 2000.0),
+        // Terrain inside the cloud layer, near (inline) and far.
+        ("inside cloud near", scene(1000.0, 0.0, broken), 400.0),
+        ("inside cloud far", scene(1000.0, 0.0, broken), 2500.0),
+        // Near surface still marches inline in both paths.
+        ("near inline", scene(1000.0, 0.0, broken), 150.0),
+    ];
+    for (name, uniform, distance) in &scenes {
+        offscreen.set_divisor(2);
+        let inline = render_plane(&mut offscreen, uniform, *distance, false);
+        offscreen.set_divisor(2);
+        let sampled = render_plane(&mut offscreen, uniform, *distance, true);
+        let (mean, max, over10) = image_error(&inline, &sampled);
+        let signed = luminance(&sampled) - luminance(&inline);
+        eprintln!("geometry {name} signed luminance diff {signed:.2}");
+        eprintln!(
+            "geometry {name} at {distance} m: sampled vs inline mean {mean:.3} max {max} pixels over 10: {over10}"
+        );
+        assert!(mean < 5.0, "{name} mean error {mean}");
+    }
+    // Aerial perspective: at sunset in low visibility, distant
+    // terrain toward the sun takes a warm haze tint; away from the
+    // sun it stays blue-grey. Altitude thins the same fog.
+    let fog_scene = |sun_z: f32, altitude: f64| {
+        let mut uniform = sky_uniform(
+            glam::DVec3::new(0.0, altitude, 0.0),
+            glam::DVec3::new(0.0, altitude, 1000.0),
+            [0.0, 0.04, sun_z, altitude as f32],
+            [[0.0; 4]; 3],
+        );
+        uniform.lighting[1] = 2500.0;
+        uniform
+    };
+    let warmth = |image: &[u8]| {
+        let pixels = image.as_chunks::<4>().0;
+        let (mut red, mut blue) = (0.0, 0.0);
+        for y in 100..160 {
+            for x in 200..312 {
+                red += f64::from(pixels[y * 512 + x][0]);
+                blue += f64::from(pixels[y * 512 + x][2]);
+            }
+        }
+        red / blue.max(1.0)
+    };
+    offscreen.set_divisor(2);
+    let fog_toward = render_plane(&mut offscreen, &fog_scene(1.0, 50.0), 4000.0, false);
+    let fog_away = render_plane(&mut offscreen, &fog_scene(-1.0, 50.0), 4000.0, false);
+    let fog_high = render_plane(&mut offscreen, &fog_scene(1.0, 6000.0), 4000.0, false);
+    eprintln!(
+        "terrain fog red/blue: toward sun {:.2}, away {:.2}; luminance low {:.1} high {:.1}",
+        warmth(&fog_toward),
+        warmth(&fog_away),
+        luminance(&fog_toward),
+        luminance(&fog_high)
+    );
+    assert!(
+        warmth(&fog_toward) > warmth(&fog_away) * 1.25,
+        "fog not warm toward sun: {} vs {}",
+        warmth(&fog_toward),
+        warmth(&fog_away)
+    );
+    // Relative software cost, above-deck scene: inline march per
+    // geometry pixel against sampling the marched target. Readback
+    // overhead is common to both.
+    let mut cost = [f64::MAX; 2];
+    for _ in 0..3 {
+        for (slot, sampled) in [(0, false), (1, true)] {
+            offscreen.set_divisor(2);
+            let start = std::time::Instant::now();
+            for _ in 0..4 {
+                render_plane(&mut offscreen, &scenes[1].1, scenes[1].2, sampled);
+            }
+            cost[slot] = cost[slot].min(start.elapsed().as_secs_f64() * 250.0);
+        }
+    }
+    eprintln!(
+        "offscreen cost ms/frame at 512x256 (relative, software): geometry inline {:.2}, geometry sampled {:.2}, ratio {:.3}",
+        cost[0],
+        cost[1],
+        cost[1] / cost[0]
+    );
+    assert!(
+        cost[1] < cost[0] * 0.7,
+        "sampled geometry not cheaper: {cost:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn atmosphere_sun_moon_stars_and_horizon_offscreen() {
+    let offscreen = Offscreen::new(512, 256);
+    let clear = [[0.0; 4]; 3];
+    // Noon, looking at the sun: the disc is 0.53 degrees across, a
+    // few pixels at this size, not the old three-times-too-wide one.
+    let noon = offscreen.render(&sky_uniform(
+        glam::DVec3::new(0.0, 50.0, 0.0),
+        glam::DVec3::new(0.0, 900.0, 480.0),
+        [0.0, 0.85, 0.48, 50.0],
+        clear,
+    ));
+    let disc_pixels = noon
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 245 && p[1] > 245 && p[2] > 240)
+        .count();
+    eprintln!("sun disc saturated pixels: {disc_pixels}");
+    assert!(
+        (1..40).contains(&disc_pixels),
+        "sun disc size wrong: {disc_pixels} saturated pixels"
+    );
+    // Sunset toward the sun is warm; away from it is not.
+    let sunset = |sun_z: f32| {
+        offscreen.render(&sky_uniform(
+            glam::DVec3::new(0.0, 50.0, 0.0),
+            glam::DVec3::new(0.0, 50.0, 1000.0),
+            [0.0, 0.03, sun_z, 50.0],
+            clear,
+        ))
+    };
+    let warmth = |image: &[u8]| {
+        let pixels = image.as_chunks::<4>().0;
+        let (mut red, mut blue) = (0.0, 0.0);
+        for y in 55..95 {
+            for x in 200..312 {
+                red += f64::from(pixels[y * 512 + x][0]);
+                blue += f64::from(pixels[y * 512 + x][2]);
+            }
+        }
+        red / blue.max(1.0)
+    };
+    let (toward, away) = (warmth(&sunset(1.0)), warmth(&sunset(-1.0)));
+    eprintln!("sunset red/blue ratio: toward {toward:.2}, away {away:.2}");
+    assert!(toward > away * 1.1, "sunset not warm toward sun");
+    // Night: full moon disc and stars; neither at noon away from sun.
+    let mut night_uniform = sky_uniform(
+        glam::DVec3::new(0.0, 50.0, 0.0),
+        glam::DVec3::new(0.0, 650.0, 800.0),
+        [0.0, -0.3, -0.95, 50.0],
+        clear,
+    );
+    night_uniform.moon = [0.0, 0.6, 0.8, 1.0];
+    let night = offscreen.render(&night_uniform);
+    let moon_pixels = night
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 150 && p[1] > 150 && p[2] > 150)
+        .count();
+    let star_pixels = night
+        .as_chunks::<4>()
+        .0
+        .chunks(512)
+        .take(128)
+        .flatten()
+        .filter(|p| p[0] > 70 && p[1] > 70 && p[2] > 70)
+        .count();
+    eprintln!("night moon pixels {moon_pixels}, bright upper pixels {star_pixels}");
+    assert!(moon_pixels >= 1, "full moon disc missing");
+    assert!(star_pixels > moon_pixels + 10, "stars missing at night");
+    image::save_buffer(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/atmosphere-night-headless.png"),
+        &night,
+        512,
+        256,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    // Horizon dip at 10 km: the bright-to-dark transition in the
+    // centre column sits below the frame centre (geometric dip is
+    // about 3.2 degrees, roughly 14 rows here).
+    let high = offscreen.render(&sky_uniform(
+        glam::DVec3::new(0.0, 10000.0, 0.0),
+        glam::DVec3::new(0.0, 10000.0, 1000.0),
+        [0.2, 0.85, 0.48, 10000.0],
+        clear,
+    ));
+    let pixels = high.as_chunks::<4>().0;
+    let column_lum = |y: usize| {
+        let p = &pixels[y * 512 + 256];
+        (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0
+    };
+    let reference = column_lum(90);
+    let horizon_row = (100..200)
+        .max_by(|&a, &b| column_lum(a).total_cmp(&column_lum(b)))
+        .unwrap_or(0);
+    eprintln!(
+        "horizon transition row at 10 km: {horizon_row} (centre 128, reference lum {reference:.0})"
+    );
+    assert!(
+        (130..155).contains(&horizon_row),
+        "horizon dip wrong at altitude: row {horizon_row}"
+    );
+    assert!(
+        column_lum(250) < column_lum(horizon_row) * 0.6,
+        "earth below horizon not darker than limb: {} vs {}",
+        column_lum(250),
+        column_lum(horizon_row)
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn precipitation_day_night_and_windshield_offscreen() {
+    let offscreen = Offscreen::new(512, 256);
+    let scene = |sun: [f32; 4], rain: f32, cockpit: f32| {
+        let mut uniform = sky_uniform(
+            glam::DVec3::new(0.0, 50.0, 0.0),
+            glam::DVec3::new(0.0, 50.0, 1000.0),
+            sun,
+            [[660.0, 1400.0, 0.75, 0.0], [0.0; 4], [0.0; 4]],
+        );
+        uniform.lighting[2] = rain;
+        uniform.world[2] = 3.7;
+        uniform.world[3] = cockpit;
+        uniform
+    };
+    let changed = |a: &[u8], b: &[u8]| {
+        a.as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a[..3].iter().zip(&b[..3]).any(|(a, b)| a.abs_diff(*b) > 8))
+            .count()
+    };
+    let day_clear = offscreen.render(&scene([0.2, 0.85, 0.48, 50.0], 0.0, 0.0));
+    let day_rain = offscreen.render(&scene([0.2, 0.85, 0.48, 50.0], 1.0, 0.0));
+    let night_clear = offscreen.render(&scene([0.0, -0.3, -0.95, 50.0], 0.0, 0.0));
+    let night_rain = offscreen.render(&scene([0.0, -0.3, -0.95, 50.0], 1.0, 0.0));
+    let cockpit_rain = offscreen.render(&scene([0.2, 0.85, 0.48, 50.0], 1.0, 1.0));
+    let day_changed = changed(&day_clear, &day_rain);
+    let night_changed = changed(&night_clear, &night_rain);
+    let cockpit_changed = changed(&day_clear, &cockpit_rain);
+    let day_brightening = luminance(&day_rain) - luminance(&day_clear);
+    let night_brightening = luminance(&night_rain) - luminance(&night_clear);
+    eprintln!(
+        "rain changed pixels: day {day_changed}, night {night_changed}, cockpit {cockpit_changed}; brightening day {day_brightening:.2} night {night_brightening:.2}"
+    );
+    image::save_buffer(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/rain-day-headless.png"),
+        &day_rain,
+        512,
+        256,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    assert!(day_changed > 500, "day rain barely visible: {day_changed}");
+    assert!(
+        night_brightening < day_brightening * 0.5,
+        "night rain glows: {night_brightening} vs day {day_brightening}"
+    );
+    assert!(
+        cockpit_changed > 100 && cockpit_changed < day_changed,
+        "windshield drops wrong density: {cockpit_changed} vs exterior {day_changed}"
+    );
 }

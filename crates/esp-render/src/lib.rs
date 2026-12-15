@@ -10,6 +10,7 @@ use winit::window::Window;
 pub mod camera;
 mod draw;
 mod effects;
+mod grass;
 mod ground;
 mod material;
 mod overlay;
@@ -112,6 +113,7 @@ pub struct Renderer {
     placement_statics: Vec<Draw>,
     placement_dynamics: Vec<placements::Dynamic>,
     effects: Option<effects::Effects>,
+    grass: grass::Grass,
     pub centre: Vec3,
     pub radius: f32,
     pub aircraft_origin: DVec3,
@@ -428,9 +430,37 @@ impl Renderer {
                 },
             ],
         });
+        let sky = sky::Sky::new(
+            &device,
+            &camera_layout,
+            config.format,
+            sample_count,
+            cloud_divisor,
+            config.width,
+            config.height,
+        );
+        eprintln!(
+            "clouds: {}",
+            match cloud_divisor {
+                1 => "full resolution",
+                4 => "quarter resolution",
+                _ => "half resolution",
+            }
+        );
+        let grass = grass::Grass::new(
+            &device,
+            &camera_layout,
+            config.format,
+            sample_count,
+            runways,
+        );
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[Some(&camera_layout), Some(&draw_layout)],
+            bind_group_layouts: &[
+                Some(&camera_layout),
+                Some(&draw_layout),
+                Some(sky.cloud_layout()),
+            ],
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -468,23 +498,6 @@ impl Renderer {
         };
         let mut pipelines = vec![pipeline(ground_key)?];
         let mut pipeline_indices = HashMap::from([(ground_key, 0)]);
-        let sky = sky::Sky::new(
-            &device,
-            &camera_layout,
-            config.format,
-            sample_count,
-            cloud_divisor,
-            config.width,
-            config.height,
-        );
-        eprintln!(
-            "clouds: {}",
-            match cloud_divisor {
-                1 => "full resolution",
-                4 => "quarter resolution",
-                _ => "half resolution",
-            }
-        );
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera"),
             contents: bytemuck::bytes_of(&sky::CameraUniform {
@@ -494,6 +507,10 @@ impl Renderer {
                 lighting: [0.0; 4],
                 clouds: [[0.0; 4]; 3],
                 world: [0.0; 4],
+                previous_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                previous_world: [0.0; 4],
+                temporal: [0.0; 4],
+                moon: [0.0; 4],
                 spotlights: [[[0.0; 4]; 4]; 8],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -1081,6 +1098,7 @@ impl Renderer {
             placement_statics,
             placement_dynamics,
             effects: None,
+            grass,
             centre,
             radius,
             aircraft_origin,
@@ -1194,6 +1212,12 @@ impl Renderer {
                 weather.simulation_seconds,
             );
         }
+        let has_clouds = weather
+            .clouds
+            .iter()
+            .flatten()
+            .any(|layer| layer.coverage > 0.0);
+        self.sky.prepare(&mut camera_uniform, has_clouds);
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera_uniform));
         if let Some(effects) = &mut self.effects {
@@ -1253,11 +1277,6 @@ impl Renderer {
         });
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let has_clouds = weather
-            .clouds
-            .iter()
-            .flatten()
-            .any(|layer| layer.coverage > 0.0);
         self.sky
             .march_clouds(&mut encoder, &self.camera_bind, has_clouds);
         {
@@ -1291,6 +1310,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.camera_bind, &[]);
             self.sky.draw(&mut pass, has_clouds);
+            pass.set_bind_group(2, self.sky.cloud_bind(), &[]);
             let draw_one = |pass: &mut wgpu::RenderPass<'_>, draw: &Draw| {
                 pass.set_pipeline(&self.pipelines[draw.pipeline]);
                 pass.set_bind_group(1, &draw.bind, &[]);
@@ -1314,6 +1334,7 @@ impl Renderer {
             for draw in &self.placement_statics {
                 draw_one(&mut pass, draw);
             }
+            self.grass.draw(&self.queue, &mut pass, camera.position);
             for draw in draws.iter().filter(|d| d.visible && !d.blended) {
                 draw_one(&mut pass, draw);
             }

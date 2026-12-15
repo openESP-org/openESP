@@ -12,6 +12,10 @@ pub(super) struct CameraUniform {
     pub lighting: [f32; 4],
     pub clouds: [[f32; 4]; 3],
     pub world: [f32; 4],
+    pub previous_view_projection: [[f32; 4]; 4],
+    pub previous_world: [f32; 4],
+    pub temporal: [f32; 4],
+    pub moon: [f32; 4],
     pub spotlights: [[[f32; 4]; 4]; 8],
 }
 
@@ -32,6 +36,21 @@ pub struct Weather {
     pub simulation_seconds: f64,
     /// Wind the air moves with, east and north metres per second.
     pub wind: [f64; 2],
+    /// Moon direction (east, up, north) and illuminated fraction.
+    pub moon: [f32; 4],
+}
+
+/// Vertical extent for a reported layer. METAR gives only the base:
+/// scattered and broken low layers are usually cumulus with real
+/// towers, overcast is a deck, and high layers are cirrus, so only
+/// the first group gets a thick slab for the tower field to fill.
+fn layer_thickness(base_msl: f64, coverage: f64) -> f32 {
+    if base_msl > 5500.0 {
+        return 600.0;
+    }
+    let towering = ((0.98 - coverage) / 0.18).clamp(0.0, 1.0);
+    let towering = towering * towering * (3.0 - 2.0 * towering);
+    (650.0 + 750.0 * towering) as f32
 }
 
 pub(super) fn uniform(
@@ -67,7 +86,7 @@ pub(super) fn uniform(
                 .map_or([0.0; 4], |layer| {
                     [
                         layer.base_msl as f32,
-                        600.0,
+                        layer_thickness(layer.base_msl, layer.coverage.clamp(0.0, 1.0)),
                         layer.coverage.clamp(0.0, 1.0) as f32,
                         0.0,
                     ]
@@ -79,22 +98,96 @@ pub(super) fn uniform(
             weather.simulation_seconds.rem_euclid(40960.0) as f32,
             f32::from(cockpit),
         ],
+        previous_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        previous_world: [0.0; 4],
+        temporal: [0.0; 4],
+        moon: weather.moon,
         spotlights: [[[0.0; 4]; 4]; 8],
     }
 }
 
+struct CloudTarget {
+    colour: wgpu::TextureView,
+    distance: wgpu::TextureView,
+    bind: wgpu::BindGroup,
+}
+
+/// What the previous marched frame looked like, for temporal
+/// reprojection and for deciding when history no longer applies.
+#[derive(Clone, Copy)]
+struct PreviousFrame {
+    view_projection: [[f32; 4]; 4],
+    // Cloud-space camera position: world x, world z, altitude.
+    position: [f32; 3],
+    sun: [f32; 3],
+    clouds: [[f32; 4]; 3],
+    seconds: f32,
+}
+
+fn history_compatible(previous: &PreviousFrame, uniform: &CameraUniform) -> bool {
+    let moved = (uniform.world[0] - previous.position[0]).powi(2)
+        + (uniform.world[1] - previous.position[1]).powi(2)
+        + (uniform.sun[3] - previous.position[2]).powi(2);
+    if moved > 3000.0_f32.powi(2) {
+        return false;
+    }
+    let sun_dot = (uniform.sun[0] * previous.sun[0]
+        + uniform.sun[1] * previous.sun[1]
+        + uniform.sun[2] * previous.sun[2])
+        / (uniform.sun[..3].iter().map(|c| c * c).sum::<f32>().sqrt()
+            * previous.sun.iter().map(|c| c * c).sum::<f32>().sqrt());
+    if sun_dot < 0.998 || sun_dot.is_nan() {
+        return false;
+    }
+    // Layer changes are discrete weather updates, not motion.
+    for (layer, before) in uniform.clouds.iter().zip(&previous.clouds) {
+        if (layer[0] - before[0]).abs() > 60.0
+            || (layer[1] - before[1]).abs() > 60.0
+            || (layer[2] - before[2]).abs() > 0.08
+        {
+            return false;
+        }
+    }
+    // Simulation time wraps at 40960 s in the uniform.
+    let mut elapsed = uniform.world[2] - previous.seconds;
+    if elapsed < -20480.0 {
+        elapsed += 40960.0;
+    }
+    (0.0..=2.0).contains(&elapsed)
+}
+
+fn halton(mut index: u32, base: u32) -> f32 {
+    let mut result = 0.0;
+    let mut fraction = 1.0;
+    while index > 0 {
+        fraction /= base as f32;
+        result += fraction * (index % base) as f32;
+        index /= base;
+    }
+    result
+}
+
 /// Sky background: atmosphere at full resolution, clouds either marched
-/// inline (divisor 1) or into a reduced-resolution target that the
-/// composite entry point upsamples. The sky is drawn first and scene
-/// geometry overwrites it, so no scene depth is involved either way.
+/// inline (divisor 1) or into reduced-resolution targets that the
+/// composite entry point upsamples. The two targets ping-pong so each
+/// march can reproject and blend the previous frame (temporal
+/// accumulation over a per-frame sub-texel jitter). The sky is drawn
+/// first and scene geometry overwrites it, so no scene depth is
+/// involved either way.
 pub(super) struct Sky {
     direct: RenderPipeline,
     march: RenderPipeline,
     composite: RenderPipeline,
     cloud_layout: wgpu::BindGroupLayout,
     divisor: u32,
-    // Colour, distance and their bind group; absent at full resolution.
-    clouds: Option<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
+    // Ping-pong colour/distance targets; absent at full resolution.
+    clouds: Option<[CloudTarget; 2]>,
+    current: usize,
+    cloud_size: (u32, u32),
+    previous: Option<PreviousFrame>,
+    frame: u32,
+    // 1x1 stand-in so geometry pipelines can always bind group 2.
+    dummy_bind: wgpu::BindGroup,
 }
 
 impl Sky {
@@ -174,7 +267,7 @@ impl Sky {
         let composite = scene_pipeline("sky composite", "fs_composite", &composite_layout);
         let march = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("cloud march"),
-            layout: Some(&direct_layout),
+            layout: Some(&composite_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
@@ -204,6 +297,40 @@ impl Sky {
             multiview_mask: None,
             cache: None,
         });
+        let dummy = |label, format| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let dummy_colour = dummy("cloud dummy colour", TextureFormat::Rgba16Float);
+        let dummy_distance = dummy("cloud dummy distance", TextureFormat::R16Float);
+        let dummy_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cloud dummy"),
+            layout: &cloud_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&dummy_colour),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&dummy_distance),
+                },
+            ],
+        });
         let mut sky = Self {
             direct,
             march,
@@ -214,9 +341,18 @@ impl Sky {
                 _ => 2,
             },
             clouds: None,
+            current: 0,
+            cloud_size: (1, 1),
+            previous: None,
+            frame: 0,
+            dummy_bind,
         };
         sky.resize(device, width, height);
         sky
+    }
+
+    pub(super) fn cloud_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.cloud_layout
     }
 
     pub(super) fn camera_layout(&self) -> wgpu::BindGroupLayout {
@@ -224,6 +360,9 @@ impl Sky {
     }
 
     pub(super) fn resize(&mut self, device: &Device, width: u32, height: u32) {
+        self.previous = None;
+        self.frame = 0;
+        self.current = 0;
         if self.divisor == 1 {
             self.clouds = None;
             return;
@@ -248,23 +387,84 @@ impl Sky {
                 })
                 .create_view(&Default::default())
         };
-        let colour = target("cloud colour", TextureFormat::Rgba16Float);
-        let distance = target("cloud distance", TextureFormat::R16Float);
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("clouds"),
-            layout: &self.cloud_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&colour),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&distance),
-                },
-            ],
+        self.cloud_size = (size.width, size.height);
+        let make_target = || {
+            let colour = target("cloud colour", TextureFormat::Rgba16Float);
+            let distance = target("cloud distance", TextureFormat::R16Float);
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("clouds"),
+                layout: &self.cloud_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&colour),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&distance),
+                    },
+                ],
+            });
+            CloudTarget {
+                colour,
+                distance,
+                bind,
+            }
+        };
+        self.clouds = Some([make_target(), make_target()]);
+    }
+
+    /// Fill the temporal fields of this frame's uniform and advance
+    /// the ping-pong. Call once per rendered frame, before uploading
+    /// the uniform. History is dropped whenever reprojection would
+    /// smear rather than accumulate: teleports, weather changes,
+    /// sun jumps, clear frames and resizes.
+    pub(super) fn prepare(&mut self, uniform: &mut CameraUniform, has_clouds: bool) {
+        uniform.previous_view_projection = glam::Mat4::IDENTITY.to_cols_array_2d();
+        uniform.previous_world = [0.0; 4];
+        uniform.temporal = [0.0; 4];
+        if self.divisor == 1 || !has_clouds || self.clouds.is_none() {
+            self.previous = None;
+            return;
+        }
+        uniform.temporal[3] = self.divisor as f32;
+        // Sub-texel Halton jitter, plus/minus 0.3 texel: wider
+        // measured worse against the full-resolution march, narrower
+        // barely supersamples. Accumulation turns it into edge
+        // supersampling instead of shimmer.
+        let index = self.frame % 8 + 1;
+        uniform.temporal[0] = (halton(index, 2) - 0.5) * 1.2 / self.cloud_size.0 as f32;
+        uniform.temporal[1] = (halton(index, 3) - 0.5) * 1.2 / self.cloud_size.1 as f32;
+        if let Some(previous) = &self.previous {
+            self.current = 1 - self.current;
+            if history_compatible(previous, uniform) {
+                uniform.previous_view_projection = previous.view_projection;
+                uniform.previous_world = [
+                    previous.position[0],
+                    previous.position[1],
+                    previous.position[2],
+                    0.0,
+                ];
+                uniform.temporal[2] = 0.85;
+            }
+        }
+        self.previous = Some(PreviousFrame {
+            view_projection: uniform.view_projection,
+            position: [uniform.world[0], uniform.world[1], uniform.sun[3]],
+            sun: [uniform.sun[0], uniform.sun[1], uniform.sun[2]],
+            clouds: uniform.clouds,
+            seconds: uniform.world[2],
         });
-        self.clouds = Some((colour, distance, bind));
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    /// Bind group for the cloud target marched this frame, for
+    /// geometry sampling; a dummy when clouds march inline.
+    pub(super) fn cloud_bind(&self) -> &wgpu::BindGroup {
+        match &self.clouds {
+            Some(targets) => &targets[self.current].bind,
+            None => &self.dummy_bind,
+        }
     }
 
     /// March the reduced cloud target, if this frame has clouds to march.
@@ -276,12 +476,14 @@ impl Sky {
         camera_bind: &wgpu::BindGroup,
         has_clouds: bool,
     ) {
-        let Some((colour, distance, _)) = &self.clouds else {
+        let Some(targets) = &self.clouds else {
             return;
         };
         if !has_clouds {
             return;
         }
+        let target = &targets[self.current];
+        let history = &targets[1 - self.current];
         fn attachment<'a>(
             view: &'a wgpu::TextureView,
         ) -> Option<wgpu::RenderPassColorAttachment<'a>> {
@@ -297,7 +499,7 @@ impl Sky {
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("cloud march"),
-            color_attachments: &[attachment(colour), attachment(distance)],
+            color_attachments: &[attachment(&target.colour), attachment(&target.distance)],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -305,15 +507,16 @@ impl Sky {
         });
         pass.set_pipeline(&self.march);
         pass.set_bind_group(0, camera_bind, &[]);
+        pass.set_bind_group(1, &history.bind, &[]);
         pass.draw(0..3, 0..1);
     }
 
     /// Draw the sky into the scene pass. The caller has bound group 0.
     pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, has_clouds: bool) {
         match (&self.clouds, has_clouds) {
-            (Some((_, _, bind)), true) => {
+            (Some(targets), true) => {
                 pass.set_pipeline(&self.composite);
-                pass.set_bind_group(1, bind, &[]);
+                pass.set_bind_group(1, &targets[self.current].bind, &[]);
             }
             _ => pass.set_pipeline(&self.direct),
         }

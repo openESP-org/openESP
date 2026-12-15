@@ -422,6 +422,10 @@ mod tests {
                 lighting: [f32::from(panel_on), visibility, 0.0, 0.0],
                 clouds: [[0.0; 4]; 3],
                 world: [0.0; 4],
+                previous_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                previous_world: [0.0; 4],
+                temporal: [0.0; 4],
+                moon: [0.0; 4],
                 spotlights: [[[0.0; 4]; 4]; 8],
             };
             if let Some(mode) = &cloud_test {
@@ -800,6 +804,41 @@ mod tests {
                 });
                 pass.set_pipeline(&pipeline);
                 pass.set_bind_group(0, &camera_bind, &[]);
+                let cloud_dummy = |format| {
+                    device
+                        .create_texture(&wgpu::TextureDescriptor {
+                            label: None,
+                            size: wgpu::Extent3d {
+                                width: 1,
+                                height: 1,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        })
+                        .create_view(&Default::default())
+                };
+                let cloud_colour = cloud_dummy(wgpu::TextureFormat::Rgba16Float);
+                let cloud_distance = cloud_dummy(wgpu::TextureFormat::R16Float);
+                let cloud_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &pipeline.get_bind_group_layout(2),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&cloud_colour),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&cloud_distance),
+                        },
+                    ],
+                });
+                pass.set_bind_group(2, &cloud_bind, &[]);
                 for draw in &draws {
                     pass.set_bind_group(1, &draw.bind, &[]);
                     pass.set_vertex_buffer(0, draw.vertices.slice(..));

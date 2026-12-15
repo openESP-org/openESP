@@ -48,6 +48,7 @@ pub(super) fn render_state(
                 .map(|wind| [wind.y, wind.x])
                 .unwrap_or([0.0; 2])
         },
+        moon: [0.0; 4],
     }
 }
 

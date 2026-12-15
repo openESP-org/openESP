@@ -5,6 +5,10 @@ struct Camera {
     lighting: vec4<f32>,
     clouds: array<vec4<f32>, 3>,
     world: vec4<f32>,
+    previous_view_projection: mat4x4<f32>,
+    previous_world: vec4<f32>,
+    temporal: vec4<f32>,
+    moon: vec4<f32>,
     spotlights: array<mat4x4<f32>, 8>,
 }
 struct Sprite {

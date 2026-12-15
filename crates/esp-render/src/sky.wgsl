@@ -5,12 +5,18 @@ struct Camera {
     lighting: vec4<f32>,
     clouds: array<vec4<f32>, 3>,
     world: vec4<f32>,
+    previous_view_projection: mat4x4<f32>,
+    previous_world: vec4<f32>,
+    temporal: vec4<f32>,
+    moon: vec4<f32>,
     spotlights: array<mat4x4<f32>, 8>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 // Reduced-resolution cloud colour (premultiplied) and mean cloud
-// distance as a fraction of the 40 km march range. Only the composite
-// entry point reads these; the direct and march entry points do not.
+// distance as a fraction of the 40 km march range. The composite
+// entry point reads the target marched this frame; the march entry
+// point reads the previous frame's target as temporal history. The
+// direct entry point reads neither.
 @group(1) @binding(0) var cloud_colour: texture_2d<f32>;
 @group(1) @binding(1) var cloud_distance: texture_2d<f32>;
 
@@ -43,8 +49,10 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let distance = max(-b + sqrt(max(b*b - dot(origin, origin) + atmosphere*atmosphere, 0.0)), 0.0);
     let ground_disc = b*b - dot(origin, origin) + earth*earth;
     var limit = distance;
+    var ground_distance = 0.0;
     if ground_disc >= 0.0 && -b - sqrt(ground_disc) > 0.0 {
-        limit = min(limit, -b - sqrt(ground_disc));
+        ground_distance = -b - sqrt(ground_disc);
+        limit = min(limit, ground_distance);
     }
     let beta_r = vec3(5.8e-6, 13.5e-6, 33.1e-6);
     let beta_m = vec3(4e-6);
@@ -80,17 +88,59 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let g = 0.76;
     let mie_phase = 3.0 / (8.0 * 3.14159265) * (1.0 - g*g) * (1.0 + mu*mu)
         / ((2.0 + g*g) * pow(max(1.0 + g*g - 2.0*g*mu, 0.001), 1.5));
-    let radiance = 20.0 * (scatter_r * beta_r * rayleigh_phase + scatter_m * beta_m * mie_phase);
-    let sun_disc = smoothstep(0.99990, 0.99996, mu) * smoothstep(-0.02, 0.01, sun.y);
-    return vec3(1.0) - exp(-radiance - vec3(sun_disc * 6.0));
+    var radiance = 20.0 * (scatter_r * beta_r * rayleigh_phase + scatter_m * beta_m * mie_phase);
+    // Sun disc at its true angular radius (0.265 degrees) with a
+    // limb-darkened profile, plus a glare halo that the Mie term
+    // alone is too weak to suggest. Both fade as the sun sets and
+    // the air mass grows.
+    let sun_visible = smoothstep(-0.02, 0.01, sun.y);
+    let limb = sqrt(clamp(1.0 - (1.0 - mu) / 0.0000107, 0.0, 1.0));
+    let sun_disc = smoothstep(0.999984, 0.999992, mu) * (0.45 + 0.55 * limb);
+    let air_mass = 1.0 / max(sun.y + 0.08, 0.08);
+    let glare = (pow(max(mu, 0.0), 350.0) * 0.55 + pow(max(mu, 0.0), 24.0) * 0.045)
+        * exp(-0.12 * air_mass) * (1.0 + 2.0 * exp(-max(sun.y, 0.0) * 8.0));
+    radiance += (vec3(sun_disc * 6.0) + glare * vec3(1.0, 0.58, 0.32)) * sun_visible;
+    // Night sky: hashed star points and the moon disc, both faded
+    // out by twilight. The moon brightness follows its illuminated
+    // fraction; the terminator shape is not resolved at this size.
+    let night = 1.0 - smoothstep(-0.12, 0.02, sun.y);
+    if night > 0.001 {
+        let cell = floor(ray * 220.0);
+        let star_hash = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+        let star = smoothstep(0.9975, 0.9995, star_hash)
+            * smoothstep(0.45, 0.05, length(fract(ray * 220.0) - 0.5));
+        radiance += vec3(star * 0.55) * night * smoothstep(-0.05, 0.25, ray.y);
+        if camera.moon.w > 0.001 {
+            let moon_mu = dot(ray, normalize(camera.moon.xyz));
+            let moon_disc = smoothstep(0.999984, 0.999992, moon_mu)
+                * smoothstep(-0.02, 0.01, camera.moon.y);
+            let moon_glare = pow(max(moon_mu, 0.0), 600.0) * 0.10;
+            radiance += vec3(moon_disc * (0.12 + 1.5 * camera.moon.w) + moon_glare * camera.moon.w)
+                * night;
+        }
+    }
+    var colour = vec3(1.0) - exp(-radiance);
+    if ground_distance > 0.0 {
+        // Earth surface under the haze, where no terrain geometry
+        // covers the ray: dark sea/land average, fading into the
+        // path radiance with distance so the limb stays a horizon
+        // line instead of a hard edge.
+        let daylight = smoothstep(-0.105, 0.087, sun.y);
+        let earth_colour = mix(
+            vec3(0.008, 0.012, 0.022),
+            vec3(0.075, 0.13, 0.17),
+            daylight,
+        );
+        colour = mix(colour, earth_colour, exp(-ground_distance / 90000.0) * 0.85);
+    }
+    return colour;
 }
 
 fn finish(color_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>, screen: vec2<f32>) -> vec4<f32> {
     var color = color_in;
     if camera.lighting.y > 0.0 {
-        let daylight = smoothstep(-0.105, 0.087, sun.y);
         let haze = (1.0 - exp(-5000.0 / max(camera.lighting.y, 1.0))) * exp(-max(ray.y, 0.0) * 6.0);
-        color = mix(color, mix(vec3(0.015, 0.02, 0.03), vec3(0.57, 0.64, 0.70), daylight), haze);
+        color = mix(color, haze_colour(ray), haze);
     }
     return vec4(precipitation(color, screen), 1.0);
 }
@@ -113,10 +163,26 @@ struct CloudOutput {
     @location(1) distance: f32,
 }
 
+fn stored_clouds(uv: vec2<f32>) -> StoredCloud {
+    // Nearest texel, not bilinear: bilinear history resampling blurs
+    // a little more every frame it accumulates, which measured worse
+    // than the jitter it was meant to average. The bilateral
+    // upsample in the composite smooths the result for display.
+    let dims = vec2<f32>(textureDimensions(cloud_colour));
+    let coord = clamp(vec2<i32>(uv * dims), vec2(0), vec2<i32>(dims) - 1);
+    return StoredCloud(
+        textureLoad(cloud_colour, coord, 0),
+        textureLoad(cloud_distance, coord, 0).r,
+    );
+}
+
 // Reduced-resolution march. Layers composite back to front into one
 // premultiplied colour, so the full-resolution sky only blends once.
+// The ray is jittered within the cloud texel each frame and the
+// result blends with the reprojected previous frame, which turns
+// the jitter into temporal supersampling.
 @fragment fn fs_clouds(input: Output) -> CloudOutput {
-    let ray = view_ray(input.ndc);
+    let ray = view_ray(input.ndc + camera.temporal.xy);
     let sun = normalize(camera.sun.xyz);
     var colour = vec3(0.0);
     var alpha = 0.0;
@@ -129,45 +195,68 @@ struct CloudOutput {
             + cloud.colour.a * cloud.distance;
         alpha = alpha * (1.0 - cloud.colour.a) + cloud.colour.a;
     }
-    var out: CloudOutput;
-    out.colour = vec4(colour, alpha);
+    var result = vec4(colour, alpha);
     // Empty sky reports the far plane so edge taps read as background.
-    out.distance = select(1.0, weighted_distance / max(alpha, 0.001) / 40000.0, alpha > 0.001);
-    return out;
-}
-
-// Bilateral upsample: bilinear weights cut by cloud-distance
-// disagreement with the nearest tap, so a near cloud edge does not
-// bleed over sky (or a far deck) while smooth regions stay bilinear.
-fn upsampled_clouds(uv: vec2<f32>) -> vec4<f32> {
-    let dims = vec2<f32>(textureDimensions(cloud_colour));
-    let texel = uv * dims - 0.5;
-    let base = floor(texel);
-    let frac = texel - base;
-    let nearest = clamp(vec2<i32>(round(texel)), vec2(0), vec2<i32>(dims) - 1);
-    let reference = textureLoad(cloud_distance, nearest, 0).r;
-    var sum = vec4(0.0);
-    var weight_sum = 0.0;
-    for (var y = 0; y < 2; y += 1) {
-        for (var x = 0; x < 2; x += 1) {
-            let offset = vec2(f32(x), f32(y));
-            let coord = clamp(vec2<i32>(base + offset), vec2(0), vec2<i32>(dims) - 1);
-            let spatial = (1.0 - abs(frac.x - offset.x)) * (1.0 - abs(frac.y - offset.y));
-            let distance = textureLoad(cloud_distance, coord, 0).r;
-            let scale = 0.15 * reference + 0.005;
-            let range = exp(-pow((distance - reference) / scale, 2.0));
-            let weight = spatial * range;
-            sum += weight * textureLoad(cloud_colour, coord, 0);
-            weight_sum += weight;
+    let fresh_distance = select(
+        40000.0,
+        weighted_distance / max(alpha, 0.001),
+        alpha > 0.001,
+    );
+    if camera.temporal.z > 0.0 {
+        // Reproject the fresh cloud point into the previous frame.
+        // The view-projection matrices are camera-relative, so the
+        // point is built in cloud space and offset by where the
+        // camera was then.
+        let point = vec3(
+            camera.world.x + ray.x * fresh_distance,
+            camera.sun.w + ray.y * fresh_distance,
+            camera.world.y + ray.z * fresh_distance,
+        );
+        let previous_origin = vec3(
+            camera.previous_world.x,
+            camera.previous_world.z,
+            camera.previous_world.y,
+        );
+        let relative = point - previous_origin;
+        let clip = camera.previous_view_projection * vec4(relative, 1.0);
+        if clip.w > 0.0 {
+            let ndc = clip.xy / clip.w;
+            let uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            if all(uv >= vec2(0.0)) && all(uv <= vec2(1.0)) {
+                let history = stored_clouds(uv);
+                // History only counts where its cloud distance agrees
+                // with where this frame's cloud point was: that is
+                // what rejects disoccluded sky and moved cloud edges
+                // instead of ghosting them.
+                let expected = length(relative);
+                let tolerance = max(0.60 * expected, 800.0);
+                let agreement = exp(-pow(
+                    (history.distance * 40000.0 - expected) / tolerance,
+                    2.0,
+                ));
+                // Clamp history near the fresh value so a stale bright
+                // or dark texel cannot persist at full strength.
+                let clamped = clamp(
+                    history.colour,
+                    result - vec4(0.50, 0.50, 0.50, 0.45),
+                    result + vec4(0.50, 0.50, 0.50, 0.45),
+                );
+                result = mix(result, clamped, camera.temporal.z * agreement);
+            }
         }
     }
-    return sum / max(weight_sum, 0.0001);
+    var out: CloudOutput;
+    out.colour = result;
+    // Distance stays fresh: it describes this frame's geometry for
+    // the bilateral upsample and the next reprojection.
+    out.distance = min(fresh_distance / 40000.0, 1.0);
+    return out;
 }
 
 @fragment fn fs_composite(input: Output) -> @location(0) vec4<f32> {
     let ray = view_ray(input.ndc);
     let sun = normalize(camera.sun.xyz);
-    let cloud = upsampled_clouds(input.uv);
+    let cloud = upsampled_clouds(input.uv).colour;
     let color = atmosphere(ray, sun) * (1.0 - cloud.a) + cloud.rgb;
     return finish(color, ray, sun, input.position.xy);
 }
