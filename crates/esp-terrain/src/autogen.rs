@@ -122,10 +122,10 @@ fn building_height(annotation: &Annotation, east: f64, north: f64) -> f32 {
     (floors.floor().min(high) * 3.1 + 0.6) as f32
 }
 
-fn footprint_box(
-    frame: &Frame,
-    footprint: &Footprint,
-) -> Result<Option<([f64; 2], [f32; 2], [f32; 2])>> {
+/// Centre (east, north), size (width, depth), width axis.
+type Box2 = ([f64; 2], [f32; 2], [f32; 2]);
+
+fn footprint_box(frame: &Frame, footprint: &Footprint) -> Result<Option<Box2>> {
     let first = frame.centre_relative(footprint.position)?;
     let second = frame.centre_relative([
         footprint.position[0] + footprint.direction[0],
@@ -319,7 +319,7 @@ pub fn place(
     Ok(placed)
 }
 
-fn polygon_box(points: &[(f64, f64)]) -> Option<([f64; 2], [f32; 2], [f32; 2])> {
+fn polygon_box(points: &[(f64, f64)]) -> Option<Box2> {
     let mut axis = [1.0, 0.0];
     let mut longest = 0.0;
     for pair in points.windows(2) {

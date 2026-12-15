@@ -176,7 +176,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn chunks<'a>(bytes: &'a [u8], parent: &'static str) -> Result<Vec<([u8; 4], &'a [u8])>, Error> {
+type Chunk<'a> = ([u8; 4], &'a [u8]);
+
+fn chunks<'a>(bytes: &'a [u8], parent: &'static str) -> Result<Vec<Chunk<'a>>, Error> {
     let mut result = Vec::new();
     let mut offset = 0;
     while offset < bytes.len() {
@@ -279,7 +281,7 @@ impl Annotation {
                             section: "GBLR",
                         };
                         let roof = reader.guid()?;
-                        if reader.remaining() % 24 != 0 {
+                        if !reader.remaining().is_multiple_of(24) {
                             return Err(Error::Size {
                                 section: "GBLR".to_string(),
                                 size: group.len(),
@@ -295,7 +297,7 @@ impl Annotation {
                     }
                 }
                 b"ROWH" => {
-                    if section.len() % 24 != 0 {
+                    if !section.len().is_multiple_of(24) {
                         return Err(Error::Size {
                             section: "ROWH".to_string(),
                             size: section.len(),
@@ -372,7 +374,7 @@ impl Annotation {
                             section: "VGRE",
                         };
                         let kind = reader.guid()?;
-                        if reader.remaining() % 16 != 0 {
+                        if !reader.remaining().is_multiple_of(16) {
                             return Err(Error::Size {
                                 section: "VGRE".to_string(),
                                 size: group.len(),
@@ -414,7 +416,7 @@ impl Annotation {
                     });
                 }
                 b"VGRO" => {
-                    if section.len() % 16 != 0 {
+                    if !section.len().is_multiple_of(16) {
                         return Err(Error::Size {
                             section: "VGRO".to_string(),
                             size: section.len(),
@@ -450,9 +452,9 @@ impl Annotation {
                         // length divisible by both sizes is read as
                         // the longer record, which is what the
                         // annotator writes.
-                        let record = if reader.remaining() % 24 == 0 {
+                        let record = if reader.remaining().is_multiple_of(24) {
                             24
-                        } else if reader.remaining() % 16 == 0 {
+                        } else if reader.remaining().is_multiple_of(16) {
                             16
                         } else {
                             return Err(Error::Size {
