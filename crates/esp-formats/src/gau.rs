@@ -4,7 +4,7 @@
 //! imports through ImportTable, and the element drawing services behind
 //! the gauge routines, none of which exist here yet.
 
-use crate::pe::{Architecture, Import, Pe};
+use crate::pe::{Architecture, Import, Pe, RelocationKind};
 
 const MODULE_VERSION: u32 = 0x13;
 const MAX_GAUGES: usize = 1024;
@@ -49,6 +49,17 @@ pub struct GaugeModule {
     pub fs9link_version: u32,
     pub has_import_table: bool,
     pub imports: Vec<Import>,
+    /// Non-padding base relocations a loader would apply, or None
+    /// when the image has no relocation directory and can only load
+    /// at its preferred base.
+    pub relocation_count: Option<usize>,
+    /// TLS callbacks a loader would call, or None with no TLS
+    /// directory.
+    pub tls_callback_count: Option<usize>,
+    /// Why relocation or TLS parsing failed, when it did. The gauge
+    /// table above still parsed; a loader could not map this image
+    /// until the failure is understood.
+    pub loader_error: Option<String>,
     pub gauges: Vec<GaugeHeader>,
 }
 
@@ -81,6 +92,7 @@ impl GaugeModule {
             let value = pe.pointer_rva(base + offset as u32)?;
             check_pointer(pe, what, value)?;
         }
+        let (relocation_count, tls_callback_count, loader_error) = loader_info(pe);
         let flags = pe.u32_rva(base + layout.flags as u32)?;
         let priority = pe.u32_rva(base + layout.priority as u32)?;
         let fs9link_version = pe.u32_rva(base + layout.fs9link_version as u32)?;
@@ -98,6 +110,9 @@ impl GaugeModule {
                     fs9link_version,
                     has_import_table: pe.export("ImportTable").is_some(),
                     imports: pe.imports().to_vec(),
+                    relocation_count,
+                    tls_callback_count,
+                    loader_error,
                     gauges,
                 });
             }
@@ -176,6 +191,35 @@ impl Layout {
             header_size,
         }
     }
+}
+
+fn loader_info(pe: &Pe<'_>) -> (Option<usize>, Option<usize>, Option<String>) {
+    let mut errors = Vec::new();
+    let relocations = match pe.relocations() {
+        Ok(relocations) if !pe.has_relocation_directory() => {
+            let _ = relocations;
+            None
+        }
+        Ok(relocations) => Some(
+            relocations
+                .iter()
+                .filter(|relocation| relocation.kind != RelocationKind::Absolute)
+                .count(),
+        ),
+        Err(error) => {
+            errors.push(error.to_string());
+            None
+        }
+    };
+    let tls = match pe.tls() {
+        Ok(tls) => tls.map(|tls| tls.callbacks.len()),
+        Err(error) => {
+            errors.push(error.to_string());
+            None
+        }
+    };
+    let error = (!errors.is_empty()).then(|| errors.join("; "));
+    (relocations, tls, error)
 }
 
 fn check_pointer(pe: &Pe<'_>, what: &'static str, value: u64) -> Result<Option<u32>> {
@@ -278,6 +322,9 @@ mod tests {
             module.imports[1].functions[0].name.as_deref(),
             Some("GetModuleHandleA")
         );
+        assert_eq!(module.relocation_count, Some(3));
+        assert_eq!(module.tls_callback_count, Some(2));
+        assert_eq!(module.loader_error, None);
         assert_eq!(module.gauges.len(), 2);
         let attitude = &module.gauges[0];
         assert_eq!(attitude.name, "Attitude");
@@ -316,6 +363,19 @@ mod tests {
             .unwrap();
         bytes[position] = 0xff;
         assert!(GaugeModule::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn corrupt_relocations_report_loader_error_without_hiding_gauges() {
+        let fixture = build(false, &specs(), false);
+        let mut bytes = fixture.bytes.clone();
+        let size = fixture.relocation_directory_offset + 4;
+        bytes[size..size + 4].copy_from_slice(&0xffffu32.to_le_bytes());
+        let module = GaugeModule::parse(&bytes).unwrap();
+        assert_eq!(module.gauges.len(), 2);
+        assert_eq!(module.relocation_count, None);
+        assert_eq!(module.tls_callback_count, Some(2));
+        assert!(module.loader_error.is_some());
     }
 
     #[test]

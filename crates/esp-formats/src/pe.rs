@@ -14,6 +14,8 @@ const MAX_IMPORTED_FUNCTIONS: usize = 65_536;
 const MAX_RESOURCE_ENTRIES: usize = 65_536;
 const MAX_RESOURCE_DEPTH: usize = 8;
 const MAX_STRING: usize = 1024;
+const MAX_RELOCATIONS: usize = 1_048_576;
+const MAX_TLS_CALLBACKS: usize = 1024;
 const RT_BITMAP: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -110,6 +112,66 @@ impl BitmapResource<'_> {
     }
 }
 
+/// Base relocation type from a `.reloc` block entry. The loader that
+/// eventually maps a gauge DLL at a different base has to apply the
+/// kinds its architecture uses and reject the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelocationKind {
+    Absolute,
+    High,
+    Low,
+    HighLow,
+    HighAdj,
+    MachineSpecific,
+    Reserved,
+    ThumbMov32,
+    RiscvHi20,
+    MipsJmpAddr,
+    Dir64,
+    High3Adj,
+    Other(u8),
+}
+
+impl RelocationKind {
+    fn from_code(code: u8) -> Self {
+        match code {
+            0 => Self::Absolute,
+            1 => Self::High,
+            2 => Self::Low,
+            3 => Self::HighLow,
+            4 => Self::HighAdj,
+            5 => Self::MachineSpecific,
+            6 => Self::Reserved,
+            7 => Self::ThumbMov32,
+            8 => Self::RiscvHi20,
+            9 => Self::MipsJmpAddr,
+            10 => Self::Dir64,
+            11 => Self::High3Adj,
+            other => Self::Other(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Relocation {
+    /// RVA of the field the loader patches. Absolute entries are
+    /// padding and patch nothing.
+    pub rva: u32,
+    pub kind: RelocationKind,
+}
+
+/// Thread local storage directory. Addresses are RVAs where they point
+/// into this image; callback addresses stay as stored virtual
+/// addresses so a loader can check them against its own mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsDirectory {
+    pub raw_data: Option<(u32, u32)>,
+    pub index_rva: Option<u32>,
+    pub callbacks: Vec<u64>,
+    pub zero_fill: u32,
+    pub characteristics: u32,
+}
+
 pub struct Pe<'a> {
     data: &'a [u8],
     pub architecture: Architecture,
@@ -120,6 +182,8 @@ pub struct Pe<'a> {
     size_of_headers: u32,
     pointer_size: usize,
     resource_directory: Option<(u32, u32)>,
+    relocation_directory: Option<(u32, u32)>,
+    tls_directory: Option<(u32, u32)>,
 }
 
 fn truncated(what: &'static str, offset: usize, needed: usize, available: usize) -> Error {
@@ -217,6 +281,8 @@ impl<'a> Pe<'a> {
         let export_directory = directory(0)?;
         let import_directory = directory(1)?;
         let resource_directory = directory(2)?;
+        let relocation_directory = directory(5)?;
+        let tls_directory = directory(9)?;
 
         let section_table = optional + optional_size;
         let mut sections = Vec::with_capacity(section_count);
@@ -253,6 +319,8 @@ impl<'a> Pe<'a> {
             size_of_headers,
             pointer_size: if is_64 { 8 } else { 4 },
             resource_directory,
+            relocation_directory,
+            tls_directory,
         };
         if let Some((rva, size)) = export_directory {
             pe.exports = pe.parse_exports(rva, size)?;
@@ -277,6 +345,141 @@ impl<'a> Pe<'a> {
 
     pub fn imports(&self) -> &[Import] {
         &self.imports
+    }
+
+    /// Base relocations from the `.reloc` directory, in file order,
+    /// including Absolute padding entries. Empty when the image has
+    /// no relocation directory, which also means it can only load at
+    /// its preferred base.
+    pub fn has_relocation_directory(&self) -> bool {
+        self.relocation_directory.is_some()
+    }
+
+    pub fn relocations(&self) -> Result<Vec<Relocation>> {
+        let Some((base_rva, size)) = self.relocation_directory else {
+            return Ok(Vec::new());
+        };
+        let data = self.read_rva(base_rva, size as usize)?;
+        let mut relocations = Vec::new();
+        let mut offset = 0usize;
+        while offset < data.len() {
+            if data[offset..].iter().all(|byte| *byte == 0) {
+                break;
+            }
+            let header = bytes_at(data, "relocation block", offset, 8)?;
+            let block_rva = u32::from_le_bytes(header[..4].try_into().expect("4 bytes"));
+            let block_size = u32::from_le_bytes(header[4..8].try_into().expect("4 bytes")) as usize;
+            if block_size < 8 || !block_size.is_multiple_of(2) || offset + block_size > data.len() {
+                return Err(Error::Invalid("relocation block size is out of range"));
+            }
+            let entries = (block_size - 8) / 2;
+            if relocations.len() + entries > MAX_RELOCATIONS {
+                return Err(Error::Count {
+                    what: "relocation",
+                    count: (relocations.len() + entries) as u64,
+                    limit: MAX_RELOCATIONS as u64,
+                });
+            }
+            for index in 0..entries {
+                let at = offset + 8 + index * 2;
+                let entry = u16::from_le_bytes(data[at..at + 2].try_into().expect("2 bytes"));
+                let rva = block_rva
+                    .checked_add(u32::from(entry & 0x0fff))
+                    .ok_or(Error::Invalid("relocation rva overflows"))?;
+                relocations.push(Relocation {
+                    rva,
+                    kind: RelocationKind::from_code((entry >> 12) as u8),
+                });
+            }
+            offset += block_size;
+        }
+        Ok(relocations)
+    }
+
+    /// TLS directory, or None when the image has none. Callback
+    /// addresses are validated to point into a section, since a
+    /// loader would call them before any gauge code runs.
+    pub fn tls(&self) -> Result<Option<TlsDirectory>> {
+        let Some((rva, size)) = self.tls_directory else {
+            return Ok(None);
+        };
+        let directory_size = if self.pointer_size == 8 { 40 } else { 24 };
+        if (size as usize) < directory_size {
+            return Err(Error::Invalid("tls directory is too small"));
+        }
+        let data = self.read_rva(rva, directory_size)?;
+        let pointer = |index: usize| -> u64 {
+            let at = index * self.pointer_size;
+            if self.pointer_size == 8 {
+                u64::from_le_bytes(data[at..at + 8].try_into().expect("8 bytes"))
+            } else {
+                u64::from(u32::from_le_bytes(
+                    data[at..at + 4].try_into().expect("4 bytes"),
+                ))
+            }
+        };
+        let tail = 4 * self.pointer_size;
+        let zero_fill = u32::from_le_bytes(data[tail..tail + 4].try_into().expect("4 bytes"));
+        let characteristics =
+            u32::from_le_bytes(data[tail + 4..tail + 8].try_into().expect("4 bytes"));
+        let raw_data = match (pointer(0), pointer(1)) {
+            (0, 0) => None,
+            (start, end) => {
+                let start = self
+                    .va_to_rva(start)
+                    .ok_or(Error::Invalid("tls raw data start is outside the image"))?;
+                let end = self
+                    .va_to_rva(end)
+                    .ok_or(Error::Invalid("tls raw data end is outside the image"))?;
+                if end < start {
+                    return Err(Error::Invalid("tls raw data range is reversed"));
+                }
+                Some((start, end))
+            }
+        };
+        let index_rva = match pointer(2) {
+            0 => None,
+            value => Some(
+                self.va_to_rva(value)
+                    .ok_or(Error::Invalid("tls index is outside the image"))?,
+            ),
+        };
+        let mut callbacks = Vec::new();
+        if pointer(3) != 0 {
+            let table = self
+                .va_to_rva(pointer(3))
+                .ok_or(Error::Invalid("tls callback table is outside the image"))?;
+            for index in 0..=MAX_TLS_CALLBACKS {
+                if index == MAX_TLS_CALLBACKS {
+                    return Err(Error::Count {
+                        what: "tls callback",
+                        count: index as u64 + 1,
+                        limit: MAX_TLS_CALLBACKS as u64,
+                    });
+                }
+                let at = table
+                    .checked_add((index * self.pointer_size) as u32)
+                    .ok_or(Error::Invalid("tls callback table overflows"))?;
+                let callback = self.pointer_rva(at)?;
+                if callback == 0 {
+                    break;
+                }
+                let valid = self
+                    .va_to_rva(callback)
+                    .is_some_and(|rva| self.section_contains(rva, 1));
+                if !valid {
+                    return Err(Error::Invalid("tls callback is outside the image"));
+                }
+                callbacks.push(callback);
+            }
+        }
+        Ok(Some(TlsDirectory {
+            raw_data,
+            index_rva,
+            callbacks,
+            zero_fill,
+            characteristics,
+        }))
     }
 
     pub fn export(&self, name: &str) -> Option<&Export> {
@@ -745,6 +948,69 @@ mod tests {
         bytes[entry_offset..entry_offset + 4].copy_from_slice(&0x8000_0000u32.to_le_bytes());
         let pe = Pe::parse(&bytes).unwrap();
         assert!(pe.bitmap_resources().is_err());
+    }
+
+    #[test]
+    fn parses_relocations_and_tls_for_both_pointer_sizes() {
+        for is_64 in [false, true] {
+            let fixture = build(is_64, &[GaugeSpec::new("Attitude")], false);
+            let pe = Pe::parse(&fixture.bytes).unwrap();
+            let relocations = pe.relocations().unwrap();
+            assert_eq!(relocations.len(), 4, "is_64 {is_64}");
+            assert_eq!(relocations[0].rva, 0x2010);
+            assert_eq!(
+                relocations[0].kind,
+                if is_64 {
+                    RelocationKind::Dir64
+                } else {
+                    RelocationKind::HighLow
+                }
+            );
+            assert_eq!(relocations[1].kind, RelocationKind::High);
+            assert_eq!(relocations[2].kind, RelocationKind::Absolute);
+            assert_eq!(
+                relocations[3],
+                Relocation {
+                    rva: 0x1004,
+                    kind: RelocationKind::Low
+                }
+            );
+            let tls = pe.tls().unwrap().expect("tls directory");
+            let (start, end) = tls.raw_data.expect("tls raw data");
+            assert_eq!(end - start, 16);
+            assert!(tls.index_rva.is_some());
+            assert_eq!(
+                tls.callbacks,
+                [fixture.image_base + 0x1010, fixture.image_base + 0x1020]
+            );
+            assert_eq!(tls.zero_fill, 8);
+            assert_eq!(tls.characteristics, 0x0030_0000);
+        }
+    }
+
+    #[test]
+    fn rejects_corrupt_relocation_block_and_tls_callback() {
+        let fixture = build(false, &[GaugeSpec::new("Attitude")], false);
+        let mut bytes = fixture.bytes.clone();
+        let size = fixture.relocation_directory_offset + 4;
+        bytes[size..size + 4].copy_from_slice(&0xffffu32.to_le_bytes());
+        let pe = Pe::parse(&bytes).unwrap();
+        assert!(pe.relocations().is_err());
+        // Point the callback table outside the image.
+        let mut bytes = fixture.bytes.clone();
+        let table = fixture.tls_directory_offset + 12;
+        bytes[table..table + 4].copy_from_slice(&0x7fff_0000u32.to_le_bytes());
+        let pe = Pe::parse(&bytes).unwrap();
+        assert!(pe.tls().is_err());
+        // Zeroing both directories reads as no relocations and no TLS,
+        // not as an error: a fixed-base image is still inspectable.
+        let mut bytes = fixture.bytes.clone();
+        let directories = fixture.pe_offset + 4 + 20 + 96;
+        bytes[directories + 40..directories + 48].fill(0);
+        bytes[directories + 72..directories + 80].fill(0);
+        let pe = Pe::parse(&bytes).unwrap();
+        assert!(pe.relocations().unwrap().is_empty());
+        assert!(pe.tls().unwrap().is_none());
     }
 
     #[test]

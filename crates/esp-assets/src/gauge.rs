@@ -49,6 +49,12 @@ pub struct DllGaugeReport {
     /// DLLs and functions the module imports: the host surface that
     /// executing it would need. Empty when the module was unreadable.
     pub imports: Vec<esp_formats::pe::Import>,
+    /// Loader groundwork from the module inspection: base
+    /// relocations to apply, TLS callbacks to call, and why either
+    /// failed to parse. None counts mean the directory is absent.
+    pub relocation_count: Option<usize>,
+    pub tls_callback_count: Option<usize>,
+    pub loader_error: Option<String>,
     pub outcome: DllGaugeOutcome,
 }
 
@@ -176,6 +182,9 @@ fn dll_gauge(
                     module_file,
                     architecture: Some(dll.module.architecture),
                     imports: dll.module.imports.clone(),
+                    relocation_count: dll.module.relocation_count,
+                    tls_callback_count: dll.module.tls_callback_count,
+                    loader_error: dll.module.loader_error.clone(),
                     outcome,
                 }),
             ))
@@ -189,6 +198,9 @@ fn dll_gauge(
                     module_file: String::new(),
                     architecture: None,
                     imports: Vec::new(),
+                    relocation_count: None,
+                    tls_callback_count: None,
+                    loader_error: None,
                     outcome: DllGaugeOutcome::Unreadable {
                         error: format!("{error:#}"),
                     },

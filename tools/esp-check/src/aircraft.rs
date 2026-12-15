@@ -254,6 +254,18 @@ fn check_panel(report: &mut Report, aircraft: &Aircraft) {
                         ),
                     );
                 }
+                for dll in &image.dll_gauges {
+                    report.line("        ", &dll_gauge_line(dll));
+                    if let Some(error) = &dll.loader_error {
+                        report.warning(
+                            "        ",
+                            &format!(
+                                "dll gauge {}: loader data unreadable: {error}",
+                                dll.reference
+                            ),
+                        );
+                    }
+                }
                 if image.omitted_elements > 0 {
                     report.warning(
                         "      ",
@@ -270,5 +282,126 @@ fn check_panel(report: &mut Report, aircraft: &Aircraft) {
             ),
             Err(error) => report.failure("      ", &format!("panel texture {texture}: {error:#}")),
         }
+    }
+}
+
+/// One line naming a DLL gauge, what execution would need from the
+/// host (its imported DLLs and functions), and the loader data a PE
+/// host would have to honour. Nothing here runs the module.
+fn dll_gauge_line(dll: &gauge::DllGaugeReport) -> String {
+    let outcome = match &dll.outcome {
+        gauge::DllGaugeOutcome::PresentNotExecuted { background, .. } => {
+            if background.is_some() {
+                "present, not executed, static bitmap background drawn"
+            } else {
+                "present, not executed"
+            }
+        }
+        gauge::DllGaugeOutcome::GaugeMissing { .. } => "gauge missing from module",
+        gauge::DllGaugeOutcome::Unreadable { .. } => "module unreadable",
+    };
+    let mut line = format!("dll gauge {}: {outcome}", dll.reference);
+    if !dll.module_file.is_empty() {
+        line.push_str(&format!(" in {}", dll.module_file));
+    }
+    if let Some(architecture) = dll.architecture {
+        line.push_str(&format!(" ({architecture:?})"));
+    }
+    if !dll.imports.is_empty() {
+        let imports: Vec<String> = dll
+            .imports
+            .iter()
+            .map(|import| {
+                let mut names: Vec<String> = import
+                    .functions
+                    .iter()
+                    .take(8)
+                    .map(|function| match (&function.name, function.ordinal) {
+                        (Some(name), _) => name.clone(),
+                        (None, Some(ordinal)) => format!("#{ordinal}"),
+                        (None, None) => "?".into(),
+                    })
+                    .collect();
+                if import.functions.len() > names.len() {
+                    names.push(format!("+{} more", import.functions.len() - names.len()));
+                }
+                format!("{} ({})", import.dll, names.join(", "))
+            })
+            .collect();
+        line.push_str(&format!("; imports {}", imports.join(", ")));
+    }
+    match dll.relocation_count {
+        Some(count) => line.push_str(&format!("; {count} relocation(s)")),
+        None if dll.architecture.is_some() && dll.loader_error.is_none() => {
+            line.push_str("; no relocations, fixed base only")
+        }
+        None => {}
+    }
+    match dll.tls_callback_count {
+        Some(count) => line.push_str(&format!(", {count} TLS callback(s)")),
+        None if dll.architecture.is_some() && dll.loader_error.is_none() => {
+            line.push_str(", no TLS")
+        }
+        None => {}
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use esp_formats::pe::{Architecture, Import, ImportedFunction};
+
+    #[test]
+    fn dll_gauge_line_names_host_surface_and_loader_data() {
+        let dll = gauge::DllGaugeReport {
+            reference: "pack!dial".into(),
+            module_file: "pack.gau".into(),
+            architecture: Some(Architecture::X86),
+            imports: vec![
+                Import {
+                    dll: "GDI32.dll".into(),
+                    functions: vec![
+                        ImportedFunction {
+                            name: Some("BitBlt".into()),
+                            ordinal: None,
+                            hint: 7,
+                        },
+                        ImportedFunction {
+                            name: None,
+                            ordinal: Some(42),
+                            hint: 0,
+                        },
+                    ],
+                },
+                Import {
+                    dll: "KERNEL32.dll".into(),
+                    functions: (0..10)
+                        .map(|index| ImportedFunction {
+                            name: Some(format!("Fn{index}")),
+                            ordinal: None,
+                            hint: 0,
+                        })
+                        .collect(),
+                },
+            ],
+            relocation_count: Some(3),
+            tls_callback_count: Some(2),
+            loader_error: None,
+            outcome: gauge::DllGaugeOutcome::GaugeMissing {
+                available: vec!["other".into()],
+            },
+        };
+        let line = dll_gauge_line(&dll);
+        assert!(
+            line.contains("gauge missing from module in pack.gau (X86)"),
+            "{line}"
+        );
+        assert!(line.contains("GDI32.dll (BitBlt, #42)"), "{line}");
+        assert!(line.contains("+2 more"), "{line}");
+        assert!(
+            line.contains("3 relocation(s), 2 TLS callback(s)"),
+            "{line}"
+        );
     }
 }

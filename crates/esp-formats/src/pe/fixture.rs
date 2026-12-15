@@ -37,6 +37,8 @@ pub(crate) struct Fixture {
     pub gauge_header_rvas: Vec<u32>,
     pub export_directory_offset: usize,
     pub resource_directory_offset: usize,
+    pub relocation_directory_offset: usize,
+    pub tls_directory_offset: usize,
     pub bitmap_data: Vec<u8>,
 }
 
@@ -215,6 +217,39 @@ pub(crate) fn build(is_64: bool, gauges: &[GaugeSpec], resources: bool) -> Fixtu
     }
     let import_directory_size = 3 * 20;
 
+    // Base relocations: a pointer-sized fixup and a HIGH fixup in
+    // .rdata with Absolute padding, then a LOW fixup in .text.
+    let pointer_kind: u16 = if is_64 { 10 } else { 3 };
+    let (relocation_directory_rva, relocation_directory) = rdata.alloc(8 + 3 * 2 + 8 + 2, 4);
+    rdata.put_u32(relocation_directory, RDATA_VA);
+    rdata.put_u32(relocation_directory + 4, 14);
+    rdata.put_u16(relocation_directory + 8, (pointer_kind << 12) | 0x10);
+    rdata.put_u16(relocation_directory + 10, (1 << 12) | 0x20);
+    rdata.put_u16(relocation_directory + 12, 0);
+    rdata.put_u32(relocation_directory + 14, TEXT_VA);
+    rdata.put_u32(relocation_directory + 18, 10);
+    rdata.put_u16(relocation_directory + 22, (2 << 12) | 4);
+    let relocation_directory_size = 24u32;
+
+    // TLS directory with two callbacks in .text.
+    let (tls_raw_rva, _tls_raw) = rdata.alloc(16, pointer_size);
+    let (tls_index_rva, _tls_index) = rdata.alloc(pointer_size, pointer_size);
+    let (tls_callbacks_rva, tls_callbacks) = rdata.alloc(3 * pointer_size, pointer_size);
+    rdata.put_ptr(tls_callbacks, va(TEXT_VA + 0x10), is_64);
+    rdata.put_ptr(tls_callbacks + pointer_size, va(TEXT_VA + 0x20), is_64);
+    let tls_directory_size = if is_64 { 40 } else { 24 };
+    let (tls_directory_rva, tls_directory) = rdata.alloc(tls_directory_size, pointer_size);
+    rdata.put_ptr(tls_directory, va(tls_raw_rva), is_64);
+    rdata.put_ptr(tls_directory + pointer_size, va(tls_raw_rva + 16), is_64);
+    rdata.put_ptr(tls_directory + 2 * pointer_size, va(tls_index_rva), is_64);
+    rdata.put_ptr(
+        tls_directory + 3 * pointer_size,
+        va(tls_callbacks_rva),
+        is_64,
+    );
+    rdata.put_u32(tls_directory + 4 * pointer_size, 8);
+    rdata.put_u32(tls_directory + 4 * pointer_size + 4, 0x0030_0000);
+
     // Linkage last, so its null terminator is the final slot in .rdata.
     let (init_off, deinit_off, flags_off, fs9link_off, gauges_off) = if is_64 {
         (8, 16, 24, 32, 40)
@@ -320,6 +355,13 @@ pub(crate) fn build(is_64: bool, gauges: &[GaugeSpec], resources: bool) -> Fixtu
     bytes[directories + 8..directories + 12].copy_from_slice(&import_directory_rva.to_le_bytes());
     bytes[directories + 12..directories + 16]
         .copy_from_slice(&(import_directory_size as u32).to_le_bytes());
+    bytes[directories + 40..directories + 44]
+        .copy_from_slice(&relocation_directory_rva.to_le_bytes());
+    bytes[directories + 44..directories + 48]
+        .copy_from_slice(&relocation_directory_size.to_le_bytes());
+    bytes[directories + 72..directories + 76].copy_from_slice(&tls_directory_rva.to_le_bytes());
+    bytes[directories + 76..directories + 80]
+        .copy_from_slice(&(tls_directory_size as u32).to_le_bytes());
     if resources {
         bytes[directories + 16..directories + 20].copy_from_slice(&RSRC_VA.to_le_bytes());
         bytes[directories + 20..directories + 24]
@@ -371,6 +413,8 @@ pub(crate) fn build(is_64: bool, gauges: &[GaugeSpec], resources: bool) -> Fixtu
         gauge_header_rvas,
         export_directory_offset: RDATA_RAW + (export_directory_rva - RDATA_VA) as usize,
         resource_directory_offset: rsrc_raw,
+        relocation_directory_offset: RDATA_RAW + (relocation_directory_rva - RDATA_VA) as usize,
+        tls_directory_offset: RDATA_RAW + (tls_directory_rva - RDATA_VA) as usize,
         bitmap_data,
     }
 }
