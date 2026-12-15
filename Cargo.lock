@@ -805,6 +805,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "esp-check"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "encoding_rs",
+ "esp-assets",
+ "esp-formats",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "esp-formats"
 version = "0.1.0"
 dependencies = [

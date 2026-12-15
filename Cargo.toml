@@ -12,5 +12,6 @@ members = [
     "crates/esp-sim",
     "crates/esp-terrain",
     "crates/esp-weather",
-    "crates/openesp"
+    "crates/openesp",
+    "tools/esp-check"
 ]

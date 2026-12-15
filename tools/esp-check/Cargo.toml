@@ -1,0 +1,14 @@
+[package]
+name = "esp-check"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+encoding_rs = "0.8"
+esp-assets = { path = "../../crates/esp-assets" }
+esp-formats = { path = "../../crates/esp-formats" }
+uuid = "1"
+
+[dev-dependencies]
+tempfile = "3"

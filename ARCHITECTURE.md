@@ -14,6 +14,7 @@ the app layer is allowed to depend on another crate above it.
 ```
 app layer
     openesp        binary: command line, frame loop, input, camera, wiring
+    esp-check      binary: aircraft and scenery package validation (tools/esp-check)
 
 engine layer
     esp-render     wgpu renderer
@@ -170,6 +171,13 @@ speed curves and sound lists.
 it does not modify the registry or simulator directories. The app uses a
 registered install for base terrain when no explicit simulator root is set.
 
+`tools/esp-check` is an app-layer validation binary for content authors and
+debugging. It loads aircraft folders (every variant) and scenery add-on
+folders or BGL files through the same `esp-assets` and `esp-formats` loaders
+the simulator uses, discovers scenery BGLs the same way `app/scenery_folder.rs`
+does, and reports every decode failure it finds without stopping at the
+first one. Nothing depends on it.
+
 `esp-formats` builds the MIT-licensed flightsimlib PTC decoder from vendored C
 sources under `native/ptc`. A fixed-size photo bridge validates container,
 frame and tile ranges before decoding 256x256 ARGB1555 images. Rust owns the
@@ -204,8 +212,6 @@ from source therefore requires a C compiler alongside the Rust toolchain.
 - `esp-weather` (engine, created). Weather state and data for physics and rendering.
 - Effects start as an `esp-render` module; promote them to `esp-effects` only
   if the post-processing chain grows beyond the file cap.
-- `tools/esp-check`. A validation binary that loads aircraft and scenery
-  packages and reports every decode failure, for content authors and debugging.
 
 ## Precision rules
 

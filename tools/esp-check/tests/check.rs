@@ -1,0 +1,276 @@
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn run(paths: &[&Path]) -> (i32, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_esp-check"))
+        .args(paths)
+        .output()
+        .unwrap();
+    let mut text = String::from_utf8(output.stdout).unwrap();
+    text.push_str(&String::from_utf8(output.stderr).unwrap());
+    (output.status.code().unwrap(), text)
+}
+
+fn write(path: &Path, contents: impl AsRef<[u8]>) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, contents).unwrap();
+}
+
+/// Smallest MDL the model loader accepts: an empty MDLD section.
+fn minimal_mdl() -> Vec<u8> {
+    let mut body = b"MDLX".to_vec();
+    body.extend(b"MDLD");
+    body.extend(0u32.to_le_bytes());
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend((body.len() as u32).to_le_bytes());
+    bytes.extend(body);
+    bytes
+}
+
+fn aircraft(root: &Path, config: &str) {
+    write(&root.join("aircraft.cfg"), config);
+    write(&root.join("model/model.cfg"), "[models]\nnormal=test\n");
+    write(&root.join("model/test.mdl"), minimal_mdl());
+    write(
+        &root.join("panel/panel.cfg"),
+        "[VCockpit01]\nsize_mm=2,2\npixel_size=2,2\ntexture=$panel\ngauge00=pack!dial,0,0,2,2\n",
+    );
+    write(
+        &root.join("panel/pack/dial.xml"),
+        "<Gauge><Size X=\"2\" Y=\"2\"/></Gauge>",
+    );
+    write(&root.join("sound/sound.cfg"), "[fltsim]\n");
+    std::fs::create_dir_all(root.join("texture")).unwrap();
+}
+
+const GOOD_CONFIG: &str = "\
+[fltsim.0]
+title=Test Plane
+model=
+panel=
+sound=
+texture=
+[fltsim.1]
+title=Test Plane Red
+texture=red
+";
+
+fn good_aircraft(parent: &Path) -> PathBuf {
+    let root = parent.join("plane");
+    aircraft(&root, GOOD_CONFIG);
+    std::fs::create_dir_all(root.join("texture.red")).unwrap();
+    root
+}
+
+#[test]
+fn clean_aircraft_exits_zero_and_reports_variants() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = good_aircraft(temp.path());
+    let (code, text) = run(&[&root]);
+    assert_eq!(code, 0, "{text}");
+    for expected in [
+        "2 variant(s)",
+        "variant 0: Test Plane",
+        "variant 1: Test Plane Red",
+        "exterior model: 0 node(s), 0 mesh(es)",
+        "interior model: none",
+        "panel:",
+        "1 gauge(s)",
+        "0 omitted gauge(s), 0 omitted element(s)",
+        "sound: present",
+        "result: ok",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+}
+
+#[test]
+fn broken_variant_is_reported_and_checking_continues() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("plane");
+    aircraft(
+        &root,
+        "[fltsim.0]\ntitle=Broken\nmodel=missing\n[fltsim.1]\ntitle=Working\n",
+    );
+    let (code, text) = run(&[&root]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("variant 0 failed to load"), "{text}");
+    assert!(text.contains("model.missing"), "{text}");
+    assert!(text.contains("loaded: Working"), "{text}");
+    assert!(text.contains("result: failed"), "{text}");
+}
+
+#[test]
+fn malformed_aircraft_config_is_reported_and_next_path_checked() {
+    let temp = tempfile::tempdir().unwrap();
+    let broken = temp.path().join("broken");
+    write(&broken.join("aircraft.cfg"), "[fltsim.0\ntitle=Broken\n");
+    let good = good_aircraft(temp.path());
+    let (code, text) = run(&[&broken, &good]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("aircraft.cfg"), "{text}");
+    assert!(text.contains("loaded: Test Plane"), "{text}");
+    assert!(text.contains("2 path(s) checked"), "{text}");
+}
+
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn ident(value: &str) -> u32 {
+    let mut encoded = 0u32;
+    for byte in value.bytes() {
+        let digit = match byte {
+            b'0'..=b'9' => u32::from(byte - b'0') + 2,
+            b'A'..=b'Z' => u32::from(byte - b'A') + 12,
+            _ => panic!("unsupported ident character"),
+        };
+        encoded = encoded * 38 + digit;
+    }
+    encoded << 5
+}
+
+fn airport_payload() -> Vec<u8> {
+    // Airport record with one runway and one parking stand.
+    let mut record = vec![0u8; 56 + 44 + 44];
+    put_u16(&mut record, 0, 0x003c);
+    let size = record.len() as u32;
+    put_u32(&mut record, 2, size);
+    put_u32(&mut record, 12, 402_653_184); // longitude 0
+    put_u32(&mut record, 16, 268_435_456); // latitude 0
+    put_u32(&mut record, 40, ident("TEST"));
+    let runway = 56;
+    put_u16(&mut record, runway, 0x0004);
+    put_u32(&mut record, runway + 2, 44);
+    record[runway + 8] = 9;
+    record[runway + 10] = 27;
+    put_u32(&mut record, runway + 20, 402_653_184);
+    put_u32(&mut record, runway + 24, 268_435_456);
+    put_u32(&mut record, runway + 32, 2000f32.to_bits());
+    put_u32(&mut record, runway + 36, 45f32.to_bits());
+    let parking = runway + 44;
+    put_u16(&mut record, parking, 0x003d);
+    put_u32(&mut record, parking + 2, 44);
+    put_u16(&mut record, parking + 6, 1);
+    put_u32(&mut record, parking + 8 + 28, 402_653_184);
+    put_u32(&mut record, parking + 8 + 32, 268_435_456);
+    record
+}
+
+fn placed_payload(guid: [u8; 16]) -> Vec<u8> {
+    let mut record = vec![0u8; 64];
+    put_u16(&mut record, 0, 0x000b);
+    put_u16(&mut record, 2, 64);
+    put_u32(&mut record, 4, 402_653_184);
+    put_u32(&mut record, 8, 268_435_456);
+    record[44..60].copy_from_slice(&guid);
+    put_u32(&mut record, 60, 1f32.to_bits());
+    record
+}
+
+fn library_payload(guid: [u8; 16]) -> Vec<u8> {
+    let model = minimal_mdl();
+    let mut payload = guid.to_vec();
+    payload.extend(24u32.to_le_bytes());
+    payload.extend((model.len() as u32).to_le_bytes());
+    payload.extend(model);
+    payload
+}
+
+/// BGL with one subsection per section: (kind, class, record count, payload).
+fn bgl(sections: &[(u32, u16, u32, Vec<u8>)]) -> Vec<u8> {
+    let header = 56;
+    let directories = header + sections.len() * 20;
+    let mut payload_offset = directories + sections.len() * 16;
+    let mut bytes = vec![0u8; payload_offset];
+    put_u32(&mut bytes, 0, 0x19920201);
+    put_u32(&mut bytes, 4, 56);
+    put_u32(&mut bytes, 16, 0x08051803);
+    put_u32(&mut bytes, 20, sections.len() as u32);
+    for (index, (kind, class, count, payload)) in sections.iter().enumerate() {
+        let section = header + index * 20;
+        put_u32(&mut bytes, section, *kind);
+        put_u16(&mut bytes, section + 4, *class);
+        put_u32(&mut bytes, section + 8, 1);
+        put_u32(&mut bytes, section + 12, (directories + index * 16) as u32);
+        put_u32(&mut bytes, section + 16, 16);
+        let directory = directories + index * 16;
+        put_u32(&mut bytes, directory + 4, *count);
+        put_u32(&mut bytes, directory + 8, payload_offset as u32);
+        put_u32(&mut bytes, directory + 12, payload.len() as u32);
+        payload_offset += payload.len();
+        bytes.extend(payload);
+    }
+    bytes
+}
+
+fn good_bgl() -> Vec<u8> {
+    let guid = [7u8; 16];
+    bgl(&[
+        (3, 1, 1, airport_payload()),
+        (0x25, 1, 1, placed_payload(guid)),
+        (0x2b, 5, 1, library_payload(guid)),
+    ])
+}
+
+#[test]
+fn clean_scenery_folder_and_bgl_file_exit_zero() {
+    let temp = tempfile::tempdir().unwrap();
+    let addon = temp.path().join("addon");
+    write(&addon.join("Scenery/airport.bgl"), good_bgl());
+    std::fs::create_dir_all(addon.join("Texture")).unwrap();
+    let (code, text) = run(&[&addon]);
+    assert_eq!(code, 0, "{text}");
+    for expected in [
+        "1 BGL file(s)",
+        "airports: 1 (1 runway(s), 1 parking stand(s), 0 helipad(s))",
+        "TEST: 1 runway(s), 1 parking stand(s)",
+        "placed objects: 1 (1 library,",
+        "model library: 1 model(s)",
+        "result: ok",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    let file = addon.join("Scenery/airport.bgl");
+    let (code, text) = run(&[&file]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("scenery file:"), "{text}");
+}
+
+#[test]
+fn malformed_bgl_is_reported_and_other_files_still_checked() {
+    let temp = tempfile::tempdir().unwrap();
+    let addon = temp.path().join("addon");
+    write(&addon.join("Scenery/a_broken.bgl"), b"not a bgl".as_slice());
+    write(&addon.join("Scenery/b_good.bgl"), good_bgl());
+    let (code, text) = run(&[&addon]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("a_broken.bgl"), "{text}");
+    assert!(text.contains("error:"), "{text}");
+    assert!(text.contains("airports: 1"), "{text}");
+    assert!(text.contains("result: failed"), "{text}");
+}
+
+#[test]
+fn usage_errors_and_missing_paths() {
+    let output = Command::new(env!("CARGO_BIN_EXE_esp-check"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("usage: esp-check")
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing");
+    let (code, text) = run(&[&missing]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("path does not exist"), "{text}");
+}
