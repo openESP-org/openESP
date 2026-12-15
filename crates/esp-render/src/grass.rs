@@ -1,16 +1,15 @@
 use wgpu::{Device, Queue, RenderPipeline, TextureFormat};
 
-/// Instanced grass clumps around the camera on flat airport ground.
-/// Placement is computed in the vertex shader from a snapped world
-/// grid, so there is no instance buffer to update and clumps stay
-/// planted as the camera moves. Drawn only near the ground, where
-/// blades are visible; runways are excluded, aprons and raised
-/// terrain are not (blades sit at local ground level).
+/// Instanced grass clumps around the camera. Placement is computed
+/// in the vertex shader from a snapped world grid, so there is no
+/// instance buffer to update and clumps stay planted as the camera
+/// moves. Blades sit on the terrain height from the ground field
+/// and stay off runways, taxiways, aprons, water and steep slopes.
 pub(super) struct Grass {
     pipeline: RenderPipeline,
     buffer: wgpu::Buffer,
     bind: wgpu::BindGroup,
-    runways: [([f32; 4], [f32; 4]); 4],
+    exclusions: Vec<crate::vegetation::Exclusion>,
 }
 
 #[repr(C)]
@@ -18,8 +17,8 @@ pub(super) struct Grass {
 struct GrassUniform {
     centre: [f32; 4],
     camera_position: [f32; 4],
-    runway_origin: [[f32; 4]; 4],
-    runway_size: [[f32; 4]; 4],
+    exclusion_origin: [[f32; 4]; crate::vegetation::MAX_EXCLUSIONS],
+    exclusion_size: [[f32; 4]; crate::vegetation::MAX_EXCLUSIONS],
 }
 
 const INSTANCES: u32 = 96 * 96;
@@ -29,15 +28,18 @@ impl Grass {
     pub(super) fn new(
         device: &Device,
         camera_layout: &wgpu::BindGroupLayout,
+        field_layout: &wgpu::BindGroupLayout,
         format: TextureFormat,
         samples: u32,
-        runways: &[crate::Runway],
+        exclusions: Vec<crate::vegetation::Exclusion>,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("grass"),
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
                     include_str!("grass.wgsl"),
+                    "\n",
+                    include_str!("vegetation.wgsl"),
                     "\n",
                     include_str!("precipitation.wgsl")
                 )
@@ -59,7 +61,7 @@ impl Grass {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("grass"),
-            bind_group_layouts: &[Some(camera_layout), Some(&layout)],
+            bind_group_layouts: &[Some(camera_layout), Some(&layout), Some(field_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -113,23 +115,11 @@ impl Grass {
                 resource: buffer.as_entire_binding(),
             }],
         });
-        let mut stored = [([0.0; 4], [0.0; 4]); 4];
-        for (slot, runway) in stored.iter_mut().zip(runways) {
-            *slot = (
-                [
-                    runway.threshold.x as f32,
-                    runway.threshold.z as f32,
-                    runway.heading.sin() as f32,
-                    runway.heading.cos() as f32,
-                ],
-                [runway.length, runway.width * 0.5, 0.0, 0.0],
-            );
-        }
         Self {
             pipeline,
             buffer,
             bind,
-            runways: stored,
+            exclusions,
         }
     }
 
@@ -139,20 +129,32 @@ impl Grass {
         (1.0 - (height - 60.0) / 140.0).clamp(0.0, 1.0) as f32
     }
 
-    pub(super) fn draw(&self, queue: &Queue, pass: &mut wgpu::RenderPass<'_>, camera: glam::DVec3) {
-        let fade = Self::fade(camera.y);
+    pub(super) fn draw(
+        &self,
+        queue: &Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: glam::DVec3,
+        height_above_ground: f64,
+        field: &crate::vegetation::GroundField,
+    ) {
+        let fade = Self::fade(height_above_ground);
         if fade <= 0.0 {
             return;
         }
-        let uniform = GrassUniform {
+        let mut uniform = GrassUniform {
             centre: [camera.x as f32, camera.z as f32, RADIUS, fade],
             camera_position: [camera.x as f32, camera.z as f32, camera.y as f32, 0.0],
-            runway_origin: self.runways.map(|runway| runway.0),
-            runway_size: self.runways.map(|runway| runway.1),
+            exclusion_origin: [[0.0; 4]; crate::vegetation::MAX_EXCLUSIONS],
+            exclusion_size: [[0.0; 4]; crate::vegetation::MAX_EXCLUSIONS],
         };
+        for (index, (origin, size)) in self.exclusions.iter().enumerate() {
+            uniform.exclusion_origin[index] = *origin;
+            uniform.exclusion_size[index] = *size;
+        }
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&uniform));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(1, &self.bind, &[]);
+        pass.set_bind_group(2, field.bind(), &[]);
         pass.draw(0..12, 0..INSTANCES);
     }
 }
@@ -174,6 +176,8 @@ mod tests {
     fn grass_shader_is_valid_wgsl() {
         let shader = naga::front::wgsl::parse_str(concat!(
             include_str!("grass.wgsl"),
+            "\n",
+            include_str!("vegetation.wgsl"),
             "\n",
             include_str!("precipitation.wgsl")
         ))
@@ -284,7 +288,11 @@ mod tests {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let render = |grass: &Grass, height: f64| -> Vec<u8> {
+        let render = |grass: &Grass,
+                      field: &crate::vegetation::GroundField,
+                      height: f64,
+                      agl: f64|
+         -> Vec<u8> {
             let mut encoder = device.create_command_encoder(&Default::default());
             {
                 let view = target.create_view(&Default::default());
@@ -318,7 +326,13 @@ mod tests {
                     multiview_mask: None,
                 });
                 pass.set_bind_group(0, &camera_bind, &[]);
-                grass.draw(&queue, &mut pass, glam::DVec3::new(0.0, height, 0.0));
+                grass.draw(
+                    &queue,
+                    &mut pass,
+                    glam::DVec3::new(0.0, height, 0.0),
+                    agl,
+                    field,
+                );
             }
             encoder.copy_texture_to_buffer(
                 target.as_image_copy(),
@@ -353,35 +367,86 @@ mod tests {
                 .filter(|p| p[1] > p[0] + 12 && p[1] > p[2] + 12)
                 .count()
         };
-        let open = Grass::new(
-            &device,
-            &camera_layout,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            1,
-            &[],
-        );
-        let runway = Grass::new(
-            &device,
-            &camera_layout,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            1,
+        let flat = crate::vegetation::GroundField::new(&device, &queue, None);
+        let make_grass = |exclusions| {
+            Grass::new(
+                &device,
+                &camera_layout,
+                flat.layout(),
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                1,
+                exclusions,
+            )
+        };
+        let open = make_grass(Vec::new());
+        let runway = make_grass(crate::vegetation::exclusions(
             &[crate::Runway {
                 threshold: glam::DVec3::new(0.0, 0.0, -100.0),
                 heading: 0.0,
                 length: 3000.0,
                 width: 45.0,
             }],
-        );
-        let open_image = render(&open, 2.0);
-        let runway_image = render(&runway, 2.0);
-        let high_image = render(&open, 300.0);
-        let (open_green, runway_green, high_green) = (
+            &[],
+            &[],
+            false,
+        ));
+        let apron = make_grass(crate::vegetation::exclusions(
+            &[],
+            &[],
+            &[crate::Apron {
+                vertices: vec![
+                    glam::DVec3::new(-100.0, 0.0, -10.0),
+                    glam::DVec3::new(100.0, 0.0, -10.0),
+                    glam::DVec3::new(100.0, 0.0, 200.0),
+                    glam::DVec3::new(-100.0, 0.0, 200.0),
+                ],
+                indices: vec![0, 1, 2, 0, 2, 3],
+            }],
+            false,
+        ));
+        let terrain = |class: u8, height: f64| crate::TerrainMesh {
+            vertices: vec![
+                glam::DVec3::new(-1000.0, height, -1000.0),
+                glam::DVec3::new(1000.0, height, -1000.0),
+                glam::DVec3::new(1000.0, height, 1000.0),
+                glam::DVec3::new(-1000.0, height, 1000.0),
+            ],
+            normals: vec![glam::DVec3::Y; 4],
+            land_classes: vec![Some(class); 4],
+            texture_sets: vec![None; 4],
+            textures: Default::default(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        let raised = crate::vegetation::GroundField::new(&device, &queue, Some(&terrain(20, 30.0)));
+        let water = crate::vegetation::GroundField::new(&device, &queue, Some(&terrain(0, 0.0)));
+        let open_image = render(&open, &flat, 2.0, 2.0);
+        let runway_image = render(&runway, &flat, 2.0, 2.0);
+        let apron_image = render(&apron, &flat, 2.0, 2.0);
+        let high_image = render(&open, &flat, 300.0, 300.0);
+        // Camera 32 m up over 30 m terrain: blades conform to the
+        // raised ground instead of sitting on the airport plane.
+        let raised_image = render(&open, &raised, 32.0, 2.0);
+        let buried_image = render(&open, &flat, 32.0, 2.0);
+        let water_image = render(&open, &water, 2.0, 2.0);
+        let (
+            open_green,
+            runway_green,
+            apron_green,
+            high_green,
+            raised_green,
+            buried_green,
+            water_green,
+        ) = (
             green_pixels(&open_image),
             green_pixels(&runway_image),
+            green_pixels(&apron_image),
             green_pixels(&high_image),
+            green_pixels(&raised_image),
+            green_pixels(&buried_image),
+            green_pixels(&water_image),
         );
         eprintln!(
-            "grass green pixels of {} instances: open {open_green}, runway excluded {runway_green}, at 300 m {high_green}",
+            "grass green pixels of {} instances: open {open_green}, runway excluded {runway_green}, apron excluded {apron_green}, at 300 m {high_green}, raised terrain {raised_green}, flat field at same camera {buried_green}, water {water_green}",
             INSTANCES
         );
         image::save_buffer(
@@ -398,11 +463,23 @@ mod tests {
             runway_green < open_green / 2,
             "runway exclusion failed: {runway_green} vs {open_green}"
         );
+        assert!(
+            apron_green < open_green / 4,
+            "apron exclusion failed: {apron_green} vs {open_green}"
+        );
         assert_eq!(high_green, 0, "grass drawn at altitude");
+        assert!(
+            raised_green > open_green / 2 && buried_green < raised_green / 4,
+            "grass does not conform to terrain height: raised {raised_green}, flat {buried_green}"
+        );
+        assert!(
+            water_green < open_green / 10,
+            "grass grows on water: {water_green} vs {open_green}"
+        );
         // Relative software cost of one grass draw.
         let start = std::time::Instant::now();
         for _ in 0..8 {
-            render(&open, 2.0);
+            render(&open, &flat, 2.0, 2.0);
         }
         eprintln!(
             "offscreen cost ms/frame at 512x256 (relative, software, incl readback): grass {:.2}",
