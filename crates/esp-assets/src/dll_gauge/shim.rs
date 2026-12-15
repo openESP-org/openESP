@@ -112,6 +112,44 @@ pub fn lookup(dll: &str, name: Option<&str>, ordinal: Option<u16>) -> Option<usi
         ("kernel32", "LoadLibraryA") => load_library_denied as *const () as usize,
         ("kernel32", "LoadLibraryW") => load_library_denied as *const () as usize,
         ("kernel32", "FreeLibrary") => one1 as *const () as usize,
+        ("kernel32", "DisableThreadLibraryCalls") => one1 as *const () as usize,
+        ("kernel32", "CreateEventW") => create_event as *const () as usize,
+        ("kernel32", "CreateEventA") => create_event as *const () as usize,
+        ("kernel32", "SetEvent") => one1 as *const () as usize,
+        ("kernel32", "ResetEvent") => one1 as *const () as usize,
+        ("kernel32", "WaitForSingleObject") => zero2 as *const () as usize,
+        ("kernel32", "ReadFile") => zero as *const () as usize,
+        ("kernel32", "WriteFile") => zero as *const () as usize,
+        ("kernel32", "CancelIo") => one1 as *const () as usize,
+        ("kernel32", "BindIoCompletionCallback") => zero3 as *const () as usize,
+        ("kernel32", "FormatMessageA") => zero as *const () as usize,
+        ("kernel32", "FormatMessageW") => zero as *const () as usize,
+        ("kernel32", "GetEnvironmentVariableA") => zero3 as *const () as usize,
+        ("kernel32", "GetEnvironmentVariableW") => zero3 as *const () as usize,
+        ("kernel32", "GetCurrentDirectoryW") => zero2 as *const () as usize,
+        ("kernel32", "GetPrivateProfileIntA") => private_profile_int as *const () as usize,
+        ("kernel32", "GetPrivateProfileStringA") => private_profile_string as *const () as usize,
+        ("kernel32", "GetPrivateProfileStringW") => private_profile_string_w as *const () as usize,
+        ("kernel32", "GetPrivateProfileSectionW") => zero as *const () as usize,
+        ("kernel32", "TerminateProcess") => terminate_process as *const () as usize,
+        ("kernel32", "WaitNamedPipeW") => zero2 as *const () as usize,
+        ("kernel32", "lstrcmpiA") => crt_strcmp as *const () as usize,
+        ("kernel32", "lstrcmpA") => crt_strcmp as *const () as usize,
+        ("kernel32", "lstrcmpiW") => wide_strcmp as *const () as usize,
+        ("kernel32", "lstrcmpW") => wide_strcmp as *const () as usize,
+        ("advapi32", "RegOpenKeyExW") => reg_denied as *const () as usize,
+        ("advapi32", "RegOpenKeyExA") => reg_denied as *const () as usize,
+        ("advapi32", "RegQueryValueExW") => reg_denied as *const () as usize,
+        ("advapi32", "RegQueryValueExA") => reg_denied as *const () as usize,
+        ("advapi32", "RegCloseKey") => zero1 as *const () as usize,
+        ("psapi", "GetModuleFileNameExA") => module_file_name_ex as *const () as usize,
+        ("shlwapi", "PathCombineW") => path_combine_w as *const () as usize,
+        ("shlwapi", "PathRemoveFileSpecA") => path_remove_spec_a as *const () as usize,
+        ("version", "GetFileVersionInfoSizeA") => zero2 as *const () as usize,
+        ("version", "GetFileVersionInfoA") => zero as *const () as usize,
+        ("version", "VerQueryValueA") => zero as *const () as usize,
+        ("ole32", "CoTaskMemFree") => noop1 as *const () as usize,
+        ("shell32", "SHGetKnownFolderPath") => zero as *const () as usize,
         // CRT: memory and strings, also under api-ms-win-crt-*
         (_, "malloc") => crt_malloc as *const () as usize,
         (_, "calloc") => crt_calloc as *const () as usize,
@@ -172,6 +210,22 @@ pub fn lookup(dll: &str, name: Option<&str>, ordinal: Option<u16>) -> Option<usi
         (_, "_execute_onexit_table") => execute_onexit as *const () as usize,
         (_, "_initterm") => initterm as *const () as usize,
         (_, "_initterm_e") => initterm_e as *const () as usize,
+        (_, "_itoa_s") => itoa_s as *const () as usize,
+        (_, "_wtoi") => wtoi as *const () as usize,
+        (_, "strtoul") => strtoul as *const () as usize,
+        (_, "strtol") => strtoul as *const () as usize,
+        (_, "strcat_s") => strcat_s as *const () as usize,
+        (_, "strncpy_s") => strncpy_s as *const () as usize,
+        (_, "wcscpy_s") => wcscpy_s as *const () as usize,
+        (_, "_wcsicmp") => wide_strcmp as *const () as usize,
+        (_, "wcscmp") => wide_strcmp as *const () as usize,
+        (_, "__stdio_common_vsprintf_s") => stdio_vsprintf as *const () as usize,
+        (_, "__stdio_common_vswprintf") => zero as *const () as usize,
+        (_, "_invalid_parameter_noinfo_noreturn") => crt_abort as *const () as usize,
+        (_, "_callnewh") => zero1 as *const () as usize,
+        (_, "__std_exception_copy") => noop1 as *const () as usize,
+        (_, "__std_exception_destroy") => noop1 as *const () as usize,
+        (_, "__std_type_info_destroy_list") => noop1 as *const () as usize,
         (_, "_lock") => noop1 as *const () as usize,
         (_, "_unlock") => noop1 as *const () as usize,
         (_, "_seh_filter_dll") => zero2 as *const () as usize,
@@ -1061,4 +1115,145 @@ extern "win64" fn initterm_e(first: *const usize, last: *const usize) -> i32 {
 extern "win64" fn errno_ptr() -> *mut i32 {
     with_state(|state| &mut state.last_error as *mut u32 as *mut i32)
         .unwrap_or(std::ptr::null_mut())
+}
+
+extern "win64" fn create_event(_security: usize, _manual: i32, _initial: i32, _name: usize) -> usize {
+    note_once("CreateEvent", "events are fake handles; waits return immediately".into());
+    0x2_0000
+}
+extern "win64" fn private_profile_int(_section: usize, _key: usize, default: i32, _file: usize) -> i32 {
+    default
+}
+extern "win64" fn private_profile_string(
+    _section: usize,
+    _key: usize,
+    default: *const u8,
+    buffer: *mut u8,
+    size: u32,
+    _file: usize,
+) -> u32 {
+    let text = unsafe { shim_string(default) }.unwrap_or_default();
+    write_c_string(buffer, size, &text)
+}
+extern "win64" fn private_profile_string_w(
+    _section: usize,
+    _key: usize,
+    default: *const u16,
+    buffer: *mut u16,
+    size: u32,
+    _file: usize,
+) -> u32 {
+    let text = unsafe { shim_wide_string(default) }.unwrap_or_default();
+    if buffer.is_null() || size == 0 {
+        return 0;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let count = wide.len().min(size as usize - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), buffer, count);
+        *buffer.add(count) = 0;
+    }
+    count as u32
+}
+extern "win64" fn terminate_process(_process: usize, _code: u32) -> i32 {
+    note_once("TerminateProcess", "gauge tried to terminate the process; ignored".into());
+    0
+}
+extern "win64" fn wide_strcmp(a: *const u16, b: *const u16) -> i32 {
+    let a = unsafe { shim_wide_string(a) }.unwrap_or_default().to_ascii_lowercase();
+    let b = unsafe { shim_wide_string(b) }.unwrap_or_default().to_ascii_lowercase();
+    match a.cmp(&b) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+extern "win64" fn reg_denied(_a: usize, _b: usize, _c: usize, _d: usize, _e: usize) -> i32 {
+    note_once("registry", "registry access is denied in the gauge shim".into());
+    2 // ERROR_FILE_NOT_FOUND
+}
+extern "win64" fn module_file_name_ex(
+    _process: usize,
+    _module: usize,
+    buffer: *mut u8,
+    size: u32,
+) -> u32 {
+    get_module_file_name_a(0, buffer, size)
+}
+extern "win64" fn path_combine_w(dest: *mut u16, dir: *const u16, file: *const u16) -> *mut u16 {
+    let dir = unsafe { shim_wide_string(dir) }.unwrap_or_default();
+    let file = unsafe { shim_wide_string(file) }.unwrap_or_default();
+    let joined = if dir.is_empty() || file.contains(':') {
+        file
+    } else {
+        format!("{}\\{file}", dir.trim_end_matches('\\'))
+    };
+    let wide: Vec<u16> = joined.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), dest, wide.len()) };
+    dest
+}
+extern "win64" fn path_remove_spec_a(path: *mut u8) -> i32 {
+    let text = unsafe { shim_string(path) }.unwrap_or_default();
+    if let Some(at) = text.rfind(['\\', '/']) {
+        write_c_string(path, u32::MAX, &text[..at]);
+        1
+    } else {
+        0
+    }
+}
+extern "win64" fn itoa_s(value: i32, buffer: *mut u8, size: usize, radix: i32) -> i32 {
+    let text = match radix {
+        16 => format!("{value:x}"),
+        _ => value.to_string(),
+    };
+    write_c_string(buffer, size as u32, &text);
+    0
+}
+extern "win64" fn wtoi(ptr: *const u16) -> i32 {
+    unsafe { shim_wide_string(ptr) }
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+extern "win64" fn strtoul(ptr: *const u8, end: *mut *const u8, radix: i32) -> u64 {
+    let text = unsafe { shim_string(ptr) }.unwrap_or_default();
+    let trimmed = text.trim_start();
+    let digits: String = trimmed
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    let value = u64::from_str_radix(&digits, radix.clamp(2, 36) as u32).unwrap_or(0);
+    if !end.is_null() {
+        unsafe { *end = ptr.add(text.len() - trimmed.len() + digits.len()) };
+    }
+    value
+}
+extern "win64" fn strcat_s(dest: *mut u8, size: usize, source: *const u8) -> i32 {
+    let current = crt_strlen(dest);
+    let text = c_bytes(source);
+    if current + text.len() + 1 > size {
+        return 34;
+    }
+    crt_strcat(dest, source);
+    0
+}
+extern "win64" fn strncpy_s(dest: *mut u8, size: usize, source: *const u8, count: usize) -> i32 {
+    let text = c_bytes(source);
+    let copied = text.len().min(count).min(size.saturating_sub(1));
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), dest, copied);
+        *dest.add(copied) = 0;
+    }
+    0
+}
+extern "win64" fn wcscpy_s(dest: *mut u16, size: usize, source: *const u16) -> i32 {
+    let text = unsafe { shim_wide_string(source) }.unwrap_or_default();
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    if wide.len() + 1 > size {
+        return 34;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dest, wide.len());
+        *dest.add(wide.len()) = 0;
+    }
+    0
 }

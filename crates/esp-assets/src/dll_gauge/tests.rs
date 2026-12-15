@@ -119,3 +119,14 @@ fn synthetic_gauge_loads_updates_and_draws() {
     // Drop runs PRE_KILL, module_deinit and atexit handlers.
     drop(module);
 }
+
+/// Manual check against a real module, parse only:
+/// OPENESP_TEST_GAUGE=/path/to/module.gau cargo test -p esp-assets analyze_real -- --ignored --nocapture
+#[test]
+#[ignore]
+fn analyze_real_module() {
+    let path = std::env::var("OPENESP_TEST_GAUGE").expect("set OPENESP_TEST_GAUGE");
+    let bytes = std::fs::read(&path).unwrap();
+    let report = analyze(&bytes).unwrap();
+    println!("{path}: {report:#?}");
+}

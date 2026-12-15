@@ -502,24 +502,25 @@ fn read_linkage(image: &loader::Image, linkage: usize) -> Result<(usize, usize, 
         if read_u32(linkage) != 0x13 {
             bail!("unsupported gauge module version {:#x}", read_u32(linkage));
         }
-        let module_init = read_ptr(linkage + 8);
-        let module_deinit = read_ptr(linkage + 16);
+        // gauges.h packs to 4 bytes: pointers are unaligned.
+        let module_init = read_ptr(linkage + 4);
+        let module_deinit = read_ptr(linkage + 12);
         let mut gauges = Vec::new();
         for index in 0..1024 {
-            let header = read_ptr(linkage + 40 + index * 8);
+            let header = read_ptr(linkage + 32 + index * 8);
             if header == 0 {
                 return Ok((module_init, module_deinit, gauges));
             }
             if !image.contains(header) {
                 bail!("gauge header pointer {header:#x} is outside the module");
             }
-            let name_ptr = read_ptr(header + 8);
+            let name_ptr = read_ptr(header + 4);
             let name = read_c_string(image, name_ptr).unwrap_or_default();
             gauges.push(GaugeEntry {
                 name,
                 header,
-                callback: read_ptr(header + 136),
-                mouse_rect: read_ptr(header + 128),
+                callback: read_ptr(header + 132),
+                mouse_rect: read_ptr(header + 124),
                 canvas: Arc::new(Mutex::new(RgbaImage::new(256, 256))),
                 installed: false,
             });

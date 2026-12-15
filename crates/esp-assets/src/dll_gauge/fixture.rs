@@ -47,8 +47,8 @@ impl Asm {
 // distances are patched once both bodies exist.
 
 fn panels_call(asm: &mut Asm, import_table: u32, slot: u32) {
-    // mov rax, [rip + ImportTable + 8]
-    asm.rip(&[0x48, 0x8b, 0x05], import_table + 8);
+    // mov rax, [rip + ImportTable + 4] (packed entry)
+    asm.rip(&[0x48, 0x8b, 0x05], import_table + 4);
     // call qword ptr [rax + slot * 8]
     asm.emit(&[0xff, 0x90]);
     asm.emit(&(slot * 8).to_le_bytes());
@@ -293,11 +293,11 @@ pub fn synthetic_gauge() -> Vec<u8> {
     }
     let reloc_rva = RDATA + rdata.len() as u32;
     let reloc_offsets: [u16; 5] = [
-        (linkage - DATA + 8) as u16,
-        (linkage - DATA + 16) as u16,
-        (linkage - DATA + 40) as u16,
-        (gauge_header - DATA + 8) as u16,
-        (gauge_header - DATA + 136) as u16,
+        (linkage - DATA + 4) as u16,
+        (linkage - DATA + 12) as u16,
+        (linkage - DATA + 32) as u16,
+        (gauge_header - DATA + 4) as u16,
+        (gauge_header - DATA + 132) as u16,
     ];
     rdata.extend_from_slice(&DATA.to_le_bytes());
     rdata.extend_from_slice(&((8 + reloc_offsets.len() * 2) as u32).to_le_bytes());
@@ -318,14 +318,15 @@ pub fn synthetic_gauge() -> Vec<u8> {
     };
     put32(&mut data, import_table, 0x0f);
     put32(&mut data, linkage, 0x13);
-    put64(&mut data, linkage + 8, BASE + u64::from(init_rva));
-    put64(&mut data, linkage + 16, BASE + u64::from(deinit_rva));
-    put32(&mut data, linkage + 32, 0x0009_0000); // FS9LINK_VERSION-ish
-    put64(&mut data, linkage + 40, BASE + u64::from(gauge_header));
+    // gauges.h packs to 4 bytes even in 64-bit modules.
+    put64(&mut data, linkage + 4, BASE + u64::from(init_rva));
+    put64(&mut data, linkage + 12, BASE + u64::from(deinit_rva));
+    put32(&mut data, linkage + 28, 0x0000_0900); // FS9LINK_VERSION
+    put64(&mut data, linkage + 32, BASE + u64::from(gauge_header));
     put32(&mut data, gauge_header, 700);
-    put64(&mut data, gauge_header + 8, BASE + u64::from(str_gauge_name));
-    put32(&mut data, gauge_header + 84, 80);
-    put64(&mut data, gauge_header + 136, BASE + u64::from(callback_rva));
+    put64(&mut data, gauge_header + 4, BASE + u64::from(str_gauge_name));
+    put32(&mut data, gauge_header + 80, 80);
+    put64(&mut data, gauge_header + 132, BASE + u64::from(callback_rva));
 
     assemble(code, rdata, data, entry_rva, import_dir_rva, export_dir_rva, reloc_rva, reloc_size)
 }

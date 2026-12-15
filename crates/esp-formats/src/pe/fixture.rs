@@ -117,7 +117,7 @@ pub(crate) fn build(is_64: bool, gauges: &[GaugeSpec], resources: bool) -> Fixtu
         usage_off,
         header_size,
     ) = if is_64 {
-        (8, 16, 24, 84, 128, 136, 160, 184)
+        (4, 12, 20, 80, 124, 132, 152, 176)
     } else {
         (4, 8, 12, 44, 88, 92, 104, 124)
     };
@@ -156,7 +156,8 @@ pub(crate) fn build(is_64: bool, gauges: &[GaugeSpec], resources: bool) -> Fixtu
         gauge_header_rvas.push(header_rva);
     }
 
-    let import_entry_size = if is_64 { 16 } else { 8 };
+    // GAUGESIMPORT entries pack to 4 bytes too: id, then pointer.
+    let import_entry_size = if is_64 { 12 } else { 8 };
     let (import_table_rva, import_table) = rdata.alloc(2 * import_entry_size, pointer_size);
     rdata.put_u32(import_table, 0x0f);
 
@@ -252,7 +253,7 @@ pub(crate) fn build(is_64: bool, gauges: &[GaugeSpec], resources: bool) -> Fixtu
 
     // Linkage last, so its null terminator is the final slot in .rdata.
     let (init_off, deinit_off, flags_off, fs9link_off, gauges_off) = if is_64 {
-        (8, 16, 24, 32, 40)
+        (4, 12, 20, 28, 32)
     } else {
         (4, 8, 12, 20, 24)
     };

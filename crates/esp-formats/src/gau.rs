@@ -128,8 +128,10 @@ impl GaugeModule {
     }
 }
 
-/// Field offsets for GAUGESLINKAGE and the FS700 GAUGEHDR layout, computed
-/// with the C alignment rules for the image pointer size.
+/// Field offsets for GAUGESLINKAGE and the FS700 GAUGEHDR layout.
+/// gauges.h packs these structs to 4-byte alignment even in 64-bit
+/// modules, so pointers sit at unaligned offsets; verified against
+/// a real Prepar3D v4 gauge module.
 struct Layout {
     module_init: usize,
     module_deinit: usize,
@@ -154,24 +156,24 @@ impl Layout {
         }
         // GAUGESLINKAGE: UINT32 version, init, deinit, UINT32 flags,
         // UINT32 priority, UINT32 fs9link_version, then the gauge array.
-        let module_init = align(4, pointer);
+        let module_init = align(4, 4);
         let module_deinit = module_init + pointer;
         let flags = module_deinit + pointer;
         let priority = flags + 4;
         let fs9link_version = flags + 8;
-        let gauges = align(fs9link_version + 4, pointer);
+        let gauges = align(fs9link_version + 4, 4);
         // GAUGEHDR: UINT32 version, name, elements, seven routines,
-        // reserved_1[4], size_x_mm, reserved_2[40], mouse_rect, callback,
+        // reserved_1, size_x_mm, reserved_2[40], mouse_rect, callback,
         // UINT32 user_data, parameters, usage, reserved_3[16].
-        let name = align(4, pointer);
+        let name = align(4, 4);
         let elements = name + pointer;
         let routines = elements + pointer;
         let reserved_1 = routines + 7 * pointer;
         let size_x_mm = reserved_1 + 4;
-        let mouse_rect = align(size_x_mm + 4 + 40, pointer);
+        let mouse_rect = align(size_x_mm + 4 + 40, 4);
         let callback = mouse_rect + pointer;
         let user_data = callback + pointer;
-        let parameters = align(user_data + 4, pointer);
+        let parameters = align(user_data + 4, 4);
         let usage = parameters + pointer;
         let header_size = usage + pointer + 16;
         Self {

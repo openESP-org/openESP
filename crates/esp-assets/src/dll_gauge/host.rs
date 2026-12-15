@@ -137,8 +137,9 @@ pub fn fill_panels(state: &mut ModuleState) {
 }
 
 /// Write our PANELS pointer into the module ImportTable. Entries
-/// are { UINT32 import_id, PPANELS panels }; id 0x0f is PANELS,
-/// a zero id terminates the table.
+/// are { UINT32 import_id, PPANELS panels } packed to 4 bytes, so
+/// the pointer sits at +4 and entries stride 12; id 0x0f is
+/// PANELS, a zero id terminates the table.
 pub fn publish_panels(
     state: &std::sync::Arc<std::sync::Mutex<ModuleState>>,
     image: &loader::Image,
@@ -152,7 +153,7 @@ pub fn publish_panels(
     let panels = state.lock().unwrap().panels.as_ptr() as usize;
     unsafe {
         for index in 0..64 {
-            let entry = table + index * 16;
+            let entry = table + index * 12;
             if !image.contains(entry) {
                 break;
             }
@@ -161,7 +162,7 @@ pub fn publish_panels(
                 break;
             }
             if id == 0x0f {
-                std::ptr::write_unaligned((entry + 8) as *mut usize, panels);
+                std::ptr::write_unaligned((entry + 4) as *mut usize, panels);
             }
         }
     }
