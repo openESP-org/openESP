@@ -48,6 +48,7 @@ struct App {
     simconnect: Option<esp_simconnect::Hub>,
     simconnect_facilities: Vec<esp_simconnect::Facility>,
     live_weather: Option<mpsc::Receiver<anyhow::Result<Vec<esp_weather::StationObservation>>>>,
+    weather_position: Option<Arc<std::sync::Mutex<(f64, f64)>>>,
     weather_stations: Vec<esp_weather::StationObservation>,
     weather_applied_at: Option<(f64, f64)>,
     cloud_drift: esp_weather::CloudDrift,
@@ -287,6 +288,22 @@ impl App {
                     }
                     Err(mpsc::TryRecvError::Disconnected) => self.live_weather = None,
                     Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if let Some(position) = &self.weather_position {
+                let read = |variables: &mut Variables, name| {
+                    variables
+                        .read(&Reference::new('A', name, Some("degrees")))
+                        .ok()
+                        .and_then(|value| value.number().ok())
+                        .filter(|value| value.is_finite())
+                };
+                if let (Some(latitude), Some(longitude)) = (
+                    read(&mut self.variables, "PLANE LATITUDE"),
+                    read(&mut self.variables, "PLANE LONGITUDE"),
+                ) && let Ok(mut current) = position.lock()
+                {
+                    *current = (latitude, longitude);
                 }
             }
             if !self.weather_stations.is_empty() {
@@ -1262,39 +1279,67 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         arguments.sea_level_temperature,
     );
     variables.set_number("AMBIENT VISIBILITY", "meters", 100_000.0);
+    let weather_position = arguments.live_weather.then(|| {
+        Arc::new(std::sync::Mutex::new((
+            arguments.latitude,
+            arguments.longitude,
+        )))
+    });
     let live_weather = if arguments.live_weather {
         let station = arguments
             .airport
             .clone()
             .context("live weather requires an airport")?;
-        let (latitude, longitude) = (arguments.latitude, arguments.longitude);
+        let position = weather_position.clone().unwrap();
         let (sender, receiver) = mpsc::channel();
         std::thread::Builder::new()
             .name("weather".into())
             .spawn(move || {
+                let started = Instant::now();
+                let mut follow = esp_weather::Follow::new(1.5, 600.0);
+                let mut fetched_once = false;
                 loop {
-                    // Area reports let weather blend between stations as
-                    // the aircraft moves. Offline or an empty area falls
-                    // back to the departure station, then to keeping the
-                    // previous conditions.
-                    let report =
-                        esp_weather::fetch_area(latitude, longitude, 1.5).or_else(|area| {
-                            esp_weather::fetch(&station)
-                                .map(|observation| {
-                                    vec![esp_weather::StationObservation {
-                                        observation,
-                                        latitude,
-                                        longitude,
-                                    }]
-                                })
-                                .map_err(|single| {
-                                    area.context(format!("single station: {single:#}"))
-                                })
-                        });
-                    if sender.send(report).is_err() {
-                        break;
+                    let (latitude, longitude) =
+                        position.lock().map(|value| *value).unwrap_or((0.0, 0.0));
+                    let now = started.elapsed().as_secs_f64();
+                    if follow.should_fetch(latitude, longitude, now) {
+                        // Area reports let weather blend between stations
+                        // as the aircraft moves, and the fetch centre
+                        // follows it on long flights. The departure
+                        // station is only a fallback before the first
+                        // successful area fetch; later failures keep the
+                        // previous station set.
+                        let report =
+                            esp_weather::fetch_area(latitude, longitude, follow.radius_degrees())
+                                .or_else(|area| {
+                                    if fetched_once {
+                                        Err(area)
+                                    } else {
+                                        esp_weather::fetch(&station)
+                                            .map(|observation| {
+                                                vec![esp_weather::StationObservation {
+                                                    observation,
+                                                    latitude,
+                                                    longitude,
+                                                }]
+                                            })
+                                            .map_err(|single| {
+                                                area.context(format!("single station: {single:#}"))
+                                            })
+                                    }
+                                });
+                        match &report {
+                            Ok(_) => {
+                                fetched_once = true;
+                                follow.record_success(latitude, longitude, now);
+                            }
+                            Err(_) => follow.record_failure(now),
+                        }
+                        if sender.send(report).is_err() {
+                            break;
+                        }
                     }
-                    std::thread::sleep(std::time::Duration::from_secs(600));
+                    std::thread::sleep(std::time::Duration::from_secs(5));
                 }
             })?;
         Some(receiver)
@@ -1350,6 +1395,7 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         simconnect,
         simconnect_facilities,
         live_weather,
+        weather_position,
         weather_stations: Vec::new(),
         weather_applied_at: None,
         cloud_drift: esp_weather::CloudDrift::default(),
@@ -1776,6 +1822,7 @@ mod tests {
             simconnect: None,
             simconnect_facilities: Vec::new(),
             live_weather: None,
+            weather_position: None,
             weather_stations: Vec::new(),
             weather_applied_at: None,
             cloud_drift: esp_weather::CloudDrift::default(),
