@@ -175,6 +175,46 @@ pub(crate) fn build(is_64: bool, gauges: &[GaugeSpec], resources: bool) -> Fixtu
     rdata.put_u32(export_directory + 36, ordinals_rva);
     let export_directory_size = ordinals_rva + 4 - export_directory_rva;
 
+    // Import directory: GDI32 by name and ordinal, KERNEL32 by name.
+    let gdi_name = rdata.c_string("GDI32.dll");
+    let kernel_name = rdata.c_string("KERNEL32.dll");
+    let hint_name = |rdata: &mut SectionBuilder, hint: u16, name: &str| {
+        let (rva, offset) = rdata.alloc(2 + name.len() + 1, 2);
+        rdata.put_u16(offset, hint);
+        rdata.bytes[offset + 2..offset + 2 + name.len()].copy_from_slice(name.as_bytes());
+        rva
+    };
+    let bitblt = hint_name(&mut rdata, 7, "BitBlt");
+    let get_module = hint_name(&mut rdata, 3, "GetModuleHandleA");
+    let ordinal_flag: u64 = if is_64 { 1 << 63 } else { 1 << 31 };
+    let thunk_table = |rdata: &mut SectionBuilder, values: &[u64]| {
+        let (rva, offset) = rdata.alloc((values.len() + 1) * pointer_size, pointer_size);
+        for (index, value) in values.iter().enumerate() {
+            rdata.put_ptr(offset + index * pointer_size, *value, is_64);
+        }
+        rva
+    };
+    let gdi_values = [u64::from(bitblt), ordinal_flag | 42];
+    let kernel_values = [u64::from(get_module)];
+    let gdi_lookup = thunk_table(&mut rdata, &gdi_values);
+    let gdi_first = thunk_table(&mut rdata, &gdi_values);
+    let kernel_lookup = thunk_table(&mut rdata, &kernel_values);
+    let kernel_first = thunk_table(&mut rdata, &kernel_values);
+    let (import_directory_rva, import_directory) = rdata.alloc(3 * 20, 4);
+    for (index, (lookup, name, first)) in [
+        (gdi_lookup, gdi_name, gdi_first),
+        (kernel_lookup, kernel_name, kernel_first),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let at = import_directory + index * 20;
+        rdata.put_u32(at, *lookup);
+        rdata.put_u32(at + 12, *name);
+        rdata.put_u32(at + 16, *first);
+    }
+    let import_directory_size = 3 * 20;
+
     // Linkage last, so its null terminator is the final slot in .rdata.
     let (init_off, deinit_off, flags_off, fs9link_off, gauges_off) = if is_64 {
         (8, 16, 24, 32, 40)
@@ -277,6 +317,9 @@ pub(crate) fn build(is_64: bool, gauges: &[GaugeSpec], resources: bool) -> Fixtu
     bytes[directories - 4..directories].copy_from_slice(&16u32.to_le_bytes());
     bytes[directories..directories + 4].copy_from_slice(&export_directory_rva.to_le_bytes());
     bytes[directories + 4..directories + 8].copy_from_slice(&export_directory_size.to_le_bytes());
+    bytes[directories + 8..directories + 12].copy_from_slice(&import_directory_rva.to_le_bytes());
+    bytes[directories + 12..directories + 16]
+        .copy_from_slice(&(import_directory_size as u32).to_le_bytes());
     if resources {
         bytes[directories + 16..directories + 20].copy_from_slice(&RSRC_VA.to_le_bytes());
         bytes[directories + 20..directories + 24]

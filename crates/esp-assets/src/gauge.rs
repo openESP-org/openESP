@@ -46,6 +46,9 @@ pub struct DllGaugeReport {
     pub reference: String,
     pub module_file: String,
     pub architecture: Option<esp_formats::pe::Architecture>,
+    /// DLLs and functions the module imports: the host surface that
+    /// executing it would need. Empty when the module was unreadable.
+    pub imports: Vec<esp_formats::pe::Import>,
     pub outcome: DllGaugeOutcome,
 }
 
@@ -172,6 +175,7 @@ fn dll_gauge(
                     reference: reference.to_owned(),
                     module_file,
                     architecture: Some(dll.module.architecture),
+                    imports: dll.module.imports.clone(),
                     outcome,
                 }),
             ))
@@ -184,6 +188,7 @@ fn dll_gauge(
                     reference: reference.to_owned(),
                     module_file: String::new(),
                     architecture: None,
+                    imports: Vec::new(),
                     outcome: DllGaugeOutcome::Unreadable {
                         error: format!("{error:#}"),
                     },

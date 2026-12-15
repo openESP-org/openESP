@@ -9,6 +9,8 @@ pub(crate) mod fixture;
 
 const MAX_SECTIONS: usize = 96;
 const MAX_EXPORTS: u32 = 65_536;
+const MAX_IMPORTS: usize = 1024;
+const MAX_IMPORTED_FUNCTIONS: usize = 65_536;
 const MAX_RESOURCE_ENTRIES: usize = 65_536;
 const MAX_RESOURCE_DEPTH: usize = 8;
 const MAX_STRING: usize = 1024;
@@ -75,6 +77,21 @@ pub struct Export {
     pub forwarded: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedFunction {
+    pub name: Option<String>,
+    pub ordinal: Option<u16>,
+    pub hint: u16,
+}
+
+/// One imported DLL and the functions this image needs from it. For a
+/// gauge module this is the host surface execution would have to provide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import {
+    pub dll: String,
+    pub functions: Vec<ImportedFunction>,
+}
+
 /// One RT_BITMAP resource. The data is a DIB: a BITMAPINFOHEADER followed
 /// by colour table and pixels, with no BITMAPFILEHEADER in front.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +116,7 @@ pub struct Pe<'a> {
     pub image_base: u64,
     pub sections: Vec<Section>,
     exports: Vec<Export>,
+    imports: Vec<Import>,
     size_of_headers: u32,
     pointer_size: usize,
     resource_directory: Option<(u32, u32)>,
@@ -197,6 +215,7 @@ impl<'a> Pe<'a> {
             Ok((rva != 0).then_some((rva, size)))
         };
         let export_directory = directory(0)?;
+        let import_directory = directory(1)?;
         let resource_directory = directory(2)?;
 
         let section_table = optional + optional_size;
@@ -230,12 +249,16 @@ impl<'a> Pe<'a> {
             image_base,
             sections,
             exports: Vec::new(),
+            imports: Vec::new(),
             size_of_headers,
             pointer_size: if is_64 { 8 } else { 4 },
             resource_directory,
         };
         if let Some((rva, size)) = export_directory {
             pe.exports = pe.parse_exports(rva, size)?;
+        }
+        if let Some((rva, size)) = import_directory {
+            pe.imports = pe.parse_imports(rva, size)?;
         }
         Ok(pe)
     }
@@ -250,6 +273,10 @@ impl<'a> Pe<'a> {
 
     pub fn exports(&self) -> &[Export] {
         &self.exports
+    }
+
+    pub fn imports(&self) -> &[Import] {
+        &self.imports
     }
 
     pub fn export(&self, name: &str) -> Option<&Export> {
@@ -419,6 +446,89 @@ impl<'a> Pe<'a> {
             export.name = Some(name);
         }
         Ok(exports)
+    }
+
+    fn parse_imports(&self, rva: u32, size: u32) -> Result<Vec<Import>> {
+        let descriptors = (size as usize) / 20;
+        if descriptors > MAX_IMPORTS + 1 {
+            return Err(Error::Count {
+                what: "import",
+                count: descriptors as u64,
+                limit: MAX_IMPORTS as u64,
+            });
+        }
+        let ordinal_flag = 1u64 << (self.pointer_size * 8 - 1);
+        let mut imports = Vec::new();
+        for index in 0..descriptors {
+            let offset = rva
+                .checked_add((index * 20) as u32)
+                .ok_or(Error::Invalid("import directory overflows"))?;
+            let raw = self.read_rva(offset, 20)?;
+            let field =
+                |at: usize| u32::from_le_bytes(raw[at..at + 4].try_into().expect("4 bytes"));
+            let (lookup, name_rva, first_thunk) = (field(0), field(12), field(16));
+            if lookup == 0 && name_rva == 0 && first_thunk == 0 {
+                return Ok(imports);
+            }
+            if imports.len() >= MAX_IMPORTS {
+                return Err(Error::Count {
+                    what: "import",
+                    count: imports.len() as u64 + 1,
+                    limit: MAX_IMPORTS as u64,
+                });
+            }
+            let dll = self.c_string_rva(name_rva)?;
+            if dll.is_empty() {
+                return Err(Error::InvalidString("empty import dll name"));
+            }
+            let thunks = if lookup != 0 { lookup } else { first_thunk };
+            let mut functions = Vec::new();
+            if thunks != 0 {
+                for entry in 0..=MAX_IMPORTED_FUNCTIONS {
+                    if entry == MAX_IMPORTED_FUNCTIONS {
+                        return Err(Error::Count {
+                            what: "imported function",
+                            count: entry as u64 + 1,
+                            limit: MAX_IMPORTED_FUNCTIONS as u64,
+                        });
+                    }
+                    let at = thunks
+                        .checked_add((entry * self.pointer_size) as u32)
+                        .ok_or(Error::Invalid("import thunk table overflows"))?;
+                    let value = self.pointer_rva(at)?;
+                    if value == 0 {
+                        break;
+                    }
+                    if value & ordinal_flag != 0 {
+                        functions.push(ImportedFunction {
+                            name: None,
+                            ordinal: Some(value as u16),
+                            hint: 0,
+                        });
+                    } else {
+                        let hint_name = u32::try_from(value)
+                            .map_err(|_| Error::Invalid("import hint/name rva overflows"))?;
+                        let hint_bytes = self.read_rva(hint_name, 2)?;
+                        let hint = u16::from_le_bytes(hint_bytes.try_into().expect("2 bytes"));
+                        let name = self.c_string_rva(
+                            hint_name
+                                .checked_add(2)
+                                .ok_or(Error::Invalid("import name overflows"))?,
+                        )?;
+                        if name.is_empty() {
+                            return Err(Error::InvalidString("empty imported function name"));
+                        }
+                        functions.push(ImportedFunction {
+                            name: Some(name),
+                            ordinal: None,
+                            hint,
+                        });
+                    }
+                }
+            }
+            imports.push(Import { dll, functions });
+        }
+        Err(Error::Invalid("import directory has no null descriptor"))
     }
 
     pub fn bitmap_resources(&self) -> Result<Vec<BitmapResource<'a>>> {

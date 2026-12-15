@@ -4,7 +4,7 @@
 //! imports through ImportTable, and the element drawing services behind
 //! the gauge routines, none of which exist here yet.
 
-use crate::pe::{Architecture, Pe};
+use crate::pe::{Architecture, Import, Pe};
 
 const MODULE_VERSION: u32 = 0x13;
 const MAX_GAUGES: usize = 1024;
@@ -48,6 +48,7 @@ pub struct GaugeModule {
     pub priority: u32,
     pub fs9link_version: u32,
     pub has_import_table: bool,
+    pub imports: Vec<Import>,
     pub gauges: Vec<GaugeHeader>,
 }
 
@@ -96,6 +97,7 @@ impl GaugeModule {
                     priority,
                     fs9link_version,
                     has_import_table: pe.export("ImportTable").is_some(),
+                    imports: pe.imports().to_vec(),
                     gauges,
                 });
             }
@@ -262,6 +264,20 @@ mod tests {
         assert_eq!(module.priority, 9);
         assert_eq!(module.fs9link_version, 7);
         assert!(module.has_import_table);
+        assert_eq!(module.imports.len(), 2);
+        assert_eq!(module.imports[0].dll, "GDI32.dll");
+        assert_eq!(module.imports[0].functions.len(), 2);
+        assert_eq!(
+            module.imports[0].functions[0].name.as_deref(),
+            Some("BitBlt")
+        );
+        assert_eq!(module.imports[0].functions[0].hint, 7);
+        assert_eq!(module.imports[0].functions[1].ordinal, Some(42));
+        assert_eq!(module.imports[1].dll, "KERNEL32.dll");
+        assert_eq!(
+            module.imports[1].functions[0].name.as_deref(),
+            Some("GetModuleHandleA")
+        );
         assert_eq!(module.gauges.len(), 2);
         let attitude = &module.gauges[0];
         assert_eq!(attitude.name, "Attitude");
@@ -288,6 +304,18 @@ mod tests {
         assert_eq!(module.gauges[1].size_x_mm, 50);
         assert!(module.gauges[0].has_callback);
         assert!(!module.gauges[1].has_mouse_rect);
+    }
+
+    #[test]
+    fn rejects_corrupt_import_table() {
+        let fixture = build(false, &specs(), false);
+        let mut bytes = fixture.bytes.clone();
+        let position = bytes
+            .windows(9)
+            .position(|window| window == b"GDI32.dll")
+            .unwrap();
+        bytes[position] = 0xff;
+        assert!(GaugeModule::parse(&bytes).is_err());
     }
 
     #[test]
