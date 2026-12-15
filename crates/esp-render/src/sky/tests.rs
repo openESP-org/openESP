@@ -1612,3 +1612,59 @@ fn atmosphere_sun_moon_stars_and_horizon_offscreen() {
         column_lum(horizon_row)
     );
 }
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn precipitation_day_night_and_windshield_offscreen() {
+    let offscreen = Offscreen::new(512, 256);
+    let scene = |sun: [f32; 4], rain: f32, cockpit: f32| {
+        let mut uniform = sky_uniform(
+            glam::DVec3::new(0.0, 50.0, 0.0),
+            glam::DVec3::new(0.0, 50.0, 1000.0),
+            sun,
+            [[660.0, 1400.0, 0.75, 0.0], [0.0; 4], [0.0; 4]],
+        );
+        uniform.lighting[2] = rain;
+        uniform.world[2] = 3.7;
+        uniform.world[3] = cockpit;
+        uniform
+    };
+    let changed = |a: &[u8], b: &[u8]| {
+        a.as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a[..3].iter().zip(&b[..3]).any(|(a, b)| a.abs_diff(*b) > 8))
+            .count()
+    };
+    let day_clear = offscreen.render(&scene([0.2, 0.85, 0.48, 50.0], 0.0, 0.0));
+    let day_rain = offscreen.render(&scene([0.2, 0.85, 0.48, 50.0], 1.0, 0.0));
+    let night_clear = offscreen.render(&scene([0.0, -0.3, -0.95, 50.0], 0.0, 0.0));
+    let night_rain = offscreen.render(&scene([0.0, -0.3, -0.95, 50.0], 1.0, 0.0));
+    let cockpit_rain = offscreen.render(&scene([0.2, 0.85, 0.48, 50.0], 1.0, 1.0));
+    let day_changed = changed(&day_clear, &day_rain);
+    let night_changed = changed(&night_clear, &night_rain);
+    let cockpit_changed = changed(&day_clear, &cockpit_rain);
+    let day_brightening = luminance(&day_rain) - luminance(&day_clear);
+    let night_brightening = luminance(&night_rain) - luminance(&night_clear);
+    eprintln!(
+        "rain changed pixels: day {day_changed}, night {night_changed}, cockpit {cockpit_changed}; brightening day {day_brightening:.2} night {night_brightening:.2}"
+    );
+    image::save_buffer(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/rain-day-headless.png"),
+        &day_rain,
+        512,
+        256,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    assert!(day_changed > 500, "day rain barely visible: {day_changed}");
+    assert!(
+        night_brightening < day_brightening * 0.5,
+        "night rain glows: {night_brightening} vs day {day_brightening}"
+    );
+    assert!(
+        cockpit_changed > 100 && cockpit_changed < day_changed,
+        "windshield drops wrong density: {cockpit_changed} vs exterior {day_changed}"
+    );
+}
