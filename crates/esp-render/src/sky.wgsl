@@ -5,12 +5,17 @@ struct Camera {
     lighting: vec4<f32>,
     clouds: array<vec4<f32>, 3>,
     world: vec4<f32>,
+    previous_view_projection: mat4x4<f32>,
+    previous_world: vec4<f32>,
+    temporal: vec4<f32>,
     spotlights: array<mat4x4<f32>, 8>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 // Reduced-resolution cloud colour (premultiplied) and mean cloud
-// distance as a fraction of the 40 km march range. Only the composite
-// entry point reads these; the direct and march entry points do not.
+// distance as a fraction of the 40 km march range. The composite
+// entry point reads the target marched this frame; the march entry
+// point reads the previous frame's target as temporal history. The
+// direct entry point reads neither.
 @group(1) @binding(0) var cloud_colour: texture_2d<f32>;
 @group(1) @binding(1) var cloud_distance: texture_2d<f32>;
 
@@ -113,10 +118,31 @@ struct CloudOutput {
     @location(1) distance: f32,
 }
 
+struct StoredCloud {
+    colour: vec4<f32>,
+    distance: f32,
+}
+
+fn stored_clouds(uv: vec2<f32>) -> StoredCloud {
+    // Nearest texel, not bilinear: bilinear history resampling blurs
+    // a little more every frame it accumulates, which measured worse
+    // than the jitter it was meant to average. The bilateral
+    // upsample in the composite smooths the result for display.
+    let dims = vec2<f32>(textureDimensions(cloud_colour));
+    let coord = clamp(vec2<i32>(uv * dims), vec2(0), vec2<i32>(dims) - 1);
+    return StoredCloud(
+        textureLoad(cloud_colour, coord, 0),
+        textureLoad(cloud_distance, coord, 0).r,
+    );
+}
+
 // Reduced-resolution march. Layers composite back to front into one
 // premultiplied colour, so the full-resolution sky only blends once.
+// The ray is jittered within the cloud texel each frame and the
+// result blends with the reprojected previous frame, which turns
+// the jitter into temporal supersampling.
 @fragment fn fs_clouds(input: Output) -> CloudOutput {
-    let ray = view_ray(input.ndc);
+    let ray = view_ray(input.ndc + camera.temporal.xy);
     let sun = normalize(camera.sun.xyz);
     var colour = vec3(0.0);
     var alpha = 0.0;
@@ -129,10 +155,61 @@ struct CloudOutput {
             + cloud.colour.a * cloud.distance;
         alpha = alpha * (1.0 - cloud.colour.a) + cloud.colour.a;
     }
-    var out: CloudOutput;
-    out.colour = vec4(colour, alpha);
+    var result = vec4(colour, alpha);
     // Empty sky reports the far plane so edge taps read as background.
-    out.distance = select(1.0, weighted_distance / max(alpha, 0.001) / 40000.0, alpha > 0.001);
+    let fresh_distance = select(
+        40000.0,
+        weighted_distance / max(alpha, 0.001),
+        alpha > 0.001,
+    );
+    if camera.temporal.z > 0.0 {
+        // Reproject the fresh cloud point into the previous frame.
+        // The view-projection matrices are camera-relative, so the
+        // point is built in cloud space and offset by where the
+        // camera was then.
+        let point = vec3(
+            camera.world.x + ray.x * fresh_distance,
+            camera.sun.w + ray.y * fresh_distance,
+            camera.world.y + ray.z * fresh_distance,
+        );
+        let previous_origin = vec3(
+            camera.previous_world.x,
+            camera.previous_world.z,
+            camera.previous_world.y,
+        );
+        let relative = point - previous_origin;
+        let clip = camera.previous_view_projection * vec4(relative, 1.0);
+        if clip.w > 0.0 {
+            let ndc = clip.xy / clip.w;
+            let uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            if all(uv >= vec2(0.0)) && all(uv <= vec2(1.0)) {
+                let history = stored_clouds(uv);
+                // History only counts where its cloud distance agrees
+                // with where this frame's cloud point was: that is
+                // what rejects disoccluded sky and moved cloud edges
+                // instead of ghosting them.
+                let expected = length(relative);
+                let tolerance = max(0.60 * expected, 800.0);
+                let agreement = exp(-pow(
+                    (history.distance * 40000.0 - expected) / tolerance,
+                    2.0,
+                ));
+                // Clamp history near the fresh value so a stale bright
+                // or dark texel cannot persist at full strength.
+                let clamped = clamp(
+                    history.colour,
+                    result - vec4(0.50, 0.50, 0.50, 0.45),
+                    result + vec4(0.50, 0.50, 0.50, 0.45),
+                );
+                result = mix(result, clamped, camera.temporal.z * agreement);
+            }
+        }
+    }
+    var out: CloudOutput;
+    out.colour = result;
+    // Distance stays fresh: it describes this frame's geometry for
+    // the bilateral upsample and the next reprojection.
+    out.distance = min(fresh_distance / 40000.0, 1.0);
     return out;
 }
 

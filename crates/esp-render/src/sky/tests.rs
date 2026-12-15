@@ -189,6 +189,13 @@ impl Offscreen {
         self.sky.draw(&mut pass, has_clouds);
     }
 
+    fn render_temporal(&mut self, uniform: &CameraUniform) -> Vec<u8> {
+        let mut uniform = *uniform;
+        let has_clouds = uniform.clouds.iter().any(|c| c[2] > 0.0);
+        self.sky.prepare(&mut uniform, has_clouds);
+        self.render(&uniform)
+    }
+
     fn set_divisor(&mut self, divisor: u32) {
         self.sky.divisor = divisor;
         self.sky.resize(&self.device, self.width, self.height);
@@ -259,6 +266,9 @@ fn sky_uniform(
         lighting: [0.0, 100_000.0, 0.0, 0.0],
         clouds,
         world: [0.0; 4],
+        previous_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        previous_world: [0.0; 4],
+        temporal: [0.0; 4],
         spotlights: [[[0.0; 4]; 4]; 8],
     }
 }
@@ -852,5 +862,213 @@ fn cumulus_towers_vary_in_height_offscreen() {
     assert!(
         sct_mean > ovc_mean + 3.0,
         "scattered layer has no gaps between towers: {sct_mean} vs {ovc_mean}"
+    );
+}
+
+#[test]
+fn halton_jitter_stays_inside_the_texel() {
+    for index in 1..=8 {
+        assert!((0.0..1.0).contains(&halton(index, 2)));
+        assert!((0.0..1.0).contains(&halton(index, 3)));
+    }
+    assert_eq!(halton(1, 2), 0.5);
+    assert_eq!(halton(2, 2), 0.25);
+}
+
+#[test]
+fn history_drops_on_teleport_weather_and_time_jumps() {
+    let uniform = sky_uniform(
+        glam::DVec3::new(0.0, 50.0, 0.0),
+        glam::DVec3::new(0.0, 50.0, 1.0),
+        [0.2, 0.85, 0.48, 50.0],
+        [[660.0, 1400.0, 0.75, 0.0], [0.0; 4], [0.0; 4]],
+    );
+    let previous = PreviousFrame {
+        view_projection: uniform.view_projection,
+        position: [0.0, 0.0, 50.0],
+        sun: [0.2, 0.85, 0.48],
+        clouds: uniform.clouds,
+        seconds: 0.0,
+    };
+    assert!(history_compatible(&previous, &uniform));
+    let mut moved = uniform;
+    moved.world[0] = 4000.0;
+    assert!(!history_compatible(&previous, &moved));
+    let mut weather = uniform;
+    weather.clouds[0][2] = 0.19;
+    assert!(!history_compatible(&previous, &weather));
+    let mut sun = uniform;
+    sun.sun = [-0.2, 0.85, -0.48, 50.0];
+    assert!(!history_compatible(&previous, &sun));
+    let mut time = uniform;
+    time.world[2] = 60.0;
+    assert!(!history_compatible(&previous, &time));
+    // The 40960 s wrap is a normal frame step, not a jump.
+    let wrapped = PreviousFrame {
+        seconds: 40959.99,
+        ..previous
+    };
+    let mut after_wrap = uniform;
+    after_wrap.world[2] = 0.01;
+    assert!(history_compatible(&wrapped, &after_wrap));
+}
+
+fn image_error(a: &[u8], b: &[u8]) -> (f64, u8, usize) {
+    let mut mean = 0.0;
+    let mut max = 0u8;
+    let mut over10 = 0usize;
+    for (a, b) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
+        let diffs = [
+            a[0].abs_diff(b[0]),
+            a[1].abs_diff(b[1]),
+            a[2].abs_diff(b[2]),
+        ];
+        mean += diffs.iter().map(|d| f64::from(*d)).sum::<f64>() / 3.0;
+        max = max.max(*diffs.iter().max().unwrap());
+        over10 += usize::from(diffs.iter().any(|d| *d > 10));
+    }
+    (mean / (a.len() / 4) as f64, max, over10)
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn temporal_cloud_accumulation_offscreen() {
+    let mut offscreen = Offscreen::new(512, 256);
+    let scene = |yaw: f64, seconds: f32| {
+        let mut uniform = sky_uniform(
+            glam::DVec3::new(0.0, 50.0, 0.0),
+            glam::DVec3::new(yaw.sin() * 1000.0, 80.0, yaw.cos() * 1000.0),
+            [0.2, 0.85, 0.48, 50.0],
+            [[660.0, 1400.0, 0.75, 0.0], [0.0; 4], [0.0; 4]],
+        );
+        uniform.world[2] = seconds;
+        uniform
+    };
+    // Static camera: jittered accumulation against the full-res march.
+    offscreen.set_divisor(1);
+    let reference = offscreen.render(&scene(0.0, 0.0));
+    offscreen.set_divisor(2);
+    let mut first = Vec::new();
+    let mut accumulated = Vec::new();
+    let mut previous = Vec::new();
+    for frame in 0..16 {
+        let image = offscreen.render_temporal(&scene(0.0, frame as f32 * 0.016));
+        if frame == 0 {
+            first = image.clone();
+        }
+        previous = std::mem::replace(&mut accumulated, image);
+    }
+    let unjittered = offscreen.render(&scene(0.0, 0.256));
+    // Jitter without accumulation is the flicker temporal removes.
+    let jittered = |frame: u32| {
+        let mut uniform = scene(0.0, frame as f32 * 0.016);
+        uniform.temporal[0] = (halton(frame % 8 + 1, 2) - 0.5) * 1.2 / 256.0;
+        uniform.temporal[1] = (halton(frame % 8 + 1, 3) - 0.5) * 1.2 / 128.0;
+        offscreen.render(&uniform)
+    };
+    let flicker_plain = image_error(&jittered(14), &jittered(15)).0;
+    let flicker_temporal = image_error(&previous, &accumulated).0;
+    eprintln!(
+        "static flicker frame to frame: jitter only {flicker_plain:.3}, temporal {flicker_temporal:.3}"
+    );
+    let (first_mean, first_max, _) = image_error(&reference, &first);
+    let (acc_mean, acc_max, acc_over10) = image_error(&reference, &accumulated);
+    let (plain_mean, _, _) = image_error(&reference, &unjittered);
+    eprintln!(
+        "static half-res vs full: first frame mean {first_mean:.3} max {first_max}; unjittered mean {plain_mean:.3}; accumulated mean {acc_mean:.3} max {acc_max} pixels over 10: {acc_over10}"
+    );
+    image::save_buffer(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/cloud-temporal-headless.png"),
+        &accumulated,
+        512,
+        256,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    // Accumulation box-filters the texel, so against a point-sampled
+    // reference it only has to stay in the same band as one plain
+    // half-res frame; what it buys is the flicker reduction above.
+    assert!(
+        acc_mean < plain_mean * 1.05,
+        "accumulated error {acc_mean} vs plain half-res {plain_mean}"
+    );
+    assert!(
+        flicker_temporal < flicker_plain * 0.35,
+        "temporal flicker {flicker_temporal} vs jitter only {flicker_plain}"
+    );
+
+    // Quarter resolution with accumulation improves on plain quarter
+    // but does not reach plain half; that gap is reported, not hidden.
+    offscreen.set_divisor(4);
+    let mut quarter_first = Vec::new();
+    let mut quarter = Vec::new();
+    for frame in 0..16 {
+        let image = offscreen.render_temporal(&scene(0.0, frame as f32 * 0.016));
+        if frame == 0 {
+            quarter_first = image.clone();
+        }
+        quarter = image;
+    }
+    let quarter_plain = offscreen.render(&scene(0.0, 0.256));
+    let (quarter_first_mean, _, _) = image_error(&reference, &quarter_first);
+    let (quarter_plain_mean, _, _) = image_error(&reference, &quarter_plain);
+    let (quarter_mean, quarter_max, _) = image_error(&reference, &quarter);
+    eprintln!(
+        "static quarter-res vs full: first frame mean {quarter_first_mean:.3}; plain mean {quarter_plain_mean:.3}; accumulated mean {quarter_mean:.3} max {quarter_max}; plain half mean {plain_mean:.3}"
+    );
+    assert!(
+        quarter_mean < quarter_plain_mean,
+        "quarter accumulated {quarter_mean} vs plain quarter {quarter_plain_mean}"
+    );
+
+    // Slow pan: reprojection should track without visible ghosting,
+    // measured against a fresh march at the final pose.
+    offscreen.set_divisor(2);
+    let mut panned = Vec::new();
+    for frame in 0..12 {
+        panned = offscreen.render_temporal(&scene(frame as f64 * 0.01, frame as f32 * 0.016));
+    }
+    let fresh = offscreen.render(&scene(0.11, 0.176));
+    let (pan_mean, pan_max, pan_over10) = image_error(&fresh, &panned);
+    eprintln!(
+        "pan ghosting vs fresh: mean {pan_mean:.3} max {pan_max} pixels over 10: {pan_over10}"
+    );
+    assert!(pan_mean < 1.5, "pan ghosting mean {pan_mean}");
+
+    // Sudden turn: most history reprojects off-screen or fails the
+    // distance check, so the frame should stay close to fresh.
+    offscreen.set_divisor(2);
+    for frame in 0..8 {
+        offscreen.render_temporal(&scene(0.0, frame as f32 * 0.016));
+    }
+    let turned = offscreen.render_temporal(&scene(0.5, 0.128));
+    let fresh_turned = offscreen.render(&scene(0.5, 0.128));
+    let (turn_mean, turn_max, turn_over10) = image_error(&fresh_turned, &turned);
+    eprintln!(
+        "sudden turn ghosting vs fresh: mean {turn_mean:.3} max {turn_max} pixels over 10: {turn_over10}"
+    );
+    assert!(turn_mean < 2.0, "sudden turn ghosting mean {turn_mean}");
+
+    // Relative software cost of the temporal blend at half resolution.
+    offscreen.set_divisor(2);
+    offscreen.render_temporal(&scene(0.0, 0.0));
+    let mut temporal_uniform = scene(0.0, 0.016);
+    offscreen.sky.prepare(&mut temporal_uniform, true);
+    let plain_uniform = scene(0.0, 0.016);
+    let mut cost = [f64::MAX; 2];
+    for _ in 0..3 {
+        cost[0] = cost[0].min(offscreen.batch_ms(&plain_uniform, 8));
+        cost[1] = cost[1].min(offscreen.batch_ms(&temporal_uniform, 8));
+    }
+    eprintln!(
+        "offscreen cost ms/frame at 512x256 (relative, software): half plain {:.2}, half temporal {:.2}, ratio {:.3}",
+        cost[0],
+        cost[1],
+        cost[1] / cost[0]
+    );
+    assert!(
+        cost[1] < cost[0] * 1.35,
+        "temporal blend too expensive: {cost:?}"
     );
 }

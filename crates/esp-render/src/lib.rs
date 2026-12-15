@@ -488,6 +488,9 @@ impl Renderer {
                 lighting: [0.0; 4],
                 clouds: [[0.0; 4]; 3],
                 world: [0.0; 4],
+                previous_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                previous_world: [0.0; 4],
+                temporal: [0.0; 4],
                 spotlights: [[[0.0; 4]; 4]; 8],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -1161,6 +1164,12 @@ impl Renderer {
                 weather.simulation_seconds,
             );
         }
+        let has_clouds = weather
+            .clouds
+            .iter()
+            .flatten()
+            .any(|layer| layer.coverage > 0.0);
+        self.sky.prepare(&mut camera_uniform, has_clouds);
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera_uniform));
         if let Some(effects) = &mut self.effects {
@@ -1217,11 +1226,6 @@ impl Renderer {
         });
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let has_clouds = weather
-            .clouds
-            .iter()
-            .flatten()
-            .any(|layer| layer.coverage > 0.0);
         self.sky
             .march_clouds(&mut encoder, &self.camera_bind, has_clouds);
         {

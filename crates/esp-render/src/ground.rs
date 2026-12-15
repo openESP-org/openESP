@@ -422,6 +422,9 @@ mod tests {
                 lighting: [f32::from(panel_on), visibility, 0.0, 0.0],
                 clouds: [[0.0; 4]; 3],
                 world: [0.0; 4],
+                previous_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                previous_world: [0.0; 4],
+                temporal: [0.0; 4],
                 spotlights: [[[0.0; 4]; 4]; 8],
             };
             if let Some(mode) = &cloud_test {
