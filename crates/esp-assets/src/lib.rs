@@ -147,6 +147,9 @@ pub fn resolve_path_with(base: &Path, name: &str, cache: &mut PathCache) -> Resu
                         found = Some(entry_path.clone());
                     }
                 }
+                if found.is_none() {
+                    found = short_name_match(cache.listing(&path)?, &wanted);
+                }
                 path = found
                     .with_context(|| format!("missing {} in {}", name.display(), path.display()))?;
             }
@@ -158,6 +161,86 @@ pub fn resolve_path_with(base: &Path, name: &str, cache: &mut PathCache) -> Resu
         }
     }
     Ok(path)
+}
+
+/// The DOS 8.3 alias Windows generates for a long name: uppercase,
+/// spaces and extra dots dropped, other illegal characters become
+/// underscores, stem truncated to six characters plus `~index`, and
+/// the extension truncated to three. Names that already fit keep
+/// their cleaned form. Models authored on Windows sometimes carry
+/// only this alias (LOWK-H~1.DDS), so resolution matches it back to
+/// the long name in the texture directory.
+fn dos_short_alias(name: &str, index: usize) -> String {
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+        _ => (name, None),
+    };
+    let clean = |part: &str| {
+        part.chars()
+            .filter(|c| *c != ' ' && *c != '.')
+            .map(|c| {
+                let c = c.to_ascii_uppercase();
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$' | '~') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+    };
+    let stem = clean(stem);
+    let extension = extension.map(clean).filter(|ext| !ext.is_empty());
+    let needs_alias = stem.len() > 8
+        || extension.as_ref().is_some_and(|ext| ext.len() > 3)
+        || stem
+            != name
+                .rsplit_once('.')
+                .map_or(name, |(stem, _)| stem)
+                .to_ascii_uppercase();
+    let stem = if needs_alias {
+        let suffix = format!("~{index}");
+        let keep = 8usize.saturating_sub(suffix.len()).min(6);
+        format!("{}{suffix}", &stem[..keep.min(stem.len())])
+    } else {
+        stem
+    };
+    match extension {
+        Some(extension) => format!("{stem}.{}", &extension[..3.min(extension.len())]),
+        None => stem,
+    }
+}
+
+/// Match a wanted 8.3 name such as LOWK-H~1.DDS against directory
+/// entries. Candidates share the alias prefix and extension; the
+/// tilde number picks among them in sorted order, which is the
+/// order Windows assigns when files are created alphabetically and
+/// is deterministic here either way.
+fn short_name_match(entries: &[(String, PathBuf)], wanted: &str) -> Option<PathBuf> {
+    let wanted = wanted.to_ascii_uppercase();
+    let (stem, _) = wanted.rsplit_once('.').unwrap_or((&wanted, ""));
+    let (prefix, index) = stem.rsplit_once('~')?;
+    let index: usize = index.parse().ok()?;
+    if prefix.is_empty() || prefix.len() > 6 || index == 0 {
+        return None;
+    }
+    let mut candidates: Vec<&(String, PathBuf)> = entries
+        .iter()
+        .filter(|(entry_name, _)| {
+            let alias = dos_short_alias(entry_name, 1);
+            alias
+                .rsplit_once('~')
+                .is_some_and(|(alias_prefix, _)| alias_prefix == prefix)
+                && wanted
+                    .rsplit_once('.')
+                    .is_none_or(|(_, ext)| alias.rsplit_once('.').map(|(_, e)| e) == Some(ext))
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    let (entry_name, entry_path) = candidates.get(index - 1)?;
+    let alias = dos_short_alias(entry_name, index);
+    (alias == wanted
+        || alias.rsplit_once('.').map_or(alias.as_str(), |(stem, _)| stem) == wanted)
+        .then(|| entry_path.clone())
 }
 
 /// Alternate file names for a material texture, in preference
@@ -646,6 +729,43 @@ mod tests {
             temp.path().join("sign.dds")
         );
         assert!(resolve_texture(temp.path(), "missing.png").is_err());
+    }
+
+    #[test]
+    fn resolves_dos_short_texture_names() {
+        assert_eq!(dos_short_alias("LOWK-HANGER1.dds", 1), "LOWK-H~1.DDS");
+        assert_eq!(
+            dos_short_alias("Flughafen Bus Seite.bmp", 2),
+            "FLUGHA~2.BMP"
+        );
+        assert_eq!(dos_short_alias("a.testing.file.jpeg", 1), "ATESTI~1.JPE");
+        assert_eq!(dos_short_alias("sign.dds", 1), "SIGN.DDS");
+        let temp = tempfile::tempdir().unwrap();
+        for name in [
+            "LOWK-HANGER1.dds",
+            "LOWK-HANGER3-SEITE.dds",
+            "LOWK-HAUPTGEBAEUDE.dds",
+            "Flughafenbus-LOWK-Seite1.dds",
+            "sign.dds",
+        ] {
+            std::fs::write(temp.path().join(name), []).unwrap();
+        }
+        // Sorted candidates: HANGER1, HANGER3-SEITE, HAUPTGEBAEUDE.
+        assert_eq!(
+            resolve_texture(temp.path(), "LOWK-H~1.DDS").unwrap(),
+            temp.path().join("LOWK-HANGER1.dds")
+        );
+        assert_eq!(
+            resolve_path(temp.path(), "lowk-h~2.dds").unwrap(),
+            temp.path().join("LOWK-HANGER3-SEITE.dds")
+        );
+        assert_eq!(
+            resolve_texture(temp.path(), "FLUGHA~1.DDS").unwrap(),
+            temp.path().join("Flughafenbus-LOWK-Seite1.dds")
+        );
+        assert!(resolve_path(temp.path(), "LOWK-H~9.DDS").is_err());
+        assert!(resolve_path(temp.path(), "SIGN~1.DDS").is_err());
+        assert!(resolve_path(temp.path(), "MISSING~1.DDS").is_err());
     }
 
     #[test]
