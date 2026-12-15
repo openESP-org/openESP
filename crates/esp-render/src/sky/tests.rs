@@ -13,6 +13,7 @@ fn camera_samples_clouds_relative_to_advected_world() {
         cloud_offset: [70.0, -60.0],
         precipitation: [0.0; 2],
         simulation_seconds: 0.0,
+        moon: [0.0; 4],
     };
     let uniforms = uniform(
         &camera,
@@ -269,6 +270,7 @@ fn sky_uniform(
         previous_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
         previous_world: [0.0; 4],
         temporal: [0.0; 4],
+        moon: [0.0; 4],
         spotlights: [[[0.0; 4]; 4]; 8],
     }
 }
@@ -1452,5 +1454,120 @@ fn geometry_samples_cloud_target_offscreen() {
     assert!(
         cost[1] < cost[0] * 0.7,
         "sampled geometry not cheaper: {cost:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn atmosphere_sun_moon_stars_and_horizon_offscreen() {
+    let offscreen = Offscreen::new(512, 256);
+    let clear = [[0.0; 4]; 3];
+    // Noon, looking at the sun: the disc is 0.53 degrees across, a
+    // few pixels at this size, not the old three-times-too-wide one.
+    let noon = offscreen.render(&sky_uniform(
+        glam::DVec3::new(0.0, 50.0, 0.0),
+        glam::DVec3::new(0.0, 900.0, 480.0),
+        [0.0, 0.85, 0.48, 50.0],
+        clear,
+    ));
+    let disc_pixels = noon
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 245 && p[1] > 245 && p[2] > 240)
+        .count();
+    eprintln!("sun disc saturated pixels: {disc_pixels}");
+    assert!(
+        (1..40).contains(&disc_pixels),
+        "sun disc size wrong: {disc_pixels} saturated pixels"
+    );
+    // Sunset toward the sun is warm; away from it is not.
+    let sunset = |sun_z: f32| {
+        offscreen.render(&sky_uniform(
+            glam::DVec3::new(0.0, 50.0, 0.0),
+            glam::DVec3::new(0.0, 50.0, 1000.0),
+            [0.0, 0.03, sun_z, 50.0],
+            clear,
+        ))
+    };
+    let warmth = |image: &[u8]| {
+        let pixels = image.as_chunks::<4>().0;
+        let (mut red, mut blue) = (0.0, 0.0);
+        for y in 55..95 {
+            for x in 200..312 {
+                red += f64::from(pixels[y * 512 + x][0]);
+                blue += f64::from(pixels[y * 512 + x][2]);
+            }
+        }
+        red / blue.max(1.0)
+    };
+    let (toward, away) = (warmth(&sunset(1.0)), warmth(&sunset(-1.0)));
+    eprintln!("sunset red/blue ratio: toward {toward:.2}, away {away:.2}");
+    assert!(toward > away * 1.1, "sunset not warm toward sun");
+    // Night: full moon disc and stars; neither at noon away from sun.
+    let mut night_uniform = sky_uniform(
+        glam::DVec3::new(0.0, 50.0, 0.0),
+        glam::DVec3::new(0.0, 650.0, 800.0),
+        [0.0, -0.3, -0.95, 50.0],
+        clear,
+    );
+    night_uniform.moon = [0.0, 0.6, 0.8, 1.0];
+    let night = offscreen.render(&night_uniform);
+    let moon_pixels = night
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 150 && p[1] > 150 && p[2] > 150)
+        .count();
+    let star_pixels = night
+        .as_chunks::<4>()
+        .0
+        .chunks(512)
+        .take(128)
+        .flatten()
+        .filter(|p| p[0] > 70 && p[1] > 70 && p[2] > 70)
+        .count();
+    eprintln!("night moon pixels {moon_pixels}, bright upper pixels {star_pixels}");
+    assert!(moon_pixels >= 1, "full moon disc missing");
+    assert!(star_pixels > moon_pixels + 10, "stars missing at night");
+    image::save_buffer(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/atmosphere-night-headless.png"),
+        &night,
+        512,
+        256,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    // Horizon dip at 10 km: the bright-to-dark transition in the
+    // centre column sits below the frame centre (geometric dip is
+    // about 3.2 degrees, roughly 14 rows here).
+    let high = offscreen.render(&sky_uniform(
+        glam::DVec3::new(0.0, 10000.0, 0.0),
+        glam::DVec3::new(0.0, 10000.0, 1000.0),
+        [0.2, 0.85, 0.48, 10000.0],
+        clear,
+    ));
+    let pixels = high.as_chunks::<4>().0;
+    let column_lum = |y: usize| {
+        let p = &pixels[y * 512 + 256];
+        (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0
+    };
+    let reference = column_lum(90);
+    let horizon_row = (100..200)
+        .max_by(|&a, &b| column_lum(a).total_cmp(&column_lum(b)))
+        .unwrap_or(0);
+    eprintln!(
+        "horizon transition row at 10 km: {horizon_row} (centre 128, reference lum {reference:.0})"
+    );
+    assert!(
+        (130..155).contains(&horizon_row),
+        "horizon dip wrong at altitude: row {horizon_row}"
+    );
+    assert!(
+        column_lum(250) < column_lum(horizon_row) * 0.6,
+        "earth below horizon not darker than limb: {} vs {}",
+        column_lum(250),
+        column_lum(horizon_row)
     );
 }

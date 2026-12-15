@@ -41,6 +41,7 @@ pub(super) fn render_state(
             .and_then(|value| value.number().ok())
             .filter(|value| value.is_finite())
             .unwrap_or(0.0),
+        moon: [0.0; 4],
     }
 }
 

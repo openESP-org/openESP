@@ -15,6 +15,7 @@ pub(super) struct CameraUniform {
     pub previous_view_projection: [[f32; 4]; 4],
     pub previous_world: [f32; 4],
     pub temporal: [f32; 4],
+    pub moon: [f32; 4],
     pub spotlights: [[[f32; 4]; 4]; 8],
 }
 
@@ -33,6 +34,8 @@ pub struct Weather {
     pub cloud_offset: [f64; 2],
     pub precipitation: [f64; 2],
     pub simulation_seconds: f64,
+    /// Moon direction (east, up, north) and illuminated fraction.
+    pub moon: [f32; 4],
 }
 
 /// Vertical extent for a reported layer. METAR gives only the base:
@@ -96,6 +99,7 @@ pub(super) fn uniform(
         previous_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
         previous_world: [0.0; 4],
         temporal: [0.0; 4],
+        moon: weather.moon,
         spotlights: [[[0.0; 4]; 4]; 8],
     }
 }

@@ -425,6 +425,7 @@ mod tests {
                 previous_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
                 previous_world: [0.0; 4],
                 temporal: [0.0; 4],
+                moon: [0.0; 4],
                 spotlights: [[[0.0; 4]; 4]; 8],
             };
             if let Some(mode) = &cloud_test {

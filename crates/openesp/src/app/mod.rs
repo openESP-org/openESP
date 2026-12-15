@@ -693,7 +693,17 @@ impl App {
                 .ok()
                 .and_then(|value| value.number().ok())
                 .is_some_and(|value| value != 0.0);
-            let weather = live_weather::render_state(&mut self.variables, &self.cloud_drift);
+            let mut weather = live_weather::render_state(&mut self.variables, &self.cloud_drift);
+            if let Ok((moon, illumination)) =
+                esp_physics::solar::moon(latitude, longitude, self.sim_time.unix_seconds())
+            {
+                weather.moon = [
+                    moon.y as f32,
+                    moon.z as f32,
+                    moon.x as f32,
+                    illumination as f32,
+                ];
+            }
             renderer.set_light_switches(effects::light_switches(&mut self.variables));
             if renderer.render(
                 &self.camera,

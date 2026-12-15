@@ -8,6 +8,7 @@ struct Camera {
     previous_view_projection: mat4x4<f32>,
     previous_world: vec4<f32>,
     temporal: vec4<f32>,
+    moon: vec4<f32>,
     spotlights: array<mat4x4<f32>, 8>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -48,8 +49,10 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let distance = max(-b + sqrt(max(b*b - dot(origin, origin) + atmosphere*atmosphere, 0.0)), 0.0);
     let ground_disc = b*b - dot(origin, origin) + earth*earth;
     var limit = distance;
+    var ground_distance = 0.0;
     if ground_disc >= 0.0 && -b - sqrt(ground_disc) > 0.0 {
-        limit = min(limit, -b - sqrt(ground_disc));
+        ground_distance = -b - sqrt(ground_disc);
+        limit = min(limit, ground_distance);
     }
     let beta_r = vec3(5.8e-6, 13.5e-6, 33.1e-6);
     let beta_m = vec3(4e-6);
@@ -85,9 +88,52 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let g = 0.76;
     let mie_phase = 3.0 / (8.0 * 3.14159265) * (1.0 - g*g) * (1.0 + mu*mu)
         / ((2.0 + g*g) * pow(max(1.0 + g*g - 2.0*g*mu, 0.001), 1.5));
-    let radiance = 20.0 * (scatter_r * beta_r * rayleigh_phase + scatter_m * beta_m * mie_phase);
-    let sun_disc = smoothstep(0.99990, 0.99996, mu) * smoothstep(-0.02, 0.01, sun.y);
-    return vec3(1.0) - exp(-radiance - vec3(sun_disc * 6.0));
+    var radiance = 20.0 * (scatter_r * beta_r * rayleigh_phase + scatter_m * beta_m * mie_phase);
+    // Sun disc at its true angular radius (0.265 degrees) with a
+    // limb-darkened profile, plus a glare halo that the Mie term
+    // alone is too weak to suggest. Both fade as the sun sets and
+    // the air mass grows.
+    let sun_visible = smoothstep(-0.02, 0.01, sun.y);
+    let limb = sqrt(clamp(1.0 - (1.0 - mu) / 0.0000107, 0.0, 1.0));
+    let sun_disc = smoothstep(0.999984, 0.999992, mu) * (0.45 + 0.55 * limb);
+    let air_mass = 1.0 / max(sun.y + 0.08, 0.08);
+    let glare = (pow(max(mu, 0.0), 350.0) * 0.55 + pow(max(mu, 0.0), 24.0) * 0.045)
+        * exp(-0.12 * air_mass) * (1.0 + 2.0 * exp(-max(sun.y, 0.0) * 8.0));
+    radiance += (vec3(sun_disc * 6.0) + glare * vec3(1.0, 0.58, 0.32)) * sun_visible;
+    // Night sky: hashed star points and the moon disc, both faded
+    // out by twilight. The moon brightness follows its illuminated
+    // fraction; the terminator shape is not resolved at this size.
+    let night = 1.0 - smoothstep(-0.12, 0.02, sun.y);
+    if night > 0.001 {
+        let cell = floor(ray * 220.0);
+        let star_hash = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+        let star = smoothstep(0.9975, 0.9995, star_hash)
+            * smoothstep(0.45, 0.05, length(fract(ray * 220.0) - 0.5));
+        radiance += vec3(star * 0.55) * night * smoothstep(-0.05, 0.25, ray.y);
+        if camera.moon.w > 0.001 {
+            let moon_mu = dot(ray, normalize(camera.moon.xyz));
+            let moon_disc = smoothstep(0.999984, 0.999992, moon_mu)
+                * smoothstep(-0.02, 0.01, camera.moon.y);
+            let moon_glare = pow(max(moon_mu, 0.0), 600.0) * 0.10;
+            radiance += vec3(moon_disc * (0.12 + 1.5 * camera.moon.w) + moon_glare * camera.moon.w)
+                * night;
+        }
+    }
+    var colour = vec3(1.0) - exp(-radiance);
+    if ground_distance > 0.0 {
+        // Earth surface under the haze, where no terrain geometry
+        // covers the ray: dark sea/land average, fading into the
+        // path radiance with distance so the limb stays a horizon
+        // line instead of a hard edge.
+        let daylight = smoothstep(-0.105, 0.087, sun.y);
+        let earth_colour = mix(
+            vec3(0.008, 0.012, 0.022),
+            vec3(0.075, 0.13, 0.17),
+            daylight,
+        );
+        colour = mix(colour, earth_colour, exp(-ground_distance / 90000.0) * 0.85);
+    }
+    return colour;
 }
 
 fn finish(color_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>, screen: vec2<f32>) -> vec4<f32> {

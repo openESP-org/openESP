@@ -8,6 +8,7 @@ struct Camera {
     previous_view_projection: mat4x4<f32>,
     previous_world: vec4<f32>,
     temporal: vec4<f32>,
+    moon: vec4<f32>,
     spotlights: array<mat4x4<f32>, 8>,
 }
 struct Draw {
@@ -209,6 +210,12 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
     } else {
         let diffuse_light = 0.65 * max(dot(n, normalize(camera.sun.xyz)),0.0) * daylight * cloud_light;
         lit = colour.rgb * (mix(0.025, 0.35, daylight) + diffuse_light * sun_transmittance);
+    }
+    if camera.moon.w > 0.01 {
+        let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
+        lit += colour.rgb * vec3(0.55, 0.65, 0.85)
+            * max(dot(n, normalize(camera.moon.xyz)), 0.0)
+            * camera.moon.w * night * 0.10;
     }
     for (var i = 0; i < 8; i += 1) {
         let light = camera.spotlights[i];
