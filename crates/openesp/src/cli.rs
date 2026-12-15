@@ -63,15 +63,15 @@ pub(crate) struct Arguments {
         help = "Serve SimConnect clients on this Windows named pipe (for example openESP/SimConnect); off by default"
     )]
     pub(crate) simconnect_pipe: Option<String>,
-    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true, value_parser = parse_range(-3.0, 3.0), help = "Exposure compensation in stops, on top of eye adaptation")]
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true, value_parser = parse_exposure, help = "Exposure compensation in stops, on top of eye adaptation")]
     pub(crate) exposure: f64,
-    #[arg(long, default_value_t = 1.0, value_parser = parse_range(0.0, 2.0), help = "Colour saturation trim, 1 is calibrated")]
+    #[arg(long, default_value_t = 1.0, value_parser = parse_saturation, help = "Colour saturation trim, 1 is calibrated")]
     pub(crate) saturation: f64,
-    #[arg(long, default_value_t = 1.0, value_parser = parse_range(0.5, 1.5), help = "Contrast trim, 1 is calibrated")]
+    #[arg(long, default_value_t = 1.0, value_parser = parse_contrast, help = "Contrast trim, 1 is calibrated")]
     pub(crate) contrast: f64,
-    #[arg(long = "white-balance", default_value_t = 0.0, allow_negative_numbers = true, value_parser = parse_range(-1.0, 1.0), help = "White balance trim, -1 cool to 1 warm")]
+    #[arg(long = "white-balance", default_value_t = 0.0, allow_negative_numbers = true, value_parser = parse_white_balance, help = "White balance trim, -1 cool to 1 warm")]
     pub(crate) white_balance: f64,
-    #[arg(long, default_value_t = 1.0, value_parser = parse_range(0.5, 2.0), help = "Gamma trim for the monitor, 1 is calibrated")]
+    #[arg(long, default_value_t = 1.0, value_parser = parse_gamma, help = "Gamma trim for the monitor, 1 is calibrated")]
     pub(crate) gamma: f64,
     #[arg(long = "cloud-resolution", default_value = "half", value_parser = parse_cloud_resolution, help = "Cloud march resolution: full, half, or quarter")]
     pub(crate) cloud_divisor: u32,
@@ -251,17 +251,35 @@ pub(crate) struct StartupEvent {
     pub(crate) value: f64,
 }
 
-fn parse_range(min: f64, max: f64) -> impl Fn(&str) -> Result<f64, String> {
-    move |text: &str| {
-        let value = text
-            .parse::<f64>()
-            .map_err(|_| "expected a number".to_string())?;
-        if value.is_finite() && (min..=max).contains(&value) {
-            Ok(value)
-        } else {
-            Err(format!("must be between {min} and {max}"))
-        }
+fn parse_range(text: &str, min: f64, max: f64) -> Result<f64, String> {
+    let value = text
+        .parse::<f64>()
+        .map_err(|_| "expected a number".to_string())?;
+    if value.is_finite() && (min..=max).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!("must be between {min} and {max}"))
     }
+}
+
+fn parse_exposure(text: &str) -> Result<f64, String> {
+    parse_range(text, -3.0, 3.0)
+}
+
+fn parse_saturation(text: &str) -> Result<f64, String> {
+    parse_range(text, 0.0, 2.0)
+}
+
+fn parse_contrast(text: &str) -> Result<f64, String> {
+    parse_range(text, 0.5, 1.5)
+}
+
+fn parse_white_balance(text: &str) -> Result<f64, String> {
+    parse_range(text, -1.0, 1.0)
+}
+
+fn parse_gamma(text: &str) -> Result<f64, String> {
+    parse_range(text, 0.5, 2.0)
 }
 
 fn parse_cloud_resolution(text: &str) -> Result<u32, String> {

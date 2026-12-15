@@ -46,7 +46,7 @@ impl Default for PhotoSettings {
     fn default() -> Self {
         Self {
             exposure: 0.0,
-            saturation: 1.0,
+            saturation: 1.12,
             contrast: 1.0,
             white_balance: 0.0,
             gamma: 1.0,
@@ -63,8 +63,8 @@ impl Default for PhotoSettings {
 pub fn target_exposure(sun_y: f32, coverage: f32, visibility_m: f32, cockpit: bool) -> f32 {
     let dusk = ((0.25 - sun_y) / 0.45).clamp(0.0, 1.0);
     let dusk = dusk * dusk * (3.0 - 2.0 * dusk);
-    let mut ev = 0.6 + 2.0 * dusk;
-    ev += 0.45 * coverage.clamp(0.0, 1.0) * (1.0 - dusk);
+    let mut ev = -0.1 + 1.5 * dusk;
+    ev += 0.25 * coverage.clamp(0.0, 1.0) * (1.0 - dusk);
     if visibility_m < 3000.0 {
         ev -= 0.3 * (1.0 - visibility_m.max(0.0) / 3000.0);
     }
@@ -194,7 +194,7 @@ pub(super) fn uniform(
             (weather.wind[0].powi(2) + weather.wind[1].powi(2)).sqrt() as f32,
         ],
         spotlights: [[[0.0; 4]; 4]; 8],
-        photo: [0.6, 1.0, 1.0, 0.0],
+        photo: [-0.1, 1.12, 1.0, 0.0],
         photo2: [1.0, 0.0, 0.0, 0.0],
         interact: [0.0; 4],
         interact2: [0.0; 4],

@@ -68,7 +68,7 @@ impl Offscreen {
     fn new(width: u32, height: u32) -> Self {
         pollster::block_on(async {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::PRIMARY,
+                backends: wgpu::Backends::all(),
                 ..wgpu::InstanceDescriptor::new_without_display_handle()
             });
             let adapter = instance
@@ -276,7 +276,7 @@ fn sky_uniform(
         rain: [0.0, -9.0, 0.0, 0.0],
         ground: [0.0; 4],
         spotlights: [[[0.0; 4]; 4]; 8],
-        photo: [0.6, 1.0, 1.0, 0.0],
+        photo: [-0.1, 1.12, 1.0, 0.0],
         photo2: [1.0, 0.0, 0.0, 0.0],
         interact: [0.0; 4],
         interact2: [0.0; 4],
@@ -1858,10 +1858,11 @@ fn exposure_adapts_like_an_eye() {
 fn photo_grade_showcase_offscreen() {
     let offscreen = Offscreen::new(1024, 512);
     let dir =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../openesp-showcase/photo");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../openesp-showcase/photo");
     std::fs::create_dir_all(&dir).unwrap();
     // name, sun direction and altitude, visibility, rain, clouds, exposure
-    let scenes: [(&str, [f32; 4], f32, f32, [[f32; 4]; 3]); 5] = [
+    type Scene = (&'static str, [f32; 4], f32, f32, [[f32; 4]; 3]);
+    let scenes: [Scene; 5] = [
         (
             "noon-clear",
             [0.35, 0.85, 0.39, 120.0],

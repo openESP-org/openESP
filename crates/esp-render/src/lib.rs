@@ -587,7 +587,7 @@ impl Renderer {
                 rain: [0.0, -9.0, 0.0, 0.0],
                 ground: [0.0; 4],
                 spotlights: [[[0.0; 4]; 4]; 8],
-                photo: [0.6, 1.0, 1.0, 0.0],
+                photo: [-0.1, 1.12, 1.0, 0.0],
                 photo2: [1.0, 0.0, 0.0, 0.0],
                 interact: [0.0; 4],
                 interact2: [0.0; 4],

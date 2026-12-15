@@ -158,7 +158,7 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         let daylight = smoothstep(-0.105, 0.087, sun.y);
         let earth_colour = mix(
             vec3(0.008, 0.012, 0.022),
-            vec3(0.075, 0.13, 0.17),
+            vec3(0.040, 0.075, 0.060),
             daylight,
         );
         colour = mix(colour, earth_colour, exp(-ground_distance / 90000.0) * 0.85);
@@ -176,7 +176,7 @@ fn finish(color_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>, screen: vec2<f32>
     let daylight = smoothstep(-0.105, 0.087, sun.y);
     color += vec3(1.0, 0.82, 0.62) * pow(mu, 10.0) * daylight * 0.10;
     if camera.lighting.y > 0.0 {
-        let haze = (1.0 - exp(-5000.0 / max(camera.lighting.y, 1.0))) * exp(-max(ray.y, 0.0) * 6.0);
+        let haze = (1.0 - exp(-5000.0 / max(camera.lighting.y, 1.0))) * exp(-max(ray.y, 0.0) * 6.0) * 0.55;
         color = mix(color, haze_colour(ray), haze);
     }
     return vec4(photo_grade(precipitation(color, screen)), 1.0);

@@ -127,7 +127,7 @@ fn precipitation(colour: vec3<f32>, screen: vec2<f32>) -> vec3<f32> {
             let mask = rain_layer(screen, vec2(17.0, 44.0), 5.0 * pace, slant, stretch, vec2(0.0, 0.0)) * 0.42
                 + rain_layer(screen, vec2(26.0, 62.0), 3.4 * pace, slant * 0.88, stretch, vec2(31.0, 7.0)) * 0.28
                 + rain_layer(screen, vec2(40.0, 88.0), 2.2 * pace, slant * 0.76, stretch, vec2(57.0, 13.0)) * 0.18;
-            let rain_colour = mix(vec3(0.030, 0.035, 0.050), vec3(0.75, 0.82, 0.90), daylight);
+            let rain_colour = mix(vec3(0.030, 0.035, 0.050), vec3(0.52, 0.60, 0.68), daylight);
             result = mix(result, rain_colour, clamp(mask, 0.0, 1.0) * height_factor * mix(0.4, 1.0, daylight));
         }
     }
