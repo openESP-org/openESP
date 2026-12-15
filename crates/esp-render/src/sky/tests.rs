@@ -1072,3 +1072,385 @@ fn temporal_cloud_accumulation_offscreen() {
         "temporal blend too expensive: {cost:?}"
     );
 }
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn geometry_samples_cloud_target_offscreen() {
+    use wgpu::util::DeviceExt;
+    let mut offscreen = Offscreen::new(512, 256);
+    offscreen.set_divisor(2);
+    let device = offscreen.device.clone();
+    let device = &device;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(crate::AIRCRAFT_SHADER.into()),
+    });
+    // Explicit layouts matching the renderer, so the sky cloud bind
+    // group is compatible with the geometry pipeline.
+    let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[
+            Some(&camera_layout),
+            Some(&draw_layout),
+            Some(offscreen.sky.cloud_layout()),
+        ],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<crate::Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4],
+            })],
+        },
+        primitive: wgpu::PrimitiveState {
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let plane_camera_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &camera_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: offscreen.buffer.as_entire_binding(),
+        }],
+    });
+    let white = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+    let draw_uniform = crate::DrawUniform {
+        model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        normal: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        diffuse: [0.35, 0.45, 0.25, 1.0],
+        settings: [0.0; 4],
+        pbr: [0.0; 4],
+        normal_settings: [0.0; 4],
+    };
+    let draw_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::bytes_of(&draw_uniform),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let draw_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &draw_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: draw_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&white),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&white),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&white),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&white),
+            },
+        ],
+    });
+    // A wall of "terrain" at a fixed distance, filling the frame.
+    let plane = |distance: f32| {
+        let vertex = |x: f32, y: f32| crate::Vertex {
+            position: [x, y, distance],
+            normal: [0.0, 0.0, -1.0],
+            uv: [0.0, 0.0],
+            tangent: [0.0; 4],
+        };
+        let extent = distance * 2.0;
+        let vertices = [
+            vertex(-extent, -extent),
+            vertex(extent, -extent),
+            vertex(-extent, extent),
+            vertex(extent, extent),
+        ];
+        (
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&[0u32, 1, 2, 2, 1, 3]),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+        )
+    };
+    let render_plane = |offscreen: &mut Offscreen,
+                        uniform: &CameraUniform,
+                        distance: f32,
+                        sampled: bool|
+     -> Vec<u8> {
+        let mut uniform = *uniform;
+        if sampled {
+            offscreen.sky.prepare(&mut uniform, true);
+        } else {
+            uniform.temporal = [0.0; 4];
+        }
+        offscreen
+            .queue
+            .write_buffer(&offscreen.buffer, 0, bytemuck::bytes_of(&uniform));
+        let (vertices, indices) = plane(distance);
+        let mut encoder = offscreen.device.create_command_encoder(&Default::default());
+        offscreen
+            .sky
+            .march_clouds(&mut encoder, &offscreen.bind, true);
+        {
+            let view = offscreen.target.create_view(&Default::default());
+            let depth_view = offscreen.depth.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &offscreen.bind, &[]);
+            offscreen.sky.draw(&mut pass, true);
+            pass.set_bind_group(0, &plane_camera_bind, &[]);
+            pass.set_bind_group(2, offscreen.sky.cloud_bind(), &[]);
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(1, &draw_bind, &[]);
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..6, 0, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            offscreen.target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &offscreen.output,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(offscreen.width * 4),
+                    rows_per_image: Some(offscreen.height),
+                },
+            },
+            offscreen.target.size(),
+        );
+        offscreen.queue.submit([encoder.finish()]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        offscreen
+            .output
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        offscreen
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        receiver.recv().unwrap().unwrap();
+        let image = offscreen
+            .output
+            .slice(..)
+            .get_mapped_range()
+            .unwrap()
+            .to_vec();
+        offscreen.output.unmap();
+        image
+    };
+    let scene = |altitude: f64, pitch_m: f64, clouds: [[f32; 4]; 3]| {
+        sky_uniform(
+            glam::DVec3::new(0.0, altitude, 0.0),
+            glam::DVec3::new(0.0, altitude + pitch_m, 1000.0),
+            [0.2, 0.85, 0.48, altitude as f32],
+            clouds,
+        )
+    };
+    let broken = [[660.0, 1400.0, 0.75, 0.0], [0.0; 4], [0.0; 4]];
+    let deck = [[660.0, 650.0, 1.0, 0.0], [0.0; 4], [0.0; 4]];
+    let scenes = [
+        // Far terrain under a broken deck, cloud in front of it.
+        ("below deck far", scene(50.0, 30.0, broken), 6000.0),
+        // Ground seen from above the deck, cloud between.
+        ("above deck", scene(3000.0, -700.0, broken), 4000.0),
+        // Surface just above a deck that is mostly behind it.
+        ("peak over deck", scene(1200.0, -60.0, deck), 2000.0),
+        // Terrain inside the cloud layer, near (inline) and far.
+        ("inside cloud near", scene(1000.0, 0.0, broken), 400.0),
+        ("inside cloud far", scene(1000.0, 0.0, broken), 2500.0),
+        // Near surface still marches inline in both paths.
+        ("near inline", scene(1000.0, 0.0, broken), 150.0),
+    ];
+    for (name, uniform, distance) in &scenes {
+        offscreen.set_divisor(2);
+        let inline = render_plane(&mut offscreen, uniform, *distance, false);
+        offscreen.set_divisor(2);
+        let sampled = render_plane(&mut offscreen, uniform, *distance, true);
+        let (mean, max, over10) = image_error(&inline, &sampled);
+        let signed = luminance(&sampled) - luminance(&inline);
+        eprintln!("geometry {name} signed luminance diff {signed:.2}");
+        eprintln!(
+            "geometry {name} at {distance} m: sampled vs inline mean {mean:.3} max {max} pixels over 10: {over10}"
+        );
+        assert!(mean < 5.0, "{name} mean error {mean}");
+    }
+    // Relative software cost, above-deck scene: inline march per
+    // geometry pixel against sampling the marched target. Readback
+    // overhead is common to both.
+    let mut cost = [f64::MAX; 2];
+    for _ in 0..3 {
+        for (slot, sampled) in [(0, false), (1, true)] {
+            offscreen.set_divisor(2);
+            let start = std::time::Instant::now();
+            for _ in 0..4 {
+                render_plane(&mut offscreen, &scenes[1].1, scenes[1].2, sampled);
+            }
+            cost[slot] = cost[slot].min(start.elapsed().as_secs_f64() * 250.0);
+        }
+    }
+    eprintln!(
+        "offscreen cost ms/frame at 512x256 (relative, software): geometry inline {:.2}, geometry sampled {:.2}, ratio {:.3}",
+        cost[0],
+        cost[1],
+        cost[1] / cost[0]
+    );
+    assert!(
+        cost[1] < cost[0] * 0.7,
+        "sampled geometry not cheaper: {cost:?}"
+    );
+}

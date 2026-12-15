@@ -422,9 +422,30 @@ impl Renderer {
                 },
             ],
         });
+        let sky = sky::Sky::new(
+            &device,
+            &camera_layout,
+            config.format,
+            sample_count,
+            cloud_divisor,
+            config.width,
+            config.height,
+        );
+        eprintln!(
+            "clouds: {}",
+            match cloud_divisor {
+                1 => "full resolution",
+                4 => "quarter resolution",
+                _ => "half resolution",
+            }
+        );
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[Some(&camera_layout), Some(&draw_layout)],
+            bind_group_layouts: &[
+                Some(&camera_layout),
+                Some(&draw_layout),
+                Some(sky.cloud_layout()),
+            ],
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -462,23 +483,6 @@ impl Renderer {
         };
         let mut pipelines = vec![pipeline(ground_key)?];
         let mut pipeline_indices = HashMap::from([(ground_key, 0)]);
-        let sky = sky::Sky::new(
-            &device,
-            &camera_layout,
-            config.format,
-            sample_count,
-            cloud_divisor,
-            config.width,
-            config.height,
-        );
-        eprintln!(
-            "clouds: {}",
-            match cloud_divisor {
-                1 => "full resolution",
-                4 => "quarter resolution",
-                _ => "half resolution",
-            }
-        );
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera"),
             contents: bytemuck::bytes_of(&sky::CameraUniform {
@@ -1259,6 +1263,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.camera_bind, &[]);
             self.sky.draw(&mut pass, has_clouds);
+            pass.set_bind_group(2, self.sky.cloud_bind(), &[]);
             let draw_one = |pass: &mut wgpu::RenderPass<'_>, draw: &Draw| {
                 pass.set_pipeline(&self.pipelines[draw.pipeline]);
                 pass.set_bind_group(1, &draw.bind, &[]);

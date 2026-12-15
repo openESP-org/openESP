@@ -266,3 +266,42 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
         select(max_distance, weighted_distance / max(coverage, 0.001), coverage > 0.001),
     );
 }
+
+struct StoredCloud {
+    colour: vec4<f32>,
+    // Mean cloud distance as a fraction of the 40 km march range.
+    distance: f32,
+}
+
+// Bilateral upsample of the reduced cloud target: bilinear weights
+// cut by cloud-distance disagreement with the nearest tap, so a near
+// cloud edge does not bleed over sky (or a far deck) while smooth
+// regions stay bilinear. Reads the cloud_colour and cloud_distance
+// globals each including shader declares.
+fn upsampled_clouds(uv: vec2<f32>) -> StoredCloud {
+    let dims = vec2<f32>(textureDimensions(cloud_colour));
+    let texel = uv * dims - 0.5;
+    let base = floor(texel);
+    let frac = texel - base;
+    let nearest = clamp(vec2<i32>(round(texel)), vec2(0), vec2<i32>(dims) - 1);
+    let reference = textureLoad(cloud_distance, nearest, 0).r;
+    var sum = vec4(0.0);
+    var distance_sum = 0.0;
+    var weight_sum = 0.0;
+    for (var y = 0; y < 2; y += 1) {
+        for (var x = 0; x < 2; x += 1) {
+            let offset = vec2(f32(x), f32(y));
+            let coord = clamp(vec2<i32>(base + offset), vec2(0), vec2<i32>(dims) - 1);
+            let spatial = (1.0 - abs(frac.x - offset.x)) * (1.0 - abs(frac.y - offset.y));
+            let distance = textureLoad(cloud_distance, coord, 0).r;
+            let scale = 0.15 * reference + 0.005;
+            let range = exp(-pow((distance - reference) / scale, 2.0));
+            let weight = spatial * range;
+            sum += weight * textureLoad(cloud_colour, coord, 0);
+            distance_sum += weight * distance;
+            weight_sum += weight;
+        }
+    }
+    let inv = 1.0 / max(weight_sum, 0.0001);
+    return StoredCloud(sum * inv, distance_sum * inv);
+}

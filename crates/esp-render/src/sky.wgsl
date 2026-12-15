@@ -118,11 +118,6 @@ struct CloudOutput {
     @location(1) distance: f32,
 }
 
-struct StoredCloud {
-    colour: vec4<f32>,
-    distance: f32,
-}
-
 fn stored_clouds(uv: vec2<f32>) -> StoredCloud {
     // Nearest texel, not bilinear: bilinear history resampling blurs
     // a little more every frame it accumulates, which measured worse
@@ -213,38 +208,10 @@ fn stored_clouds(uv: vec2<f32>) -> StoredCloud {
     return out;
 }
 
-// Bilateral upsample: bilinear weights cut by cloud-distance
-// disagreement with the nearest tap, so a near cloud edge does not
-// bleed over sky (or a far deck) while smooth regions stay bilinear.
-fn upsampled_clouds(uv: vec2<f32>) -> vec4<f32> {
-    let dims = vec2<f32>(textureDimensions(cloud_colour));
-    let texel = uv * dims - 0.5;
-    let base = floor(texel);
-    let frac = texel - base;
-    let nearest = clamp(vec2<i32>(round(texel)), vec2(0), vec2<i32>(dims) - 1);
-    let reference = textureLoad(cloud_distance, nearest, 0).r;
-    var sum = vec4(0.0);
-    var weight_sum = 0.0;
-    for (var y = 0; y < 2; y += 1) {
-        for (var x = 0; x < 2; x += 1) {
-            let offset = vec2(f32(x), f32(y));
-            let coord = clamp(vec2<i32>(base + offset), vec2(0), vec2<i32>(dims) - 1);
-            let spatial = (1.0 - abs(frac.x - offset.x)) * (1.0 - abs(frac.y - offset.y));
-            let distance = textureLoad(cloud_distance, coord, 0).r;
-            let scale = 0.15 * reference + 0.005;
-            let range = exp(-pow((distance - reference) / scale, 2.0));
-            let weight = spatial * range;
-            sum += weight * textureLoad(cloud_colour, coord, 0);
-            weight_sum += weight;
-        }
-    }
-    return sum / max(weight_sum, 0.0001);
-}
-
 @fragment fn fs_composite(input: Output) -> @location(0) vec4<f32> {
     let ray = view_ray(input.ndc);
     let sun = normalize(camera.sun.xyz);
-    let cloud = upsampled_clouds(input.uv);
+    let cloud = upsampled_clouds(input.uv).colour;
     let color = atmosphere(ray, sun) * (1.0 - cloud.a) + cloud.rgb;
     return finish(color, ray, sun, input.position.xy);
 }

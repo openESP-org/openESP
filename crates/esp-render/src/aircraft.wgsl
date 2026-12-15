@@ -25,6 +25,10 @@ struct Draw {
 @group(1) @binding(3) var metallic_texture: texture_2d<f32>;
 @group(1) @binding(4) var normal_texture: texture_2d<f32>;
 @group(1) @binding(5) var emissive_texture: texture_2d<f32>;
+// Reduced cloud target marched this frame, sampled instead of
+// marching per geometry pixel when camera.temporal.w says it exists.
+@group(2) @binding(0) var cloud_colour: texture_2d<f32>;
+@group(2) @binding(1) var cloud_distance: texture_2d<f32>;
 struct Output {
     @builtin(position) position: vec4<f32>,
     @location(0) normal: vec3<f32>,
@@ -39,9 +43,58 @@ fn weather_fog(lit: vec3<f32>, distance: f32) -> vec3<f32> {
     let fog_colour = mix(vec3(0.015, 0.02, 0.03), vec3(0.57, 0.64, 0.70), daylight);
     return mix(lit, fog_colour, fog);
 }
-fn weather_volume(lit: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
+fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec3<f32> {
     let distance = length(position);
-    if distance < 0.001 { return lit; }
+    // The march fades the nearest 60 m, so cloud in front of cockpit
+    // and near-wing geometry is negligible; skip it entirely.
+    if distance < 25.0 { return lit; }
+    if camera.temporal.w > 0.5 && distance > 1200.0 {
+        // Sample the reduced cloud target instead of marching again
+        // per geometry pixel. Nearer surfaces keep the inline march:
+        // inside-cloud terrain within a kilometre is where the stored
+        // whole-ray alpha approximates worst, and it covers little
+        // screen area in flight. The stored alpha covers the whole ray,
+        // so gate it by how much of the cloud sits in front of this
+        // surface: full when the mean cloud distance is well inside
+        // the surface distance, none when the deck is behind it.
+        let dims = vec2<f32>(textureDimensions(cloud_colour));
+        let stored = upsampled_clouds(screen / (dims * camera.temporal.w));
+        if stored.colour.a <= 0.001 { return lit; }
+        // Where does this ray enter and leave the cloud slabs? That
+        // geometry, not the mean distance alone, decides how much of
+        // the stored alpha sits in front of the surface: none before
+        // entry (a peak over a deck), all after exit (ground under a
+        // deck), and an optical-depth share in between (terrain
+        // inside cloud, where alpha saturates within a kilometre).
+        let ray = position / distance;
+        var entry = 40000.0;
+        var exit = 0.0;
+        for (var i = 0; i < 3; i += 1) {
+            let layer = camera.clouds[i];
+            if layer.z <= 0.0 || layer.y <= 0.0 { continue; }
+            if abs(ray.y) < 0.001 {
+                if camera.sun.w >= layer.x && camera.sun.w <= layer.x + layer.y {
+                    entry = 0.0;
+                    exit = 40000.0;
+                }
+                continue;
+            }
+            let a = (layer.x - camera.sun.w) / ray.y;
+            let b = (layer.x + layer.y - camera.sun.w) / ray.y;
+            let start = max(min(a, b), 0.0);
+            let end = min(max(a, b), 40000.0);
+            if end > start {
+                entry = min(entry, start);
+                exit = max(exit, end);
+            }
+        }
+        if distance <= entry || exit <= entry { return lit; }
+        let mean_distance = stored.distance * 40000.0;
+        let scale = clamp(mean_distance - entry, 300.0, 6000.0);
+        let share = (distance - entry) / min(exit - entry, 3.0 * scale);
+        let alpha = 1.0 - pow(1.0 - stored.colour.a, pow(clamp(share, 0.0, 1.0), 2.0));
+        return lit * (1.0 - alpha) + stored.colour.rgb * (alpha / stored.colour.a);
+    }
     let ray = position / distance;
     let sun = normalize(camera.sun.xyz);
     var result = lit;
@@ -95,7 +148,7 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         let lines = 1.0 - smoothstep(vec2(0.008), vec2(0.008) + width * 0.5, distance);
         let fade = 1.0 - smoothstep(0.2, 0.5, max(width.x, width.y));
         colour = vec4(mix(draw.diffuse.rgb, vec3(0.9), max(lines.x,lines.y) * fade), 1.0);
-        let fogged = weather_fog(weather_volume(colour.rgb, input.camera_relative_position), length(input.camera_relative_position));
+        let fogged = weather_fog(weather_volume(colour.rgb, input.camera_relative_position, input.position.xy), length(input.camera_relative_position));
         return vec4(precipitation(fogged, input.position.xy), colour.a);
     }
     if draw.settings.y > 2.5 && draw.settings.y < 3.5 {
@@ -198,7 +251,7 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
             default: { lit = mix(lit, lit * emission, night); }
         }
     }
-    let fogged = weather_fog(weather_volume(lit, input.camera_relative_position), length(input.camera_relative_position));
+    let fogged = weather_fog(weather_volume(lit, input.camera_relative_position, input.position.xy), length(input.camera_relative_position));
     let in_cockpit = camera.world.w > 0.5 && draw.settings.y < 0.5;
     var result = fogged;
     if !in_cockpit { result = precipitation(result, input.position.xy); }

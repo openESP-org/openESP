@@ -345,6 +345,10 @@ impl Sky {
         sky
     }
 
+    pub(super) fn cloud_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.cloud_layout
+    }
+
     pub(super) fn camera_layout(&self) -> wgpu::BindGroupLayout {
         self.direct.get_bind_group_layout(0)
     }
