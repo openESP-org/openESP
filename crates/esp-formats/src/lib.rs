@@ -7,6 +7,7 @@ pub mod cfg;
 pub mod gauge;
 pub mod launch;
 pub mod mdl;
+pub mod pe;
 pub mod spb;
 pub mod texture;
 pub mod wave;
