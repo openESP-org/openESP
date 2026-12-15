@@ -575,10 +575,13 @@ impl Hub {
                 // simulator publishes conditionally (engines, gear and
                 // so on) are accepted before their first publish and
                 // read as zero until then, as on the real server.
-                if read_datum(variables, &name, unit_option(&unit), frame).is_none()
-                    && !is_string_type(data_type)
-                    && !known_datum(&name)
-                {
+                let known = if is_string_type(data_type) {
+                    known_string_datum(&name)
+                } else {
+                    read_datum(variables, &name, unit_option(&unit), frame).is_some()
+                        || known_datum(&name)
+                };
+                if !known {
                     return self.exception(client, EXCEPTION_NAME_UNRECOGNIZED, send_id, 0);
                 }
                 let session = self.sessions.get_mut(&client).expect("session");
@@ -678,7 +681,7 @@ impl Hub {
                 if matches!(object_type, 0..=2) {
                     self.send_by_type(client, request_id, define_id, variables, frame);
                 } else if object_type > 5 {
-                    self.exception(client, EXCEPTION_ERROR, send_id, 0);
+                    self.exception(client, EXCEPTION_INVALID_ENUM, send_id, 0);
                 }
             }
             SET_DATA => self.set_data(client, send_id, body, variables),
@@ -1158,6 +1161,17 @@ fn read_datum(
         })
 }
 
+/// String variables the simulator publishes. Others are rejected
+/// at definition time rather than read as a fake empty string.
+fn known_string_datum(name: &str) -> bool {
+    let (category, name) = datum_category(name);
+    category == 'L'
+        || matches!(
+            name.to_ascii_uppercase().as_str(),
+            "TITLE" | "ATC ID" | "ATC AIRLINE" | "ATC FLIGHT NUMBER" | "ATC TYPE" | "ATC MODEL"
+        )
+}
+
 /// Names the simulator publishes, some only for some aircraft or
 /// flight phases. Definitions for these are accepted before the
 /// first publish; anything else is rejected at definition time.
@@ -1175,6 +1189,8 @@ fn known_datum(name: &str) -> bool {
 }
 
 const KNOWN_SIMVARS: &[&str] = &[
+    "ADF ACTIVE FREQUENCY",
+    "ADF STANDBY FREQUENCY",
     "AILERON LEFT DEFLECTION PCT",
     "AILERON RIGHT DEFLECTION PCT",
     "AILERON TRIM",
@@ -1198,6 +1214,7 @@ const KNOWN_SIMVARS: &[&str] = &[
     "AMBIENT WIND Z",
     "ATTITUDE INDICATOR BANK DEGREES",
     "ATTITUDE INDICATOR PITCH DEGREES",
+    "AUTO SPOILERS AVAILABLE",
     "AUTOPILOT ALTITUDE LOCK",
     "AUTOPILOT ALTITUDE LOCK VAR",
     "AUTOPILOT FLIGHT DIRECTOR ACTIVE",
@@ -1215,9 +1232,16 @@ const KNOWN_SIMVARS: &[&str] = &[
     "CIRCUIT GENERAL PANEL ON",
     "CIRCUIT HYDRAULIC PUMP ON",
     "CIRCUIT NAV LIGHTS ON",
+    "COM ACTIVE FREQUENCY",
+    "COM RECEIVE",
+    "COM STANDBY FREQUENCY",
+    "COM TRANSMIT",
     "ELECTRICAL BATTERY BUS CONTACT SWITCH",
+    "ELECTRICAL BATTERY ESTIMATED CAPACITY PCT",
     "ELECTRICAL BATTERY LOAD",
     "ELECTRICAL GENALT BUS CONTACT SWITCH",
+    "ELECTRICAL GENALT BUS VOLTAGE",
+    "ELECTRICAL GENALT SWITCH",
     "ELECTRICAL TOTAL LOAD AMPS",
     "ELEVATOR DEFLECTION PCT",
     "ELEVATOR TRIM PCT",
@@ -1225,17 +1249,30 @@ const KNOWN_SIMVARS: &[&str] = &[
     "EMPTY WEIGHT",
     "FLAPS HANDLE INDEX",
     "FLAPS HANDLE PERCENT",
+    "FUEL TANK SELECTOR",
+    "FUEL TOTAL CAPACITY",
     "FUEL TOTAL QUANTITY",
     "FUEL TOTAL QUANTITY WEIGHT",
+    "FUEL WEIGHT PER GALLON",
     "G FORCE",
+    "GEAR ANIMATION POSITION",
     "GEAR HANDLE POSITION",
+    "GEAR POSITION",
+    "GEAR STEER ANGLE",
     "GEAR TOTAL PCT EXTENDED",
     "GENERAL ENG COMBUSTION",
+    "GENERAL ENG FUEL PUMP ON",
+    "GENERAL ENG FUEL PUMP SWITCH",
+    "GENERAL ENG FUEL VALVE",
     "GENERAL ENG GENERATOR SWITCH",
+    "GENERAL ENG MASTER ALTERNATOR",
+    "GENERAL ENG MIXTURE LEVER POSITION",
     "GENERAL ENG PCT MAX RPM",
+    "GENERAL ENG PROPELLER LEVER POSITION",
     "GENERAL ENG RPM",
     "GENERAL ENG STARTER ACTIVE",
     "GENERAL ENG THROTTLE LEVER POSITION",
+    "GPS CDI NEEDLE",
     "GPS CDI SCALING",
     "GPS DIRECT LEG TARGET LAT",
     "GPS DIRECT LEG TARGET LON",
@@ -1251,13 +1288,17 @@ const KNOWN_SIMVARS: &[&str] = &[
     "GPS POSITION ALT",
     "GPS POSITION LAT",
     "GPS POSITION LON",
+    "GPS WP BEARING",
     "GPS WP CROSS TRK",
+    "GPS WP DESIRED TRACK",
     "GPS WP DISTANCE",
+    "GPS WP ETE",
     "GPS WP NEXT LAT",
     "GPS WP NEXT LON",
     "GPS WP PREV LAT",
     "GPS WP PREV LON",
     "GPS WP PREV VALID",
+    "GPS WP TRACK ANGLE ERROR",
     "GPS WP TRUE BEARING",
     "GROUND ALTITUDE",
     "GROUND VELOCITY",
@@ -1282,12 +1323,21 @@ const KNOWN_SIMVARS: &[&str] = &[
     "INCIDENCE ALPHA",
     "INCIDENCE BETA",
     "INDICATED ALTITUDE",
+    "IS GEAR RETRACTABLE",
     "IS SLEW ACTIVE",
     "KOHLSMAN SETTING",
     "KOHLSMAN SETTING HG",
     "KOHLSMAN SETTING MB",
+    "LIGHT BEACON",
+    "LIGHT CABIN",
     "LIGHT LANDING",
+    "LIGHT LOGO",
     "LIGHT NAV",
+    "LIGHT PANEL",
+    "LIGHT RECOGNITION",
+    "LIGHT STROBE",
+    "LIGHT TAXI",
+    "LIGHT WING",
     "MACH MAX OPERATE",
     "MAGNETIC COMPASS",
     "MAGVAR",
@@ -1327,6 +1377,9 @@ const KNOWN_SIMVARS: &[&str] = &[
     "PLANE LONGITUDE",
     "PLANE PITCH DEGREES",
     "PROP MAX RPM PERCENT",
+    "RECIP ENG LEFT MAGNETO",
+    "RECIP ENG MAGNETO",
+    "RECIP ENG RIGHT MAGNETO",
     "ROTATION VELOCITY BODY X",
     "ROTATION VELOCITY BODY Y",
     "ROTATION VELOCITY BODY Z",
@@ -1351,6 +1404,8 @@ const KNOWN_SIMVARS: &[&str] = &[
     "TOTAL WEIGHT",
     "TRAILING EDGE FLAPS LEFT PERCENT",
     "TRAILING EDGE FLAPS RIGHT PERCENT",
+    "TRANSPONDER CODE",
+    "TRANSPONDER IDENT",
     "TRUE AIRSPEED SELECTED",
     "TURB ENG IGNITION ON",
     "TURB ENG IGNITION SWITCH",
@@ -1376,6 +1431,8 @@ const KNOWN_SIMVARS: &[&str] = &[
     "VOR STATION LOCALIZER",
     "VOR STATION LONGITUDE",
     "VOR STATION RANGE",
+    "WHEEL ROTATION ANGLE",
+    "WHEEL RPM",
     "WORLD ORIGIN ALTITUDE",
     "WORLD ORIGIN LATITUDE",
     "WORLD ORIGIN LONGITUDE",
@@ -1413,8 +1470,13 @@ fn encode_datum(
         return bytes;
     }
     if is_string_type(datum.data_type) {
-        let text = if datum.name.eq_ignore_ascii_case("TITLE") {
+        let (category, name) = datum_category(&datum.name);
+        let text = if name.eq_ignore_ascii_case("TITLE") {
             frame.aircraft_title.to_owned()
+        } else if let Ok(Value::Text(text)) =
+            variables.read(&Reference::new(category, name, None))
+        {
+            text
         } else {
             value.map(|value| value.to_string()).unwrap_or_default()
         };
@@ -2090,6 +2152,81 @@ mod tests {
         pump(&mut hub, &mut variables);
         assert_eq!(hub.camera_offset(), None);
         assert_eq!(hub.client_count(), 0);
+    }
+
+    #[test]
+    fn radio_variables_and_events_round_trip() {
+        let (mut hub, mut client, mut variables) = connect();
+        // COM and transponder state is seeded by the simulator;
+        // LIGHT STROBE is known before its first publish.
+        client
+            .write_all(&define_packet(1, "COM ACTIVE FREQUENCY:1", "megahertz", 4))
+            .unwrap();
+        client
+            .write_all(&define_packet(1, "TRANSPONDER CODE:1", "number", 4))
+            .unwrap();
+        client
+            .write_all(&define_packet(1, "LIGHT STROBE", "bool", 4))
+            .unwrap();
+        let mut map = Vec::new();
+        map.extend(5u32.to_le_bytes());
+        map.extend(fixed_string("XPNDR_SET", 256));
+        client
+            .write_all(&packet(MAP_CLIENT_EVENT, 1, &map))
+            .unwrap();
+        let mut transmit = Vec::new();
+        for value in [0u32, 5, 0x2000, 0, 0] {
+            transmit.extend(value.to_le_bytes());
+        }
+        client
+            .write_all(&packet(TRANSMIT_CLIENT_EVENT, 2, &transmit))
+            .unwrap();
+        let mut request = Vec::new();
+        for value in [9u32, 1, 0, 1, 0, 0, 0, 0] {
+            request.extend(value.to_le_bytes());
+        }
+        client
+            .write_all(&packet(REQUEST_DATA, 3, &request))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let delivered = read_packet(&mut client);
+        assert_eq!(u32_at(&delivered, 8), RECV_EVENT);
+        let data = read_packet(&mut client);
+        assert_eq!(u32_at(&data, 8), RECV_SIMOBJECT_DATA);
+        assert_eq!(f64::from_le_bytes(data[40..48].try_into().unwrap()), 118.0);
+        assert_eq!(f64::from_le_bytes(data[48..56].try_into().unwrap()), 2000.0);
+        assert_eq!(f64::from_le_bytes(data[56..64].try_into().unwrap()), 0.0);
+    }
+
+    #[test]
+    fn atc_string_datum_round_trip_and_unknown_string_rejected() {
+        let (mut hub, mut client, mut variables) = connect();
+        client
+            .write_all(&define_packet(1, "ATC ID", "", 6))
+            .unwrap();
+        client
+            .write_all(&define_packet(1, "NO SUCH STRING", "", 6))
+            .unwrap();
+        let mut set = Vec::new();
+        for value in [1u32, 0, 0, 0, 0] {
+            set.extend(value.to_le_bytes());
+        }
+        set.extend(fixed_string("TC-JAA", 32));
+        client.write_all(&packet(SET_DATA, 2, &set)).unwrap();
+        let mut request = Vec::new();
+        for value in [9u32, 1, 0, 1, 0, 0, 0, 0] {
+            request.extend(value.to_le_bytes());
+        }
+        client
+            .write_all(&packet(REQUEST_DATA, 3, &request))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let exception = read_packet(&mut client);
+        assert_eq!(u32_at(&exception, 8), RECV_EXCEPTION);
+        assert_eq!(u32_at(&exception, 12), EXCEPTION_NAME_UNRECOGNIZED);
+        let data = read_packet(&mut client);
+        assert_eq!(u32_at(&data, 8), RECV_SIMOBJECT_DATA);
+        assert_eq!(c_string(&data[40..72]), "TC-JAA");
     }
 
     #[test]

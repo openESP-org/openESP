@@ -107,15 +107,26 @@ naming the send id, never silence or a faked success.
   until the client sends it again, as head-tracking clients do
   every frame
 
+Radio state is seeded and shared with gauges: COM active and
+standby frequencies (118.0 and 121.5 MHz), COM transmit and
+receive, ADF frequencies and the transponder code (1200) and
+ident. The COM tuning events (BCD16 and Hz set, swap, whole and
+fraction inc/dec), `XPNDR_SET` (BCD code) and the ident events
+dispatch like the NAV radio events. COM spacing is 25 kHz;
+8.33 kHz channels are not modelled, and there is no RF or ATC
+model behind the frequencies.
+
 Data types are int32, int64, float32, float64, the fixed string
 types, LatLonAlt (plane latitude/longitude in degrees, altitude in
 meters) and XYZ (body-axis velocity in meters per second).
 Simulation variables resolve against the simulator variable set
-(the same names and units XML gauges read), plus TITLE,
-SIMULATION TIME, SIMULATION RATE and IS SLEW ACTIVE (always 0;
-there is no slew mode). A variable the simulator does not publish
-is rejected at definition time rather than returned as a fake
-zero.
+(the same names and units XML gauges read), plus TITLE, the ATC
+ID, AIRLINE, FLIGHT NUMBER, TYPE and MODEL strings (empty until
+a client or gauge sets them), SIMULATION TIME, SIMULATION RATE
+and IS SLEW ACTIVE (always 0; there is no slew mode). A variable
+the simulator does not publish, string variables included, is
+rejected at definition time rather than returned as a fake zero
+or empty string.
 
 Packet ids for client data, facilities, weather, AI, mission,
 flight, input, menu, text and camera calls follow the FSX SP2
