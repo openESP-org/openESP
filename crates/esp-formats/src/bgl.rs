@@ -2,6 +2,7 @@ use binrw::BinRead;
 use std::io::Cursor;
 
 pub mod airport;
+pub mod exclusion;
 pub mod guid;
 pub mod land_lookup;
 pub mod qmid;
@@ -102,7 +103,64 @@ pub struct RecordData<'a> {
     pub data: &'a [u8],
 }
 
+/// Section kinds and covered area from a BGL header, without reading the
+/// section data.
+#[derive(Debug)]
+pub struct Probe {
+    pub qmids: [u32; 8],
+    pub kinds: Vec<u32>,
+}
+
+impl Probe {
+    /// Bounds of the header QMIDs, or `None` when the header does not
+    /// declare a decodable covered area.
+    pub fn bounds(&self) -> Option<Vec<qmid::Bounds>> {
+        let mut bounds = Vec::new();
+        for qmid in self.qmids {
+            if qmid == 0 {
+                break;
+            }
+            bounds.push(qmid::Qmid::from_packed([qmid, 0])?.bounds());
+        }
+        (!bounds.is_empty()).then_some(bounds)
+    }
+}
+
 impl<'a> Bgl<'a> {
+    /// Probe a file prefix. Returns `None` when the prefix is too short to
+    /// hold the header and section table, so the caller can read more.
+    pub fn probe(bytes: &[u8]) -> Result<Option<Probe>, Error> {
+        if bytes.len() < 56 {
+            return Ok(None);
+        }
+        let header = Header::read(&mut Cursor::new(bytes))?;
+        if header.magic != 0x19920201 || header.size != 56 || header.qmid_magic != 0x08051803 {
+            return Err(Error::Header);
+        }
+        let table = 56 + u64::from(header.section_count) * 20;
+        if (bytes.len() as u64) < table {
+            return Ok(None);
+        }
+        let kinds = bytes[56..table as usize]
+            .as_chunks::<20>()
+            .0
+            .iter()
+            .map(|entry| u32::from_le_bytes(entry[..4].try_into().unwrap()))
+            .collect();
+        Ok(Some(Probe {
+            qmids: header.qmids,
+            kinds,
+        }))
+    }
+
+    pub fn header_bounds(&self) -> Option<Vec<qmid::Bounds>> {
+        Probe {
+            qmids: self.qmids,
+            kinds: Vec::new(),
+        }
+        .bounds()
+    }
+
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         let header = Header::read(&mut Cursor::new(bytes))?;
         if header.magic != 0x19920201 || header.size != 56 || header.qmid_magic != 0x08051803 {
@@ -310,6 +368,26 @@ mod tests {
         assert_eq!(bgl.sections[0].raw_directory, &bytes[76..]);
         assert!(matches!(bgl.sections[0].directory, Directory::Unknown));
         assert_eq!(bgl.raw_data, &bytes);
+    }
+
+    #[test]
+    fn probes_header_from_a_prefix() {
+        let bytes = file(1, 0x25, &[0x1234, 1, 92, 3], &[1, 2, 3]);
+        assert!(Bgl::probe(&bytes[..55]).unwrap().is_none());
+        assert!(Bgl::probe(&bytes[..75]).unwrap().is_none());
+        let probe = Bgl::probe(&bytes[..76]).unwrap().unwrap();
+        assert_eq!(probe.kinds, [0x25]);
+        assert_eq!(probe.qmids[0], 0x207e8);
+        let bounds = probe.bounds().unwrap();
+        assert_eq!(bounds.len(), 1);
+        assert!(bounds[0].near(47.0, -74.0, 50_000.0));
+        assert!(!bounds[0].near(0.0, 0.0, 50_000.0));
+        let mut invalid = bytes.clone();
+        put(&mut invalid, 0, 0);
+        assert!(matches!(Bgl::probe(&invalid), Err(Error::Header)));
+        let mut no_area = bytes.clone();
+        put(&mut no_area, 24, 0);
+        assert!(Bgl::probe(&no_area).unwrap().unwrap().bounds().is_none());
     }
 
     #[test]

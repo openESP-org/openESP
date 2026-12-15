@@ -404,6 +404,7 @@ mod tests {
             taxi_parkings: vec![],
             taxi_paths: vec![],
             aprons: vec![],
+            delete: None,
         };
         let scene = airport_scene(&airport, 0.0, 0.0).unwrap();
         assert!(scene.runways.is_empty());

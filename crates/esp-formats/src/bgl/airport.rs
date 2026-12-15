@@ -13,6 +13,73 @@ pub struct Airport {
     pub taxi_parkings: Vec<TaxiParking>,
     pub taxi_paths: Vec<TaxiPath>,
     pub aprons: Vec<Apron>,
+    pub delete: Option<DeleteAirport>,
+}
+
+/// Parts of a lower-priority definition of the same airport to remove
+/// before merging what remains under this record.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DeleteAirport {
+    pub flags: u16,
+    pub runways: Vec<DeletedRunway>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeletedRunway {
+    pub surface: u8,
+    pub primary_number: u8,
+    pub secondary_number: u8,
+    pub primary_designator: u8,
+    pub secondary_designator: u8,
+}
+
+impl DeleteAirport {
+    pub fn all_aprons(&self) -> bool {
+        self.flags & (1 << 2) != 0
+    }
+
+    pub fn all_helipads(&self) -> bool {
+        self.flags & (1 << 4) != 0
+    }
+
+    pub fn all_runways(&self) -> bool {
+        self.flags & (1 << 5) != 0
+    }
+
+    pub fn all_taxiways(&self) -> bool {
+        self.flags & (1 << 7) != 0
+    }
+
+    pub fn deletes_runway(&self, runway: &Runway) -> bool {
+        self.all_runways()
+            || self.runways.iter().any(|deleted| {
+                deleted.primary_number == runway.primary_number
+                    && deleted.primary_designator == runway.primary_designator
+            })
+    }
+}
+
+fn delete_airport(data: &[u8]) -> Result<DeleteAirport, Error> {
+    range(data, 0, 12)?;
+    let counts = [data[8], data[9], data[10]];
+    let entries: usize = counts.iter().map(|count| usize::from(*count)).sum();
+    range(data, 12, (entries * 4) as u64)?;
+    let runways = (0..usize::from(counts[0]))
+        .map(|i| {
+            let offset = 12 + i * 4;
+            DeletedRunway {
+                surface: data[offset],
+                primary_number: data[offset + 1],
+                secondary_number: data[offset + 2],
+                primary_designator: data[offset + 3] & 0x0f,
+                secondary_designator: data[offset + 3] >> 4,
+            }
+        })
+        .collect();
+    Ok(DeleteAirport {
+        flags: u16_at(data, 6)?,
+        runways,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -270,6 +337,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Airport>, Error> {
                 taxi_parkings: Vec::new(),
                 taxi_paths: Vec::new(),
                 aprons: Vec::new(),
+                delete: None,
             };
             while suboffset < record.len() {
                 let child_kind = u16_at(record, suboffset)?;
@@ -296,6 +364,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Airport>, Error> {
                     0x0030 => airport.aprons.push(apron(child, 8)?),
                     0x0041 => airport.aprons.push(apron(child, 24)?),
                     0x00b0 => airport.aprons.push(apron(child, 28)?),
+                    0x0033 => airport.delete = Some(delete_airport(child)?),
                     _ => {}
                 }
                 suboffset += child_size;
@@ -473,5 +542,27 @@ mod tests {
         let mut malformed = bytes.clone();
         malformed[62..66].copy_from_slice(&5u32.to_le_bytes());
         assert!(parse(&malformed).is_err());
+    }
+    #[test]
+    fn reads_delete_airport_flags_and_runways() {
+        let mut body = ((1u16 << 5) | (1 << 2)).to_le_bytes().to_vec();
+        body.extend([1, 1, 1, 0]);
+        body.extend([1, 9, 27, 0x21]);
+        body.extend([9, 1, 1, 0]);
+        body.extend([0, 0, 0, 0]);
+        let raw = record(0x33, &body);
+        let delete = delete_airport(&raw).unwrap();
+        assert!(delete.all_runways() && delete.all_aprons());
+        assert!(!delete.all_helipads() && !delete.all_taxiways());
+        assert_eq!(delete.runways.len(), 1);
+        assert_eq!(delete.runways[0].primary_number, 9);
+        assert_eq!(delete.runways[0].primary_designator, 1);
+        assert_eq!(delete.runways[0].secondary_designator, 2);
+        assert!(delete_airport(&raw[..raw.len() - 1]).is_err());
+        assert!(delete_airport(&raw[..11]).is_err());
+        let mut airport_body = vec![0; 50];
+        airport_body.extend(raw);
+        let airports = parse(&record(0x3c, &airport_body)).unwrap();
+        assert_eq!(airports[0].delete, Some(delete));
     }
 }

@@ -17,6 +17,20 @@ pub struct Bounds {
     pub east: f64,
 }
 
+impl Bounds {
+    /// Whether this area intersects a circle of `radius_m` around a point.
+    pub fn near(self, latitude: f64, longitude: f64, radius_m: f64) -> bool {
+        let lat_margin = radius_m / 110_000.0;
+        let lon_margin = lat_margin / latitude.to_radians().cos().abs().max(0.01);
+        self.north >= latitude - lat_margin
+            && self.south <= latitude + lat_margin
+            && [-360.0, 0.0, 360.0].into_iter().any(|offset| {
+                self.east + offset >= longitude - lon_margin
+                    && self.west + offset <= longitude + lon_margin
+            })
+    }
+}
+
 impl Qmid {
     pub fn level(self) -> u8 {
         self.level
@@ -99,5 +113,18 @@ mod tests {
         );
         assert!(Qmid::from_packed([0, 0]).is_none());
         assert!(Qmid::from_packed([1, 0]).is_none());
+    }
+
+    #[test]
+    fn bounds_near_point_across_the_date_line() {
+        let bounds = Bounds {
+            north: 1.0,
+            south: 0.0,
+            west: 179.0,
+            east: 180.0,
+        };
+        assert!(bounds.near(0.5, -179.99, 50_000.0));
+        assert!(!bounds.near(0.5, 170.0, 50_000.0));
+        assert!(!bounds.near(5.0, 179.5, 50_000.0));
     }
 }
