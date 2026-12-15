@@ -2205,6 +2205,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "encoding_rs",
  "esp-assets",
  "esp-audio",
  "esp-formats",

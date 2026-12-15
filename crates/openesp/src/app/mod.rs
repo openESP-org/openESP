@@ -960,6 +960,7 @@ mod effects;
 mod gamepad;
 mod installed_airport;
 mod live_weather;
+mod scenery_discovery;
 mod scenery_folder;
 mod spawn;
 mod terrain;
@@ -967,6 +968,7 @@ mod terrain;
 pub(crate) fn run() -> Result<()> {
     let mut arguments = Arguments::parse();
     scenery_folder::configure(&mut arguments)?;
+    scenery_discovery::configure(&mut arguments)?;
     installed_airport::configure(&mut arguments)?;
     spawn::configure(&mut arguments)?;
     anyhow::ensure!(

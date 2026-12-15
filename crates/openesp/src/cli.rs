@@ -17,6 +17,10 @@ pub(crate) struct Arguments {
     pub(crate) scenery_bgl: Option<PathBuf>,
     #[arg(long, group = "scenery_source", conflicts_with_all = ["scenery_bgl", "scenery_objects", "scenery_library", "scenery_textures"], help = "Discover airport, placements and libraries in an add-on folder; centre the local world at the selected airport")]
     pub(crate) scenery: Option<PathBuf>,
+    #[arg(long, conflicts_with_all = ["scenery", "scenery_bgl", "scenery_objects", "scenery_library", "scenery_textures"], help = "Load active scenery areas from a scenery.cfg; relative paths resolve against --fsx-root")]
+    pub(crate) scenery_cfg: Option<PathBuf>,
+    #[arg(long = "addon", conflicts_with_all = ["scenery", "scenery_bgl", "scenery_objects", "scenery_library", "scenery_textures"], help = "Load a Prepar3D add-on package (add-on.xml file or its folder); may be repeated")]
+    pub(crate) addons: Vec<PathBuf>,
     #[arg(
         long,
         help = "Select an airport by ICAO code from scenery or the installed simulator"
