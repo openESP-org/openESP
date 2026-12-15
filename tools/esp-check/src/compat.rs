@@ -106,9 +106,8 @@ impl Feature {
                 // and v6 exports.
                 _ => [HERE, HERE, OK, OK, OK],
             },
-            Self::PbrMaterials | Self::Texture(_) if self.is_pbr_texture() => {
-                [HERE, HERE, OK, OK, OK]
-            }
+            Self::PbrMaterials => [HERE, HERE, OK, OK, OK],
+            Self::Texture(_) if self.is_pbr_texture() => [HERE, HERE, OK, OK, OK],
             Self::PbrExtraData => [PART; 5],
             Self::Material3 | Self::Index32 => [HERE, OK, OK, OK, OK],
             Self::UnknownMdlSection(_) => [PART; 5],
