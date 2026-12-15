@@ -88,6 +88,8 @@ pub fn convert(value: &Value, from: Option<&str>, to: Option<&str>) -> Option<Va
         "feet per second squared" => Some((14, 0.3048)),
         "gforce" | "g force" => Some((14, 9.80665)),
         "millimeters per hour" => Some((15, 1.0)),
+        "foot pounds" | "foot-pounds" | "ft-lb" | "ft-lbs" => Some((16, 1.3558179483314)),
+        "newton meters" | "newton metres" => Some((16, 1.0)),
         "inches per hour" => Some((15, 25.4)),
         _ => None,
     };

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use glam::DVec3;
 
-use crate::{atmosphere::Atmosphere, flight::Wrench, piston, turbine};
+use crate::{atmosphere::Atmosphere, flight::Wrench, piston, turbine, turboprop};
 
 pub enum Propulsion {
     Piston {
@@ -11,6 +11,10 @@ pub enum Propulsion {
     Turbine {
         model: Box<turbine::Turbines>,
         commands: Vec<turbine::Command>,
+    },
+    Turboprop {
+        model: Box<turboprop::Turboprops>,
+        commands: Vec<turboprop::Command>,
     },
 }
 
@@ -29,6 +33,7 @@ pub struct Command {
 pub enum Output {
     Piston(piston::EngineOutput),
     Turbine(turbine::Output),
+    Turboprop(turboprop::Output),
 }
 
 impl Output {
@@ -36,6 +41,7 @@ impl Output {
         match self {
             Self::Piston(output) => output.fuel_kilograms_per_second,
             Self::Turbine(output) => output.fuel_kilograms_per_second,
+            Self::Turboprop(output) => output.fuel_kilograms_per_second,
         }
     }
 
@@ -43,6 +49,7 @@ impl Output {
         match self {
             Self::Piston(output) => output.combustion,
             Self::Turbine(output) => output.combustion,
+            Self::Turboprop(output) => output.combustion,
         }
     }
 }
@@ -52,28 +59,36 @@ impl Propulsion {
         matches!(self, Self::Piston { .. })
     }
 
+    pub fn is_turboprop(&self) -> bool {
+        matches!(self, Self::Turboprop { .. })
+    }
+
     pub fn throttle_lower_limit(&self) -> f64 {
         match self {
             Self::Piston { .. } => 0.0,
             Self::Turbine { model, .. } => model.throttle_lower_limit(),
+            Self::Turboprop { model, .. } => model.throttle_lower_limit(),
         }
     }
 
     pub fn indices(&self) -> impl Iterator<Item = u32> + '_ {
-        let (piston, turbine) = match self {
-            Self::Piston { model, .. } => (Some(model), None),
-            Self::Turbine { model, .. } => (None, Some(model)),
+        let (piston, turbine, turboprop) = match self {
+            Self::Piston { model, .. } => (Some(model), None, None),
+            Self::Turbine { model, .. } => (None, Some(model), None),
+            Self::Turboprop { model, .. } => (None, None, Some(model)),
         };
         piston
             .into_iter()
             .flat_map(|p| p.indices())
             .chain(turbine.into_iter().flat_map(|t| t.indices()))
+            .chain(turboprop.into_iter().flat_map(|t| t.indices()))
     }
 
     pub fn start_running(&mut self, air: &Atmosphere, velocity: DVec3) -> Result<()> {
         match self {
             Self::Piston { model, .. } => model.start_running(air, velocity),
             Self::Turbine { model, .. } => model.start_running(air, velocity.length()),
+            Self::Turboprop { model, .. } => model.start_running(air, velocity),
         }
     }
 
@@ -108,6 +123,17 @@ impl Propulsion {
                 }));
                 model.advance(dt, air, velocity.length(), commands, fuel_available)
             }
+            Self::Turboprop { model, commands } => {
+                commands.clear();
+                commands.extend(controls.iter().map(|c| turboprop::Command {
+                    throttle: c.throttle,
+                    prop_lever: c.prop_lever,
+                    fuel_valve: c.fuel_valve,
+                    starter: c.starter,
+                    ignition: c.ignition,
+                }));
+                model.advance(dt, air, velocity, commands, fuel_available)
+            }
         }
     }
 
@@ -119,6 +145,9 @@ impl Propulsion {
                 air,
                 velocity.length(),
             )?)),
+            Self::Turboprop { model, .. } => {
+                Ok(Output::Turboprop(model.output(index, air, velocity)?))
+            }
         }
     }
 
@@ -131,6 +160,7 @@ impl Propulsion {
         match self {
             Self::Piston { model, .. } => model.tail_wash(air, velocity, power_fractions),
             Self::Turbine { .. } => Ok(crate::propeller::TailWash::default()),
+            Self::Turboprop { model, .. } => model.tail_wash(air, velocity, power_fractions),
         }
     }
     pub fn wrench(
@@ -146,6 +176,9 @@ impl Propulsion {
                 model.wrench(air, velocity, angular_velocity, cg, power_fractions)
             }
             Self::Turbine { model, .. } => model.wrench(air, velocity, cg, power_fractions),
+            Self::Turboprop { model, .. } => {
+                model.wrench(air, velocity, angular_velocity, cg, power_fractions)
+            }
         }
     }
 }
