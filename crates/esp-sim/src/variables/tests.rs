@@ -1077,7 +1077,10 @@ fn com_radio_and_transponder_events() {
             .number()
             .unwrap()
     };
-    assert_eq!(read(&mut variables, "COM ACTIVE FREQUENCY:1", "megahertz"), 118.0);
+    assert_eq!(
+        read(&mut variables, "COM ACTIVE FREQUENCY:1", "megahertz"),
+        118.0
+    );
     assert_eq!(read(&mut variables, "TRANSPONDER CODE:1", "number"), 1200.0);
     // BCD16 set: 124.85 MHz is sent as 0x2485.
     variables
@@ -1090,28 +1093,46 @@ fn com_radio_and_transponder_events() {
     variables
         .dispatch_event("COM1_RADIO_SWAP", Value::Number(0.0))
         .unwrap();
-    assert_eq!(read(&mut variables, "COM ACTIVE FREQUENCY", "megahertz"), 124.85);
-    assert_eq!(read(&mut variables, "COM STANDBY FREQUENCY:1", "megahertz"), 118.0);
+    assert_eq!(
+        read(&mut variables, "COM ACTIVE FREQUENCY", "megahertz"),
+        124.85
+    );
+    assert_eq!(
+        read(&mut variables, "COM STANDBY FREQUENCY:1", "megahertz"),
+        118.0
+    );
     variables
         .dispatch_event("COM_STBY_RADIO_SET_HZ", Value::Number(121_500_000.0))
         .unwrap();
-    assert_eq!(read(&mut variables, "COM STANDBY FREQUENCY:1", "megahertz"), 121.5);
+    assert_eq!(
+        read(&mut variables, "COM STANDBY FREQUENCY:1", "megahertz"),
+        121.5
+    );
     // Out-of-band and bad BCD values are rejected, state unchanged.
-    assert!(variables
-        .dispatch_event("COM1_RADIO_SET_HZ", Value::Number(108_000_000.0))
-        .is_err());
-    assert!(variables
-        .dispatch_event("COM1_RADIO_SET", Value::Number(0x2a85 as f64))
-        .is_err());
-    assert_eq!(read(&mut variables, "COM ACTIVE FREQUENCY:1", "megahertz"), 124.85);
+    assert!(
+        variables
+            .dispatch_event("COM1_RADIO_SET_HZ", Value::Number(108_000_000.0))
+            .is_err()
+    );
+    assert!(
+        variables
+            .dispatch_event("COM1_RADIO_SET", Value::Number(0x2a85 as f64))
+            .is_err()
+    );
+    assert_eq!(
+        read(&mut variables, "COM ACTIVE FREQUENCY:1", "megahertz"),
+        124.85
+    );
     // Squawk arrives as BCD and is stored as its digits.
     variables
         .dispatch_event("XPNDR_SET", Value::Number(0x7000 as f64))
         .unwrap();
     assert_eq!(read(&mut variables, "TRANSPONDER CODE", "number"), 7000.0);
-    assert!(variables
-        .dispatch_event("XPNDR_SET", Value::Number(0x1280 as f64))
-        .is_err());
+    assert!(
+        variables
+            .dispatch_event("XPNDR_SET", Value::Number(0x1280 as f64))
+            .is_err()
+    );
     variables
         .dispatch_event("XPNDR_IDENT_TOGGLE", Value::Number(0.0))
         .unwrap();

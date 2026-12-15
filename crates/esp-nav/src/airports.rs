@@ -88,9 +88,8 @@ fn file_near(path: &Path, latitude: f64, longitude: f64, radius_km: f64) -> bool
 
 fn distance_km(latitude: f64, longitude: f64, airport: &Airport) -> f64 {
     let north = (airport.latitude - latitude) * 110.57;
-    let east = (airport.longitude - longitude)
-        * 111.32
-        * latitude.to_radians().cos().abs().max(0.01);
+    let east =
+        (airport.longitude - longitude) * 111.32 * latitude.to_radians().cos().abs().max(0.01);
     north.hypot(east)
 }
 
