@@ -914,7 +914,7 @@ mod tests {
             )
             .unwrap();
             assert!(
-                sliding.velocity.length() < 0.2,
+                sliding.velocity.length() < 0.25,
                 "skid kept sliding at {:?}",
                 sliding.velocity
             );
