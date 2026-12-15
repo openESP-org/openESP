@@ -33,7 +33,6 @@ exists today:
 What is missing, in roughly the order it hurts:
 
 - No launcher or menus yet. Everything is command line.
-- No joystick or gamepad input yet. Keyboard and mouse only.
 - DLL gauges (`.gau` / `.dll`) are not executed.
 - Add-on discovery through `scenery.cfg` and `addon.xml` is not done;
   scenery is passed on the command line.
@@ -83,7 +82,9 @@ Useful options:
 Controls: arrow keys pitch and roll, `Z`/`X` rudder, `F1` to `F4`
 throttle, `F5` to `F8` flaps, `G` gear, `B` brakes, `Tab` toggles the
 cockpit view, `Esc` quits. Mouse drag looks around; clicking works on
-panel mouse areas and model click spots.
+panel mouse areas and model click spots. A connected gamepad or flight
+stick also works: left stick aileron and elevator, right stick rudder
+and throttle, south button brakes, east gear, north and west flaps.
 
 ## Layout
 

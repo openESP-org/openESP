@@ -18,9 +18,11 @@ esp-terrain = { path = "../esp-terrain" }
 esp-weather = { path = "../esp-weather" }
 esp-script = { path = "../esp-script" }
 glam = "0.30"
+gilrs = "0.11"
 pollster = "0.4"
 winit = "0.30"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3"
+

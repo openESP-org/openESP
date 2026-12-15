@@ -54,6 +54,8 @@ struct App {
     camera: Camera,
     keys: HashSet<KeyCode>,
     keyboard_axes: [f64; 3],
+    gamepad: gamepad::Gamepad,
+    braking: bool,
     mouse_look: bool,
     cursor: Option<(f64, f64)>,
     pressed_panel: Option<(String, Vec<usize>, [f64; 2])>,
@@ -515,6 +517,18 @@ impl App {
                 self.keyboard_axes[index] = value;
             }
         }
+        let pad = self.gamepad.poll();
+        for (name, value) in pad.events {
+            self.variables.dispatch_event(name, Value::Number(value))?;
+        }
+        let braking = pad.brakes || self.keys.contains(&KeyCode::KeyB);
+        if braking != self.braking {
+            self.braking = braking;
+            for name in ["BRAKE LEFT POSITION", "BRAKE RIGHT POSITION"] {
+                self.variables
+                    .set_number(name, "percent over 100", f64::from(braking));
+            }
+        }
         self.variables.set_number(
             "EXIT OPEN:0",
             "percent",
@@ -943,6 +957,7 @@ impl ApplicationHandler for App {
 
 mod audio;
 mod effects;
+mod gamepad;
 mod installed_airport;
 mod live_weather;
 mod scenery_folder;
@@ -1194,6 +1209,8 @@ pub(crate) fn run() -> Result<()> {
         camera: Camera::looking_at(DVec3::ZERO, DVec3::Z),
         keys: HashSet::new(),
         keyboard_axes: [0.0; 3],
+        gamepad: gamepad::Gamepad::new(),
+        braking: false,
         mouse_look: false,
         cursor: None,
         pressed_panel: None,
@@ -1460,6 +1477,8 @@ mod tests {
             camera: Camera::looking_at(DVec3::ZERO, DVec3::Z),
             keys: HashSet::new(),
             keyboard_axes: [0.0; 3],
+            gamepad: gamepad::Gamepad::new(),
+            braking: false,
             mouse_look: true,
             cursor: None,
             pressed_panel: Some(("$TEST".into(), areas, [0.5, 0.5])),
