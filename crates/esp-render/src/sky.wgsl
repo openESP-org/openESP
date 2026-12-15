@@ -139,9 +139,8 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
 fn finish(color_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>, screen: vec2<f32>) -> vec4<f32> {
     var color = color_in;
     if camera.lighting.y > 0.0 {
-        let daylight = smoothstep(-0.105, 0.087, sun.y);
         let haze = (1.0 - exp(-5000.0 / max(camera.lighting.y, 1.0))) * exp(-max(ray.y, 0.0) * 6.0);
-        color = mix(color, mix(vec3(0.015, 0.02, 0.03), vec3(0.57, 0.64, 0.70), daylight), haze);
+        color = mix(color, haze_colour(ray), haze);
     }
     return vec4(precipitation(color, screen), 1.0);
 }

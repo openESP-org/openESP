@@ -37,12 +37,16 @@ struct Output {
     @location(2) camera_relative_position: vec3<f32>,
     @location(3) tangent: vec4<f32>,
 }
-fn weather_fog(lit: vec3<f32>, distance: f32) -> vec3<f32> {
+fn weather_fog(lit: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
     if camera.lighting.y <= 0.0 { return lit; }
-    let daylight = smoothstep(-0.105, 0.087, camera.sun.y);
-    let fog = 1.0 - exp(-3.912 * distance / max(camera.lighting.y, 1.0));
-    let fog_colour = mix(vec3(0.015, 0.02, 0.03), vec3(0.57, 0.64, 0.70), daylight);
-    return mix(lit, fog_colour, fog);
+    let distance = length(position);
+    let ray = position / max(distance, 0.001);
+    // Haze thins with altitude: the same visibility that closes in
+    // at the surface barely touches a ridge seen from cruise.
+    let average_altitude = max(camera.sun.w + position.y * 0.5, 0.0);
+    let density_scale = clamp(exp(-average_altitude / 2500.0), 0.2, 1.0);
+    let fog = 1.0 - exp(-3.912 * distance * density_scale / max(camera.lighting.y, 1.0));
+    return mix(lit, haze_colour(ray), fog);
 }
 fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec3<f32> {
     let distance = length(position);
@@ -149,7 +153,7 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
         let lines = 1.0 - smoothstep(vec2(0.008), vec2(0.008) + width * 0.5, distance);
         let fade = 1.0 - smoothstep(0.2, 0.5, max(width.x, width.y));
         colour = vec4(mix(draw.diffuse.rgb, vec3(0.9), max(lines.x,lines.y) * fade), 1.0);
-        let fogged = weather_fog(weather_volume(colour.rgb, input.camera_relative_position, input.position.xy), length(input.camera_relative_position));
+        let fogged = weather_fog(weather_volume(colour.rgb, input.camera_relative_position, input.position.xy), input.camera_relative_position);
         return vec4(precipitation(fogged, input.position.xy), colour.a);
     }
     if draw.settings.y > 2.5 && draw.settings.y < 3.5 {
@@ -258,7 +262,7 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
             default: { lit = mix(lit, lit * emission, night); }
         }
     }
-    let fogged = weather_fog(weather_volume(lit, input.camera_relative_position, input.position.xy), length(input.camera_relative_position));
+    let fogged = weather_fog(weather_volume(lit, input.camera_relative_position, input.position.xy), input.camera_relative_position);
     let in_cockpit = camera.world.w > 0.5 && draw.settings.y < 0.5;
     var result = fogged;
     if !in_cockpit { result = precipitation(result, input.position.xy); }

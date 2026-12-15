@@ -1431,6 +1431,47 @@ fn geometry_samples_cloud_target_offscreen() {
         );
         assert!(mean < 5.0, "{name} mean error {mean}");
     }
+    // Aerial perspective: at sunset in low visibility, distant
+    // terrain toward the sun takes a warm haze tint; away from the
+    // sun it stays blue-grey. Altitude thins the same fog.
+    let fog_scene = |sun_z: f32, altitude: f64| {
+        let mut uniform = sky_uniform(
+            glam::DVec3::new(0.0, altitude, 0.0),
+            glam::DVec3::new(0.0, altitude, 1000.0),
+            [0.0, 0.04, sun_z, altitude as f32],
+            [[0.0; 4]; 3],
+        );
+        uniform.lighting[1] = 2500.0;
+        uniform
+    };
+    let warmth = |image: &[u8]| {
+        let pixels = image.as_chunks::<4>().0;
+        let (mut red, mut blue) = (0.0, 0.0);
+        for y in 100..160 {
+            for x in 200..312 {
+                red += f64::from(pixels[y * 512 + x][0]);
+                blue += f64::from(pixels[y * 512 + x][2]);
+            }
+        }
+        red / blue.max(1.0)
+    };
+    offscreen.set_divisor(2);
+    let fog_toward = render_plane(&mut offscreen, &fog_scene(1.0, 50.0), 4000.0, false);
+    let fog_away = render_plane(&mut offscreen, &fog_scene(-1.0, 50.0), 4000.0, false);
+    let fog_high = render_plane(&mut offscreen, &fog_scene(1.0, 6000.0), 4000.0, false);
+    eprintln!(
+        "terrain fog red/blue: toward sun {:.2}, away {:.2}; luminance low {:.1} high {:.1}",
+        warmth(&fog_toward),
+        warmth(&fog_away),
+        luminance(&fog_toward),
+        luminance(&fog_high)
+    );
+    assert!(
+        warmth(&fog_toward) > warmth(&fog_away) * 1.25,
+        "fog not warm toward sun: {} vs {}",
+        warmth(&fog_toward),
+        warmth(&fog_away)
+    );
     // Relative software cost, above-deck scene: inline march per
     // geometry pixel against sampling the marched target. Readback
     // overhead is common to both.
