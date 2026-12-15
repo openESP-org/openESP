@@ -28,14 +28,26 @@ fn cloud_noise(p: vec3<f32>) -> f32 {
 fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
     let local = (position.y - layer.x) / layer.y;
     if local <= 0.0 || local >= 1.0 { return 0.0; }
+    // Layers reported above roughly 6 km are cirrus: thin, fibrous and
+    // stretched along x, not another cumulus slab. Low layers take the
+    // cirrus = 0 path unchanged.
+    let cirrus = smoothstep(5500.0, 7500.0, layer.x);
+    let density_scale = mix(1.0, 0.32, cirrus);
+    let top_start = mix(0.45, 0.25, cirrus);
+    let top_end = mix(1.0, 0.75, cirrus);
     let mean_weight = smoothstep(400.0, 1300.0, filter_m);
     var mean = 0.0;
     if mean_weight > 0.0 {
-        let envelope = smoothstep(0.0, 0.10, local) * (1.0 - smoothstep(0.45, 1.0, local));
-        mean = envelope * 0.95 * layer.z * (0.55 + 0.45 * layer.z);
+        let envelope = smoothstep(0.0, 0.10, local) * (1.0 - smoothstep(top_start, top_end, local));
+        mean = envelope * 0.95 * layer.z * (0.55 + 0.45 * layer.z) * density_scale;
         if mean_weight >= 0.999 { return mean; }
     }
-    let p = position * vec3(0.00065, 0.0014, 0.00065) + vec3(17.3, 11.7, 29.1);
+    let scale = mix(
+        vec3(0.00065, 0.0014, 0.00065),
+        vec3(0.00016, 0.0026, 0.0011),
+        cirrus,
+    );
+    let p = position * scale + vec3(17.3, 11.7, 29.1);
     // Three shape octaves; the offsets keep the octaves from aligning.
     var shape_noise = 0.50 * cloud_noise(p);
     let w2 = 1.0 - smoothstep(500.0, 1500.0, filter_m);
@@ -50,14 +62,14 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
     } else {
         shape_noise += 0.10;
     }
-    let threshold = 0.69 - layer.z * 0.44;
+    let threshold = 0.69 - layer.z * 0.44 + cirrus * 0.10;
     var shape = smoothstep(threshold, threshold + 0.14, shape_noise);
     // Overcast keeps a floor so the layer never fully opens.
     shape = max(shape, max((layer.z - 0.9) * 3.0, 0.0));
     if shape <= 0.0 { return mean * mean_weight; }
     // Flat-ish base, tops that billow higher over dense cores.
     let base = smoothstep(0.0, 0.10, local + (shape_noise - 0.5) * 0.08);
-    let top = 1.0 - smoothstep(0.45, 1.0, local - (shape_noise - 0.5) * 0.55);
+    let top = 1.0 - smoothstep(top_start, top_end, local - (shape_noise - 0.5) * 0.55);
     if base * top <= 0.001 { return mean * mean_weight; }
     // Two detail octaves erode edges far more than cores.
     var detail = 0.5;
@@ -68,8 +80,9 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
             + 0.35 * cloud_noise(p * 15.3 + vec3(8.4, 2.2, 6.6));
         detail = mix(0.5, sampled, wd);
     }
-    let eroded = clamp(shape - detail * (0.42 * (1.0 - shape) + 0.08 * shape), 0.0, 1.0);
-    return mix(eroded * base * top, mean, mean_weight);
+    let erosion = detail * (0.42 * (1.0 - shape) + 0.08 * shape) * mix(1.0, 1.6, cirrus);
+    let eroded = clamp(shape - erosion, 0.0, 1.0);
+    return mix(eroded * base * top * density_scale, mean, mean_weight);
 }
 
 // Integrate the same density used by visible clouds along a short solar ray.
