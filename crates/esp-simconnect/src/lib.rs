@@ -1473,8 +1473,7 @@ fn encode_datum(
         let (category, name) = datum_category(&datum.name);
         let text = if name.eq_ignore_ascii_case("TITLE") {
             frame.aircraft_title.to_owned()
-        } else if let Ok(Value::Text(text)) =
-            variables.read(&Reference::new(category, name, None))
+        } else if let Ok(Value::Text(text)) = variables.read(&Reference::new(category, name, None))
         {
             text
         } else {

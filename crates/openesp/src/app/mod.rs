@@ -757,7 +757,10 @@ impl App {
                     facilities.insert(0, facility.clone());
                 }
             }
-            eprintln!("simconnect: {} airports in facilities list", facilities.len());
+            eprintln!(
+                "simconnect: {} airports in facilities list",
+                facilities.len()
+            );
             self.simconnect_facilities = facilities;
             self.simconnect_facilities_scan = None;
         }
@@ -779,11 +782,14 @@ impl App {
                     * centre_lat.to_radians().cos().abs().max(0.01);
                 if north.hypot(east) > 100.0 {
                     self.simconnect_facilities_centre = Some((latitude, longitude));
-                    self.simconnect_facilities_scan =
-                        Some(spawn_facilities_scan(&self.arguments, (latitude, longitude)));
+                    self.simconnect_facilities_scan = Some(spawn_facilities_scan(
+                        &self.arguments,
+                        (latitude, longitude),
+                    ));
                 }
             }
         }
+        let mut simconnect_camera = None;
         if let Some(hub) = &mut self.simconnect {
             let simulation_seconds = self
                 .variables
@@ -824,7 +830,10 @@ impl App {
                     weather_stations: &stations,
                 },
             );
-            self.apply_simconnect_camera(hub.camera_offset().unwrap_or_default());
+            simconnect_camera = Some(hub.camera_offset().unwrap_or_default());
+        }
+        if let Some(offset) = simconnect_camera {
+            self.apply_simconnect_camera(offset);
         }
         if let Some(renderer) = &mut self.renderer {
             if let Some(state) = &self.exterior_state {
@@ -1160,23 +1169,27 @@ fn spawn_facilities_scan(
     arguments: &Arguments,
     centre: (f64, f64),
 ) -> mpsc::Receiver<Vec<esp_simconnect::Facility>> {
-    let root = arguments
-        .fsx_root
-        .clone()
-        .or_else(|| esp_installs::discover().into_iter().next().map(|install| install.root));
-    let extra: Vec<std::path::PathBuf> = arguments.scenery_layers.iter().flatten().cloned().collect();
+    let root = arguments.fsx_root.clone().or_else(|| {
+        esp_installs::discover()
+            .into_iter()
+            .next()
+            .map(|install| install.root)
+    });
+    let extra: Vec<std::path::PathBuf> =
+        arguments.scenery_layers.iter().flatten().cloned().collect();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let facilities = esp_nav::airports::near(root.as_deref(), &extra, centre.0, centre.1, 200.0)
-            .into_iter()
-            .map(|airport| esp_simconnect::Facility {
-                ident: airport.ident,
-                region: String::new(),
-                latitude: airport.latitude,
-                longitude: airport.longitude,
-                altitude_m: airport.elevation_m,
-            })
-            .collect();
+        let facilities =
+            esp_nav::airports::near(root.as_deref(), &extra, centre.0, centre.1, 200.0)
+                .into_iter()
+                .map(|airport| esp_simconnect::Facility {
+                    ident: airport.ident,
+                    region: String::new(),
+                    latitude: airport.latitude,
+                    longitude: airport.longitude,
+                    altitude_m: airport.elevation_m,
+                })
+                .collect();
         let _ = sender.send(facilities);
     });
     receiver
@@ -1470,7 +1483,10 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
                 .as_ref()
                 .map(|airport| (airport.latitude, airport.longitude))
                 .unwrap_or((arguments.latitude, arguments.longitude));
-            (Some(spawn_facilities_scan(&arguments, centre)), Some(centre))
+            (
+                Some(spawn_facilities_scan(&arguments, centre)),
+                Some(centre),
+            )
         } else {
             (None, None)
         };

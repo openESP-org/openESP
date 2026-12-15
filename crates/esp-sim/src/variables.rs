@@ -88,7 +88,11 @@ impl Default for Variables {
         // squawk are simulator state gauges and clients share.
         for index in 1..=2 {
             variables.set_number(&format!("COM ACTIVE FREQUENCY:{index}"), "megahertz", 118.0);
-            variables.set_number(&format!("COM STANDBY FREQUENCY:{index}"), "megahertz", 121.5);
+            variables.set_number(
+                &format!("COM STANDBY FREQUENCY:{index}"),
+                "megahertz",
+                121.5,
+            );
             variables.set_number(
                 &format!("COM TRANSMIT:{index}"),
                 "bool",
@@ -96,12 +100,22 @@ impl Default for Variables {
             );
             variables.set_number(&format!("COM RECEIVE:{index}"), "bool", 1.0);
             variables.set_number(&format!("ADF ACTIVE FREQUENCY:{index}"), "hertz", 200_000.0);
-            variables.set_number(&format!("ADF STANDBY FREQUENCY:{index}"), "hertz", 200_000.0);
+            variables.set_number(
+                &format!("ADF STANDBY FREQUENCY:{index}"),
+                "hertz",
+                200_000.0,
+            );
         }
         variables.set_number("TRANSPONDER CODE:1", "number", 1200.0);
         variables.set_number("TRANSPONDER IDENT:1", "bool", 0.0);
         // No callsign is assigned until a client or gauge sets one.
-        for name in ["ATC ID", "ATC AIRLINE", "ATC FLIGHT NUMBER", "ATC TYPE", "ATC MODEL"] {
+        for name in [
+            "ATC ID",
+            "ATC AIRLINE",
+            "ATC FLIGHT NUMBER",
+            "ATC TYPE",
+            "ATC MODEL",
+        ] {
             variables.set('A', name, None, Value::Text(String::new()));
         }
         for index in 1..=4 {
@@ -724,7 +738,11 @@ impl Variables {
                 return Err(Error::Number);
             }
             self.set_number(
-                if name.contains("STBY") { standby } else { active },
+                if name.contains("STBY") {
+                    standby
+                } else {
+                    active
+                },
                 "hertz",
                 hz,
             );
@@ -750,8 +768,7 @@ impl Variables {
         match name {
             "XPNDR_SET" => {
                 // The code arrives as BCD: 1200 is sent as 0x1200.
-                if !value.is_finite() || value.fract() != 0.0 || !(0.0..=65535.0).contains(&value)
-                {
+                if !value.is_finite() || value.fract() != 0.0 || !(0.0..=65535.0).contains(&value) {
                     return Err(Error::Number);
                 }
                 let encoded = value as u16;

@@ -21,7 +21,8 @@ naming the send id, never silence or a faked success.
 
 ## Supported
 
-- `SimConnect_Open` (protocol versions 2 to 4 accepted)
+- `SimConnect_Open` (protocol versions 2 to 4 accepted) and
+  `SimConnect_Close`
 - `SimConnect_MapClientEventToSimEvent`; an empty event name is a
   client-only custom event
 - `SimConnect_TransmitClientEvent` for the user aircraft; event
@@ -71,11 +72,12 @@ naming the send id, never silence or a faked success.
   Areas are capped at 8192 bytes.
 - Facilities: `RequestFacilitiesList`, `SubscribeToFacilities`
   and `UnsubscribeToFacilities`. Airport lists carry the airports
-  within 200 km of the aircraft found in the installed simulator's
-  stock APX files and the loaded scenery layers (ident, position,
-  elevation; region is empty, because the BGL airport record
-  region is not parsed), nearest first, rescanned in the
-  background after moving 100 km. Until the first scan lands, and
+  within 200 km of a scan centre at the aircraft, found in the
+  installed simulator's stock APX files and the loaded scenery
+  layers (ident, position, elevation; region is empty, because
+  the BGL airport record region is not parsed), nearest first,
+  rescanned in the background after moving 100 km from the
+  centre. Until the first scan lands, and
   with no install or scenery to scan, the list holds the loaded
   airport only. Subscribers are sent the full list again when it
   changes, not only the additions. Waypoint, NDB and VOR lists
@@ -100,8 +102,9 @@ naming the send id, never silence or a faked success.
 - `SimConnect_RequestNotificationGroup` is accepted; dialog mode
   never happens here, so there is nothing to deliver
 - `SimConnect_CameraSetRelative6DOF`: the offset from the eyepoint
-  (delta in meters, pitch, bank and heading in degrees, clamped
-  to the SDK ranges) moves and turns the view; the ignore-field
+  (delta in meters, clamped to 5 m per axis; pitch, bank and
+  heading in degrees, clamped to the SDK ranges) moves and turns
+  the view; the ignore-field
   value keeps a field, and the offset clears when the client
   disconnects or closes. A manual camera reset drops the offset
   until the client sends it again, as head-tracking clients do
@@ -146,8 +149,8 @@ add-on test has to check.
   release, remove and set-flight-plan return UNRECOGNIZED_ID, or
   ILLEGAL_OPERATION for the user aircraft.
 - Menus, text, mission calls, flight load/save and flight plan
-  load, input mapping, `SetSystemState`, the EX1 event calls, and
-  reserved keys. These are parsed and return exceptions
+  load, input mapping, `SetSystemState`, weather thermals and
+  weather mode calls, the EX1 event calls, and reserved keys. These are parsed and return exceptions
   (LOAD_FLIGHTPLAN_FAILED for a flight plan load); there is no
   menu or text overlay to show them on.
 - Waypoint, init-position and marker-state datum types, and
