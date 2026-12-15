@@ -190,7 +190,8 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
     if draw.normal_settings.x > 0.5 {
         let t = normalize(input.tangent.xyz - n * dot(n, input.tangent.xyz));
         let b = cross(n, t) * input.tangent.w;
-        let xy = vec2(select(normal_sample.r, normal_sample.a, draw.normal_settings.z > 0.5), normal_sample.g) * 2.0 - vec2(1.0);
+        let encoded = vec2(select(normal_sample.r, normal_sample.a, draw.normal_settings.z > 0.5 && draw.normal_settings.z < 1.5), normal_sample.g);
+        let xy = select(encoded * 2.0 - vec2(1.0), encoded, draw.normal_settings.z > 1.5);
         let z = sqrt(max(0.0, 1.0 - dot(xy, xy)));
         n = normalize(t * xy.x + b * xy.y + n * z);
     }

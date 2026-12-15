@@ -146,13 +146,13 @@ impl<'a> Texture<'a> {
             }
         } else if matches!(
             fourcc.as_ref().map(|bytes| bytes.as_slice()),
-            Some(b"ATI1" | b"BC4U")
+            Some(b"ATI1" | b"BC4U" | b"BC4S")
         ) {
             // Legacy BC4 FourCC forms the D3D format table omits.
             Layout::Block(8)
         } else if matches!(
             fourcc.as_ref().map(|bytes| bytes.as_slice()),
-            Some(b"ATI2" | b"BC5U")
+            Some(b"ATI2" | b"BC5U" | b"BC5S")
         ) {
             Layout::Block(16)
         } else {

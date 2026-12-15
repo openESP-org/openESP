@@ -144,7 +144,7 @@ impl Feature {
     }
 
     fn is_pbr_texture(&self) -> bool {
-        matches!(self, Self::Texture(format) if matches!(format.as_str(), "BC4" | "BC5" | "BC7"))
+        matches!(self, Self::Texture(format) if ["BC4", "BC5", "BC6H", "BC7"].iter().any(|prefix| format.starts_with(prefix)))
     }
 
     /// A distinct warning for gaps the rest of the report does not
