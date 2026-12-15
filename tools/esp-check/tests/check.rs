@@ -399,13 +399,24 @@ fn matrix_reports_speedtree_and_unknown_bgl_sections() {
     ]);
     write(&addon.join("Scenery/objects.bgl"), bytes);
     write(&addon.join("Scenery/oak.srt"), b"tree".as_slice());
-    write(&addon.join("Texture/trees.agn"), b"autogen".as_slice());
+    write(
+        &addon.join("Texture/001332223121112an.agn"),
+        b"autogen".as_slice(),
+    );
+    write(&addon.join("Texture/001b2su1.agn"), b"autogen".as_slice());
+    write(
+        &addon.join("Texture/RoofDescriptions.spb"),
+        b"spb".as_slice(),
+    );
     let (code, text) = run(&[&addon]);
     assert_eq!(code, 0, "{text}");
     for expected in [
         "compatibility matrix",
         "SpeedTree vegetation (.srt)",
-        "autogen data (.agn/.spb)",
+        "autogen annotations (LOD13 .agn)",
+        "land-class autogen annotations (.agn)",
+        "autogen descriptions (.spb)",
+        "warning: autogen annotations (.agn) place buildings",
         "BGL section kind 0x99",
         "warning: SpeedTree .srt vegetation is not rendered here",
         "warning: BGL section kind 0x99 is not decoded",

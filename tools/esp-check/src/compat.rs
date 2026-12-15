@@ -46,7 +46,9 @@ pub enum Feature {
     UnresolvedLibraryGuid,
     EffectFiles,
     SpeedTree,
-    AutogenData,
+    AutogenAnnotation,
+    AutogenLandclass,
+    AutogenDescriptions,
 }
 
 const OK: &str = "ok";
@@ -92,7 +94,9 @@ impl Feature {
             Self::UnresolvedLibraryGuid => "unresolved library GUIDs".into(),
             Self::EffectFiles => "effect files (.fx)".into(),
             Self::SpeedTree => "SpeedTree vegetation (.srt)".into(),
-            Self::AutogenData => "autogen data (.agn/.spb)".into(),
+            Self::AutogenAnnotation => "autogen annotations (LOD13 .agn)".into(),
+            Self::AutogenLandclass => "land-class autogen annotations (.agn)".into(),
+            Self::AutogenDescriptions => "autogen descriptions (.spb)".into(),
         }
     }
 
@@ -139,7 +143,11 @@ impl Feature {
             Self::BglPlacedOther | Self::BglUnknownSection(_) => [PART; 5],
             // SpeedTree shipped in Prepar3D up to v5 and was replaced
             // in v6. openESP does not render .srt trees at all.
-            Self::SpeedTree | Self::AutogenData => [NO; 5],
+            Self::SpeedTree | Self::AutogenLandclass | Self::AutogenDescriptions => [NO; 5],
+            // LOD13 annotations place buildings and vegetation here
+            // as instanced proxies; roof and species GUIDs from the
+            // autogen descriptions are not resolved.
+            Self::AutogenAnnotation => [PART; 5],
         }
     }
 
@@ -179,9 +187,20 @@ impl Feature {
                  SpeedTree, so these trees are missing in both"
                     .into(),
             ),
-            Self::AutogenData => Some(
-                "autogen data (.agn/.spb) is not placed here; autogen buildings and \
-                 vegetation from this package will be missing"
+            Self::AutogenAnnotation => Some(
+                "autogen annotations (.agn) place buildings and vegetation here as \
+                 instanced proxies; exact roof, wall texture and tree species from \
+                 the autogen descriptions are not resolved"
+                    .into(),
+            ),
+            Self::AutogenLandclass => Some(
+                "land-class autogen annotations (.agn named after a ground texture) \
+                 are not placed here; only LOD13 photo scenery annotations are"
+                    .into(),
+            ),
+            Self::AutogenDescriptions => Some(
+                "autogen descriptions (.spb) are not decoded here; roof, extrusion \
+                 and vegetation GUIDs they define resolve to proxies or nothing"
                     .into(),
             ),
             Self::AddonComponent(category)

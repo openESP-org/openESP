@@ -66,8 +66,9 @@ pub fn check_folder(report: &mut Report, folder: &Path, fsx_root: Option<&Path>)
     check_files(report, &files, fsx_root);
 }
 
-/// SpeedTree and autogen files sitting in a scenery package. Neither
-/// is rendered here, and v6 replaced SpeedTree outright.
+/// SpeedTree and autogen files sitting in a scenery package.
+/// SpeedTree is not rendered here, and v6 replaced it outright;
+/// LOD13 autogen annotations are placed as instanced proxies.
 fn scan_vegetation(report: &mut Report, directory: &Path) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
@@ -84,7 +85,18 @@ fn scan_vegetation(report: &mut Report, directory: &Path) {
             .as_deref()
         {
             Some("srt") => report.record(Feature::SpeedTree),
-            Some("agn" | "spb") => report.record(Feature::AutogenData),
+            Some("agn") => {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                if esp_formats::autogen::cell_from_filename(name).is_some() {
+                    report.record(Feature::AutogenAnnotation);
+                } else {
+                    report.record(Feature::AutogenLandclass);
+                }
+            }
+            Some("spb") => report.record(Feature::AutogenDescriptions),
             _ => {}
         }
     }

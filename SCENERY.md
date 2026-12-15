@@ -91,6 +91,25 @@ library objects from lower-priority folders; objects in the same folder as
 the exclusion stay. The same placement in two folders still loads twice
 unless a higher folder excludes it.
 
+Autogen annotations load from the `texture` folders of the discovered
+scenery, lowest priority first, so a higher layer replaces the same
+LOD13 cell below it. Photo scenery `.agn` files (fifteen base-4 digits
+plus `an.agn`) place generic buildings, row houses and polygonal
+buildings as instanced boxes whose heights follow the file height
+distribution, scatter instanced trees inside rectangular and polygonal
+vegetation areas, and place library objects through the same model
+libraries and global models as BGL placements. Placement is culled to
+15 km from the origin or `--scenery-radius-km`, whichever is smaller,
+and capped at 80,000 buildings and 120,000 trees, nearest first; the
+startup log reports placed, failed and dropped counts. Roof, wall
+texture and tree species GUIDs come from the simulator autogen
+descriptions (`.spb`), which are not decoded yet, so buildings and
+trees are coloured proxies rather than the exact stock models, and
+SpeedTree `.srt` models are not rendered. Land-class annotations named
+after a ground texture (for example `001b2su1.agn`) are counted in the
+log but not placed; the land-class trees already grow from the terrain
+classification.
+
 Loading is culled geographically. Folder scans read BGL headers first and
 only parse airport sections; placement and exclusion files whose header
 bounds are all beyond the cull radius from the selected airport are dropped
