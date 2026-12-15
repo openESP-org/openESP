@@ -46,6 +46,7 @@ struct App {
     interior_state: Option<ModelState>,
     variables: Variables,
     simconnect: Option<esp_simconnect::Hub>,
+    simconnect_facilities: Vec<esp_simconnect::Facility>,
     live_weather: Option<mpsc::Receiver<anyhow::Result<Vec<esp_weather::StationObservation>>>>,
     weather_stations: Vec<esp_weather::StationObservation>,
     weather_applied_at: Option<(f64, f64)>,
@@ -708,6 +709,22 @@ impl App {
                 .as_ref()
                 .map(|aircraft| aircraft.title.as_str())
                 .unwrap_or("");
+            let stations: Vec<esp_simconnect::WeatherStation> = self
+                .weather_stations
+                .iter()
+                .map(|station| esp_simconnect::WeatherStation {
+                    ident: station.observation.station.clone(),
+                    latitude: station.latitude,
+                    longitude: station.longitude,
+                    wind_direction: station.observation.wind_direction,
+                    wind_knots: station.observation.wind_knots,
+                    gust_knots: station.observation.gust_knots,
+                    visibility_m: station.observation.visibility_m,
+                    temperature_c: station.observation.temperature_c,
+                    dewpoint_c: station.observation.dewpoint_c,
+                    pressure_hpa: station.observation.pressure_hpa,
+                })
+                .collect();
             hub.poll(
                 &mut self.variables,
                 esp_simconnect::Frame {
@@ -716,6 +733,8 @@ impl App {
                     sim_speed: 1.0,
                     paused: false,
                     aircraft_title: title,
+                    facilities: &self.simconnect_facilities,
+                    weather_stations: &stations,
                 },
             );
         }
@@ -1288,12 +1307,33 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
     variables.set('P', "UNITS OF MEASURE", Some("enum"), Value::Number(0.0));
     variables.set_number("AUTOPILOT FLIGHT DIRECTOR ACTIVE", "bool", 0.0);
     variables.set_number("AUTOPILOT HEADING LOCK DIR", "degrees", 0.0);
-    let simconnect = arguments.simconnect_port.map(|port| {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", port))
-            .expect("bind SimConnect loopback port");
-        eprintln!("simconnect: listening on 127.0.0.1:{port}");
-        esp_simconnect::Hub::spawn(listener)
-    });
+    let simconnect_facilities = arguments
+        .scenery_airport
+        .iter()
+        .map(|airport| esp_simconnect::Facility {
+            ident: airport.ident.clone(),
+            region: String::new(),
+            latitude: airport.latitude,
+            longitude: airport.longitude,
+            altitude_m: airport.elevation_m,
+        })
+        .collect();
+    let simconnect = if arguments.simconnect_port.is_some() || arguments.simconnect_pipe.is_some() {
+        let hub = esp_simconnect::Hub::new();
+        if let Some(port) = arguments.simconnect_port {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+                .expect("bind SimConnect loopback port");
+            eprintln!("simconnect: listening on 127.0.0.1:{port}");
+            hub.add_listener(listener);
+        }
+        if let Some(pipe) = &arguments.simconnect_pipe {
+            hub.add_pipe(pipe).expect("create SimConnect named pipe");
+            eprintln!("simconnect: listening on named pipe {pipe}");
+        }
+        Some(hub)
+    } else {
+        None
+    };
     Ok(App {
         arguments,
         loaded,
@@ -1308,6 +1348,7 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         interior_state: None,
         variables,
         simconnect,
+        simconnect_facilities,
         live_weather,
         weather_stations: Vec::new(),
         weather_applied_at: None,
@@ -1733,6 +1774,7 @@ mod tests {
             interior_state: None,
             variables,
             simconnect: None,
+            simconnect_facilities: Vec::new(),
             live_weather: None,
             weather_stations: Vec::new(),
             weather_applied_at: None,
