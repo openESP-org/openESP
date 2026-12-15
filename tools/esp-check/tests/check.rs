@@ -318,8 +318,14 @@ fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
 /// PV44 model with one PBR material carrying dropped trailing data, an
 /// unknown section, and a BC7 diffuse texture.
 fn pbr_mdl() -> Vec<u8> {
-    let mut text = vec![0u8; 64];
-    text[..8].copy_from_slice(b"diff.dds");
+    pbr_mdl_textures([Some("diff.dds"), None, None, None])
+}
+
+fn pbr_mdl_textures(names: [Option<&str>; 4]) -> Vec<u8> {
+    let mut text = vec![0u8; 64 * names.iter().flatten().count().max(1)];
+    for (index, name) in names.iter().flatten().enumerate() {
+        text[index * 64..index * 64 + name.len()].copy_from_slice(name.as_bytes());
+    }
     let mut pbrm = vec![0u8; 184];
     for (word, value) in [
         (1, 1.0f32.to_bits()),
@@ -329,12 +335,21 @@ fn pbr_mdl() -> Vec<u8> {
         (5, 0.5f32.to_bits()),
         (6, 0.5f32.to_bits()),
         (11, 0),
-        (12, u32::MAX),
-        (13, u32::MAX),
-        (14, u32::MAX),
         (15, u32::MAX),
         (16, 7),
     ] {
+        pbrm[word * 4..word * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut index = 0u32;
+    for (slot, name) in names.iter().enumerate() {
+        let value = if name.is_some() {
+            let value = index;
+            index += 1;
+            value
+        } else {
+            u32::MAX
+        };
+        let word = 11 + slot;
         pbrm[word * 4..word * 4 + 4].copy_from_slice(&value.to_le_bytes());
     }
     let mut body = chunk(b"TEXT", &text);
@@ -349,7 +364,11 @@ fn pbr_mdl() -> Vec<u8> {
 }
 
 fn bc7_dds() -> Vec<u8> {
-    let mut bytes = vec![0u8; 128 + 20 + 16];
+    dx10_dds(98, 16)
+}
+
+fn dx10_dds(format: u32, block: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; 128 + 20 + block];
     bytes[..4].copy_from_slice(b"DDS ");
     put_u32(&mut bytes, 4, 124);
     put_u32(&mut bytes, 8, 0x000a1007);
@@ -360,7 +379,7 @@ fn bc7_dds() -> Vec<u8> {
     put_u32(&mut bytes, 80, 4);
     bytes[84..88].copy_from_slice(b"DX10");
     put_u32(&mut bytes, 108, 0x401008);
-    put_u32(&mut bytes, 128, 98);
+    put_u32(&mut bytes, 128, format);
     put_u32(&mut bytes, 132, 3);
     put_u32(&mut bytes, 140, 1);
     bytes
@@ -420,6 +439,47 @@ fn matrix_reports_speedtree_and_unknown_bgl_sections() {
         "BGL section kind 0x99",
         "warning: SpeedTree .srt vegetation is not rendered here",
         "warning: BGL section kind 0x99 is not decoded",
+        "result: ok",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+}
+
+#[test]
+fn matrix_reports_png_signed_bc_and_bc6h_textures() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("plane");
+    aircraft(&root, "[fltsim.0]\ntitle=PBR Plane\n");
+    write(
+        &root.join("model/test.mdl"),
+        pbr_mdl_textures([
+            Some("diff.png"),
+            Some("metal.dds"),
+            Some("normal.dds"),
+            Some("emis.dds"),
+        ]),
+    );
+    // 1x1 RGBA PNG.
+    write(
+        &root.join("texture/diff.png"),
+        [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+            192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+            96, 130,
+        ],
+    );
+    write(&root.join("texture/metal.dds"), dx10_dds(95, 16));
+    write(&root.join("texture/normal.dds"), dx10_dds(84, 16));
+    write(&root.join("texture/emis.dds"), dx10_dds(81, 8));
+    let (code, text) = run(&[&root]);
+    assert_eq!(code, 0, "{text}");
+    for expected in [
+        "textures: 4 decoded",
+        "PNG textures",
+        "BC6H UF16 textures",
+        "BC5 SNORM textures",
+        "BC4 SNORM textures",
         "result: ok",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
