@@ -153,6 +153,20 @@ pub fn publish_acceleration(
     let ball = (current + (target.clamp(-127.0, 127.0) - current) * weight).clamp(-127.0, 127.0);
     variables.set_number("TURN COORDINATOR BALL", "position 128", ball);
     variables.set_number("TURN COORDINATOR BALL INV", "position 128", -ball);
+    // Specific force in the simulator body axis convention used for
+    // VELOCITY BODY: X right, Y up, Z forward. At rest ACCELERATION
+    // BODY Y is +1 g and G FORCE reads 1.
+    for (name, value) in [
+        ("ACCELERATION BODY X", specific_force.y),
+        ("ACCELERATION BODY Y", -specific_force.z),
+        ("ACCELERATION BODY Z", specific_force.x),
+        ("ACCELERATION WORLD X", acceleration.y),
+        ("ACCELERATION WORLD Y", -acceleration.z),
+        ("ACCELERATION WORLD Z", acceleration.x),
+    ] {
+        variables.set_number(name, "meters per second squared", value);
+    }
+    variables.set_number("G FORCE", "gforce", -specific_force.z / 9.80665);
     Ok(())
 }
 
@@ -282,6 +296,13 @@ pub fn publish(state: &State, variables: &mut dyn VariableStore) -> Result<()> {
         variables.set_number(name, "meters per second", value);
     }
     variables.set_number("GPS GROUND TRUE HEADING", "radians", heading);
+    for (name, value) in [
+        ("ROTATION VELOCITY BODY X", state.angular_velocity.y),
+        ("ROTATION VELOCITY BODY Y", -state.angular_velocity.z),
+        ("ROTATION VELOCITY BODY Z", state.angular_velocity.x),
+    ] {
+        variables.set_number(name, "radians per second", value);
+    }
     let yaw_rate = state.angular_velocity.z;
     // Approximate a coordinator's 30-degree canted gyro, normalized to yaw rate.
     let coordinator_rate = yaw_rate + state.angular_velocity.x * (30_f64.to_radians()).tan();

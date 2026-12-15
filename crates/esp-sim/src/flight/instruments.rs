@@ -82,17 +82,18 @@ impl Flight {
         );
         variables.set_number("PLANE ALTITUDE", "meters", altitude);
         variables.set_number("PLANE ALT ABOVE GROUND", "meters", altitude - ground);
-        for index in 1..=4 {
+        for (setting_name, indicated_name) in [
+            ("KOHLSMAN SETTING MB:1", "INDICATED ALTITUDE:1"),
+            ("KOHLSMAN SETTING MB:2", "INDICATED ALTITUDE:2"),
+            ("KOHLSMAN SETTING MB:3", "INDICATED ALTITUDE:3"),
+            ("KOHLSMAN SETTING MB:4", "INDICATED ALTITUDE:4"),
+        ] {
             let setting = variables
-                .read(&Reference::new(
-                    'A',
-                    &format!("KOHLSMAN SETTING MB:{index}"),
-                    Some("pascals"),
-                ))?
+                .read(&Reference::new('A', setting_name, Some("pascals")))?
                 .number()?;
             let indicated = Atmosphere::indicated_altitude(static_pressure, setting)?;
-            variables.set_number(&format!("INDICATED ALTITUDE:{index}"), "meters", indicated);
-            if index == 1 {
+            variables.set_number(indicated_name, "meters", indicated);
+            if indicated_name.ends_with(":1") {
                 variables.set_number("INDICATED ALTITUDE", "meters", indicated);
             }
         }

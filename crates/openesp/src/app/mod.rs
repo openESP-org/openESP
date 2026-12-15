@@ -46,7 +46,9 @@ struct App {
     interior_state: Option<ModelState>,
     variables: Variables,
     simconnect: Option<esp_simconnect::Hub>,
-    live_weather: Option<mpsc::Receiver<anyhow::Result<esp_weather::Observation>>>,
+    live_weather: Option<mpsc::Receiver<anyhow::Result<Vec<esp_weather::StationObservation>>>>,
+    weather_stations: Vec<esp_weather::StationObservation>,
+    weather_applied_at: Option<(f64, f64)>,
     cloud_drift: esp_weather::CloudDrift,
     clock: Clock,
     sim_time: SimTime,
@@ -271,17 +273,43 @@ impl App {
     }
 
     fn frame(&mut self) -> Result<()> {
-        if self.aircraft.is_some()
-            && let Some(receiver) = &self.live_weather
-        {
-            match receiver.try_recv() {
-                Ok(Ok(report)) => {
-                    live_weather::apply(&mut self.variables, &report);
-                    eprintln!("weather: applied METAR for {}", report.station);
+        if self.aircraft.is_some() {
+            if let Some(receiver) = &self.live_weather {
+                match receiver.try_recv() {
+                    Ok(Ok(stations)) => {
+                        eprintln!("weather: {} METAR station(s) in area", stations.len());
+                        self.weather_stations = stations;
+                        self.weather_applied_at = None;
+                    }
+                    Ok(Err(error)) => {
+                        eprintln!("weather: {error:#}; retaining current conditions")
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => self.live_weather = None,
+                    Err(mpsc::TryRecvError::Empty) => {}
                 }
-                Ok(Err(error)) => eprintln!("weather: {error:#}; retaining current conditions"),
-                Err(mpsc::TryRecvError::Disconnected) => self.live_weather = None,
-                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            if !self.weather_stations.is_empty() {
+                let read = |variables: &mut Variables, name| {
+                    variables
+                        .read(&Reference::new('A', name, Some("degrees")))
+                        .ok()
+                        .and_then(|value| value.number().ok())
+                        .filter(|value| value.is_finite())
+                };
+                let latitude =
+                    read(&mut self.variables, "PLANE LATITUDE").unwrap_or(self.arguments.latitude);
+                let longitude = read(&mut self.variables, "PLANE LONGITUDE")
+                    .unwrap_or(self.arguments.longitude);
+                let moved = self.weather_applied_at.is_none_or(|(lat, lon)| {
+                    (latitude - lat).abs() > 0.02 || (longitude - lon).abs() > 0.02
+                });
+                if moved
+                    && let Some(report) =
+                        esp_weather::interpolate(&self.weather_stations, latitude, longitude)
+                {
+                    live_weather::apply(&mut self.variables, &report);
+                    self.weather_applied_at = Some((latitude, longitude));
+                }
             }
         }
         if self.renderer.is_none() {
@@ -1220,12 +1248,31 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
             .airport
             .clone()
             .context("live weather requires an airport")?;
+        let (latitude, longitude) = (arguments.latitude, arguments.longitude);
         let (sender, receiver) = mpsc::channel();
         std::thread::Builder::new()
             .name("weather".into())
             .spawn(move || {
                 loop {
-                    if sender.send(esp_weather::fetch(&station)).is_err() {
+                    // Area reports let weather blend between stations as
+                    // the aircraft moves. Offline or an empty area falls
+                    // back to the departure station, then to keeping the
+                    // previous conditions.
+                    let report =
+                        esp_weather::fetch_area(latitude, longitude, 1.5).or_else(|area| {
+                            esp_weather::fetch(&station)
+                                .map(|observation| {
+                                    vec![esp_weather::StationObservation {
+                                        observation,
+                                        latitude,
+                                        longitude,
+                                    }]
+                                })
+                                .map_err(|single| {
+                                    area.context(format!("single station: {single:#}"))
+                                })
+                        });
+                    if sender.send(report).is_err() {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_secs(600));
@@ -1262,6 +1309,8 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         variables,
         simconnect,
         live_weather,
+        weather_stations: Vec::new(),
+        weather_applied_at: None,
         cloud_drift: esp_weather::CloudDrift::default(),
         clock: Clock::default(),
         sim_time,
@@ -1685,6 +1734,8 @@ mod tests {
             variables,
             simconnect: None,
             live_weather: None,
+            weather_stations: Vec::new(),
+            weather_applied_at: None,
             cloud_drift: esp_weather::CloudDrift::default(),
             clock: Clock::default(),
             sim_time: SimTime::new(0.0).unwrap(),

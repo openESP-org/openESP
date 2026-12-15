@@ -359,6 +359,28 @@ impl Variables {
                 value,
                 name.as_bytes().get(12).map(|n| u32::from(n - b'0')),
             ),
+            "PROP_PITCH_SET"
+            | "PROP_PITCH_HI"
+            | "PROP_PITCH_LO"
+            | "PROP_PITCH_INCR"
+            | "PROP_PITCH_INCR_SMALL"
+            | "PROP_PITCH_DECR"
+            | "PROP_PITCH_DECR_SMALL" => self.prop_event(name, value, None),
+            "AXIS_PROPELLER_SET" => self.prop_event(name, value, Some(1)),
+            "PROP_PITCH1_SET" | "PROP_PITCH2_SET" | "PROP_PITCH3_SET" | "PROP_PITCH4_SET" => self
+                .prop_event(
+                    "PROP_PITCH_SET",
+                    value,
+                    name.as_bytes().get(10).map(|n| u32::from(n - b'0')),
+                ),
+            "AXIS_PROPELLER1_SET"
+            | "AXIS_PROPELLER2_SET"
+            | "AXIS_PROPELLER3_SET"
+            | "AXIS_PROPELLER4_SET" => self.prop_event(
+                "AXIS_PROPELLER_SET",
+                value,
+                name.as_bytes().get(14).map(|n| u32::from(n - b'0')),
+            ),
             "ENGINE_AUTO_SHUTDOWN" => {
                 for index in self.engines.clone() {
                     self.set_number(&format!("GENERAL ENG FUEL VALVE:{index}"), "bool", 0.0);
@@ -873,6 +895,20 @@ impl Variables {
     }
 
     fn mixture_event(&mut self, name: &str, value: f64, engine: Option<u32>) -> Result<(), Error> {
+        self.lever_event(name, value, engine, "GENERAL ENG MIXTURE LEVER POSITION")
+    }
+
+    fn prop_event(&mut self, name: &str, value: f64, engine: Option<u32>) -> Result<(), Error> {
+        self.lever_event(name, value, engine, "GENERAL ENG PROPELLER LEVER POSITION")
+    }
+
+    fn lever_event(
+        &mut self,
+        name: &str,
+        value: f64,
+        engine: Option<u32>,
+        prefix: &str,
+    ) -> Result<(), Error> {
         if !value.is_finite() {
             return Err(Error::Number);
         }
@@ -883,30 +919,33 @@ impl Variables {
             .filter(|i| engine.is_none_or(|e| e == *i))
             .collect();
         if indices.is_empty()
-            || indices.iter().any(|i| {
-                !self
-                    .values
-                    .contains_key(&('A', format!("GENERAL ENG MIXTURE LEVER POSITION:{i}")))
-            })
+            || indices
+                .iter()
+                .any(|i| !self.values.contains_key(&('A', format!("{prefix}:{i}"))))
         {
-            return Err(Error::Unsupported(
-                "mixture controls are unavailable".into(),
-            ));
+            return Err(Error::Unsupported("lever controls are unavailable".into()));
         }
         for index in indices {
-            let variable = format!("GENERAL ENG MIXTURE LEVER POSITION:{index}");
+            let variable = format!("{prefix}:{index}");
             let current = self
                 .read(&Reference::new('A', &variable, Some("percent")))?
                 .number()?;
-            let position = match name {
-                "MIXTURE_RICH" => 100.0,
-                "MIXTURE_LEAN" => 0.0,
-                "MIXTURE_INCR" => current + 1.0,
-                "MIXTURE_INCR_SMALL" => current + 0.1,
-                "MIXTURE_DECR" => current - 1.0,
-                "MIXTURE_DECR_SMALL" => current - 0.1,
-                "AXIS_MIXTURE_SET" => (value + 16383.0) / 32766.0 * 100.0,
-                _ => value / 16383.0 * 100.0,
+            let position = if name.ends_with("_RICH") || name.ends_with("_HI") {
+                100.0
+            } else if name.ends_with("_LEAN") || name.ends_with("_LO") {
+                0.0
+            } else if name.ends_with("_INCR_SMALL") {
+                current + 0.1
+            } else if name.ends_with("_DECR_SMALL") {
+                current - 0.1
+            } else if name.ends_with("_INCR") {
+                current + 1.0
+            } else if name.ends_with("_DECR") {
+                current - 1.0
+            } else if name.starts_with("AXIS_") {
+                (value + 16383.0) / 32766.0 * 100.0
+            } else {
+                value / 16383.0 * 100.0
             };
             self.set_number(&variable, "percent", position.clamp(0.0, 100.0));
         }

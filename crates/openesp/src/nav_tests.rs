@@ -79,6 +79,25 @@ mod navigation {
             read(&mut variables, "TURN COORDINATOR BALL INV", "position 128"),
             -ball
         );
+        assert!((read(&mut variables, "G FORCE", "gforce") - 1.0).abs() < 1e-9);
+        assert!(
+            (read(
+                &mut variables,
+                "ACCELERATION BODY Y",
+                "feet per second squared"
+            ) - 32.174)
+                .abs()
+                < 0.01
+        );
+        assert!(
+            (read(
+                &mut variables,
+                "ACCELERATION BODY X",
+                "meters per second squared"
+            ) - 3.0)
+                .abs()
+                < 1e-9
+        );
         variables.set_number("TURN COORDINATOR BALL", "position 128", 0.0);
         let orientation = DQuat::from_rotation_x(30_f64.to_radians());
         let acceleration = orientation * DVec3::new(0.0, 0.0, -9.80665) + DVec3::Z * 9.80665;

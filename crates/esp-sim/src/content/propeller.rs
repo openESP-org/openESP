@@ -3,14 +3,15 @@ use esp_assets::flight::FlightData;
 use esp_formats::air;
 use esp_physics::{
     lookup::Grid,
-    propeller::{Propeller, PropellerParameters},
+    propeller::{Governor, Propeller, PropellerParameters},
 };
 
 pub fn propeller(data: &FlightData) -> Result<Propeller> {
     let config = &data.configuration;
+    let propeller_type = config.number("propeller", "propeller_type")?;
     ensure!(
-        config.number("propeller", "propeller_type")? == Some(1.0),
-        "only fixed-pitch propellers are supported yet"
+        matches!(propeller_type, Some(1.0 | 2.0)),
+        "only fixed-pitch and constant-speed propellers are supported yet"
     );
     let records = air::parse(&data.air)?;
     let grid = |id| -> Result<Grid> {
@@ -37,7 +38,38 @@ pub fn propeller(data: &FlightData) -> Result<Propeller> {
     let reduction = config
         .number("propeller", "gear_reduction_ratio")?
         .unwrap_or(1.0);
-    let beta = required("fixed_pitch_beta")?;
+    let governor = if propeller_type == Some(2.0) {
+        let feathering = [
+            "prop_feathering_available",
+            "constant_speed_prop_feathering",
+        ]
+        .iter()
+        .any(|key| {
+            config
+                .number("propeller", key)
+                .ok()
+                .flatten()
+                .unwrap_or(0.0)
+                != 0.0
+        });
+        Some(Governor {
+            min_rpm: required("min_gov_rpm")?,
+            max_rpm: required("max_gov_rpm")?,
+            beta_min: required("beta_min")?,
+            beta_max: required("beta_max")?,
+            beta_feather: if feathering {
+                Some(required("beta_feather")?)
+            } else {
+                None
+            },
+        })
+    } else {
+        None
+    };
+    let beta = match governor {
+        Some(governor) => governor.beta_min,
+        None => required("fixed_pitch_beta")?,
+    };
     let low_speed_limit = config
         .number("propeller", "low_speed_theory_limit")?
         .unwrap_or(80.0)
@@ -60,5 +92,6 @@ pub fn propeller(data: &FlightData) -> Result<Propeller> {
         beta,
         low_speed_limit,
         thrust_scalar,
+        governor,
     })
 }

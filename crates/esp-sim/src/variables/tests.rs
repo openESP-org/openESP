@@ -437,6 +437,36 @@ fn mixture_events_control_indexed_levers_and_reject_invalid_values() {
         .unwrap();
     assert_eq!(read(&mut variables, 1), 100.0);
     assert_eq!(read(&mut variables, 2), 100.0);
+    for index in [1, 2] {
+        variables.set_number(
+            &format!("GENERAL ENG PROPELLER LEVER POSITION:{index}"),
+            "percent",
+            100.0,
+        );
+    }
+    variables
+        .dispatch_event("PROP_PITCH2_SET", Value::Number(8191.5))
+        .unwrap();
+    variables
+        .dispatch_event("AXIS_PROPELLER1_SET", Value::Number(-16383.0))
+        .unwrap();
+    let prop = |variables: &mut Variables, index| {
+        variables
+            .read(&Reference::new(
+                'A',
+                &format!("GENERAL ENG PROPELLER LEVER POSITION:{index}"),
+                Some("percent"),
+            ))
+            .unwrap()
+            .number()
+            .unwrap()
+    };
+    assert_eq!(prop(&mut variables, 1), 0.0);
+    assert_eq!(prop(&mut variables, 2), 50.0);
+    variables
+        .dispatch_event("PROP_PITCH_HI", Value::Number(0.0))
+        .unwrap();
+    assert_eq!(prop(&mut variables, 1), 100.0);
 }
 
 #[test]

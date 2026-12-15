@@ -1,5 +1,79 @@
 use super::*;
 
+/// Indexed engine variable names without allocating per step. Engines
+/// beyond four fall back to a formatted name.
+fn indexed_name<'a>(
+    names: [&'static str; 4],
+    prefix: &str,
+    index: u32,
+) -> std::borrow::Cow<'a, str> {
+    match names.get((index as usize).wrapping_sub(1)) {
+        Some(name) => std::borrow::Cow::Borrowed(name),
+        None => std::borrow::Cow::Owned(format!("{prefix}:{index}")),
+    }
+}
+
+const THROTTLE_NAMES: [&str; 4] = [
+    "GENERAL ENG THROTTLE LEVER POSITION:1",
+    "GENERAL ENG THROTTLE LEVER POSITION:2",
+    "GENERAL ENG THROTTLE LEVER POSITION:3",
+    "GENERAL ENG THROTTLE LEVER POSITION:4",
+];
+const SELECTOR_NAMES: [&str; 4] = [
+    "FUEL TANK SELECTOR:1",
+    "FUEL TANK SELECTOR:2",
+    "FUEL TANK SELECTOR:3",
+    "FUEL TANK SELECTOR:4",
+];
+const FUEL_VALVE_NAMES: [&str; 4] = [
+    "GENERAL ENG FUEL VALVE:1",
+    "GENERAL ENG FUEL VALVE:2",
+    "GENERAL ENG FUEL VALVE:3",
+    "GENERAL ENG FUEL VALVE:4",
+];
+const MIXTURE_NAMES: [&str; 4] = [
+    "GENERAL ENG MIXTURE LEVER POSITION:1",
+    "GENERAL ENG MIXTURE LEVER POSITION:2",
+    "GENERAL ENG MIXTURE LEVER POSITION:3",
+    "GENERAL ENG MIXTURE LEVER POSITION:4",
+];
+const MAGNETO_LEFT_NAMES: [&str; 4] = [
+    "RECIP ENG LEFT MAGNETO:1",
+    "RECIP ENG LEFT MAGNETO:2",
+    "RECIP ENG LEFT MAGNETO:3",
+    "RECIP ENG LEFT MAGNETO:4",
+];
+const MAGNETO_RIGHT_NAMES: [&str; 4] = [
+    "RECIP ENG RIGHT MAGNETO:1",
+    "RECIP ENG RIGHT MAGNETO:2",
+    "RECIP ENG RIGHT MAGNETO:3",
+    "RECIP ENG RIGHT MAGNETO:4",
+];
+const STARTER_NAMES: [&str; 4] = [
+    "GENERAL ENG STARTER:1",
+    "GENERAL ENG STARTER:2",
+    "GENERAL ENG STARTER:3",
+    "GENERAL ENG STARTER:4",
+];
+const STARTER_CIRCUIT_NAMES: [&str; 4] = [
+    "CIRCUIT STARTER ON:1",
+    "CIRCUIT STARTER ON:2",
+    "CIRCUIT STARTER ON:3",
+    "CIRCUIT STARTER ON:4",
+];
+const STARTER_ACTIVE_NAMES: [&str; 4] = [
+    "GENERAL ENG STARTER ACTIVE:1",
+    "GENERAL ENG STARTER ACTIVE:2",
+    "GENERAL ENG STARTER ACTIVE:3",
+    "GENERAL ENG STARTER ACTIVE:4",
+];
+const PROP_LEVER_NAMES: [&str; 4] = [
+    "GENERAL ENG PROPELLER LEVER POSITION:1",
+    "GENERAL ENG PROPELLER LEVER POSITION:2",
+    "GENERAL ENG PROPELLER LEVER POSITION:3",
+    "GENERAL ENG PROPELLER LEVER POSITION:4",
+];
+
 impl Flight {
     pub fn advance(&mut self, dt: f64, variables: &mut Variables) -> Result<()> {
         ensure!(
@@ -91,7 +165,7 @@ impl Flight {
                 let position = variables
                     .read(&Reference::new(
                         'A',
-                        &format!("GENERAL ENG THROTTLE LEVER POSITION:{index}"),
+                        &indexed_name(THROTTLE_NAMES, "GENERAL ENG THROTTLE LEVER POSITION", index),
                         Some("percent over 100"),
                     ))?
                     .number()?;
@@ -290,7 +364,7 @@ impl Flight {
                 let throttle = variables
                     .read(&Reference::new(
                         'A',
-                        &format!("GENERAL ENG THROTTLE LEVER POSITION:{index}"),
+                        &indexed_name(THROTTLE_NAMES, "GENERAL ENG THROTTLE LEVER POSITION", index),
                         Some("percent over 100"),
                     ))?
                     .number()?;
@@ -305,7 +379,11 @@ impl Flight {
                     variables
                         .read(&Reference::new(
                             'A',
-                            &format!("FUEL TANK SELECTOR:{selector_index}"),
+                            &indexed_name(
+                                SELECTOR_NAMES,
+                                "FUEL TANK SELECTOR",
+                                selector_index as u32,
+                            ),
                             Some("enum"),
                         ))?
                         .number()? as u32
@@ -316,7 +394,7 @@ impl Flight {
                     && variables
                         .read(&Reference::new(
                             'A',
-                            &format!("GENERAL ENG FUEL VALVE:{index}"),
+                            &indexed_name(FUEL_VALVE_NAMES, "GENERAL ENG FUEL VALVE", index),
                             Some("bool"),
                         ))?
                         .number()?
@@ -325,16 +403,23 @@ impl Flight {
                     let mixture = variables
                         .read(&Reference::new(
                             'A',
-                            &format!("GENERAL ENG MIXTURE LEVER POSITION:{index}"),
+                            &indexed_name(
+                                MIXTURE_NAMES,
+                                "GENERAL ENG MIXTURE LEVER POSITION",
+                                index,
+                            ),
                             Some("percent over 100"),
                         ))?
                         .number()?;
                     let mut magnetos = [false; 2];
-                    for (active, side) in magnetos.iter_mut().zip(["LEFT", "RIGHT"]) {
+                    for (active, names) in magnetos
+                        .iter_mut()
+                        .zip([MAGNETO_LEFT_NAMES, MAGNETO_RIGHT_NAMES])
+                    {
                         *active = variables
                             .read(&Reference::new(
                                 'A',
-                                &format!("RECIP ENG {side} MAGNETO:{index}"),
+                                &indexed_name(names, "RECIP ENG LEFT MAGNETO", index),
                                 Some("bool"),
                             ))?
                             .number()?
@@ -351,7 +436,7 @@ impl Flight {
                     let requested = variables
                         .read(&Reference::new(
                             'A',
-                            &format!("GENERAL ENG STARTER:{index}"),
+                            &indexed_name(STARTER_NAMES, "GENERAL ENG STARTER", index),
                             Some("bool"),
                         ))?
                         .number()?
@@ -359,7 +444,7 @@ impl Flight {
                     let powered = variables
                         .read(&Reference::new(
                             'A',
-                            &format!("CIRCUIT STARTER ON:{index}"),
+                            &indexed_name(STARTER_CIRCUIT_NAMES, "CIRCUIT STARTER ON", index),
                             Some("bool"),
                         ))
                         .ok()
@@ -367,7 +452,7 @@ impl Flight {
                         .is_some_and(|v| v != 0.0);
                     let active = requested && powered;
                     variables.set_number(
-                        &format!("GENERAL ENG STARTER ACTIVE:{index}"),
+                        &indexed_name(STARTER_ACTIVE_NAMES, "GENERAL ENG STARTER ACTIVE", index),
                         "bool",
                         f64::from(active),
                     );
@@ -377,10 +462,26 @@ impl Flight {
                     && !engines.is_piston()
                     && (ignition_mode == 2.0 && ignition_power || ignition_mode == 1.0 && starter);
                 any_ignition |= ignition;
+                let prop_lever = variables
+                    .read(&Reference::new(
+                        'A',
+                        &indexed_name(
+                            PROP_LEVER_NAMES,
+                            "GENERAL ENG PROPELLER LEVER POSITION",
+                            index,
+                        ),
+                        Some("percent over 100"),
+                    ))
+                    .ok()
+                    .and_then(|value| value.number().ok())
+                    .filter(|value| value.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0);
                 self.commands.push(Command {
                     throttle,
                     fuel_valve,
                     mixture,
+                    prop_lever,
                     magnetos,
                     starter,
                     ignition,

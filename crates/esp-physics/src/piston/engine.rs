@@ -13,7 +13,7 @@ use crate::{
     propeller::{self, Propeller},
 };
 
-/// Naturally aspirated four-stroke engines with fixed-pitch propellers.
+/// Four-stroke piston engines, naturally aspirated or boosted.
 /// Oil temperature, pressure and viscosity use an approximate thermal model.
 pub struct Pistons {
     cycle: PistonCycle,
@@ -31,7 +31,37 @@ pub struct Pistons {
     gyro_yaw: f64,
     p_factor_on_yaw: f64,
     vacuum_max_pressure: Option<f64>,
+    boost: Option<Boost>,
     engines: Vec<Engine>,
+}
+
+/// Turbocharger or supercharger limits from [piston_engine]. The design
+/// manifold pressure is held until the critical altitude, then lapses in
+/// proportion to ambient pressure, which is the fixed maximum pressure
+/// ratio of the compressor.
+#[derive(Clone, Copy)]
+struct Boost {
+    design_pressure: f64,
+    critical_pressure: f64,
+}
+
+impl Boost {
+    fn manifold_pressure(&self, ambient_pressure: f64, efficiency: f64) -> f64 {
+        let maximum = self.design_pressure * (ambient_pressure / self.critical_pressure).min(1.0);
+        maximum * efficiency
+    }
+
+    /// Compressor outlet temperature at 70 percent compressor efficiency,
+    /// before any intercooler the configuration does not describe.
+    fn inlet_temperature(
+        &self,
+        ambient_temperature: f64,
+        manifold_pressure: f64,
+        ambient_pressure: f64,
+    ) -> f64 {
+        let ratio = (manifold_pressure / ambient_pressure).max(1.0);
+        ambient_temperature * (1.0 + (ratio.powf(0.286) - 1.0) / 0.7)
+    }
 }
 
 struct Engine {
@@ -40,6 +70,7 @@ struct Engine {
     direction: DVec3,
     rpm: f64,
     angle: f64,
+    beta: f64,
     command: Command,
     fuel_available: bool,
     oil_temperature: Option<f64>,
@@ -54,6 +85,8 @@ struct Engine {
 pub struct Command {
     pub throttle: f64,
     pub mixture: f64,
+    /// Propeller lever 0..1, 1 selects maximum governed RPM.
+    pub prop_lever: f64,
     pub fuel_valve: bool,
     pub magnetos: [bool; 2],
     pub starter: bool,
@@ -64,6 +97,7 @@ impl Default for Command {
         Self {
             throttle: 0.0,
             mixture: 1.0,
+            prop_lever: 1.0,
             fuel_valve: true,
             magnetos: [true; 2],
             starter: false,
@@ -76,6 +110,7 @@ pub struct EngineOutput {
     pub rpm: f64,
     pub rpm_percent: f64,
     pub propeller_angle: f64,
+    pub prop_beta: f64,
     pub manifold_pressure: f64,
     pub mixture_ratio: f64,
     pub cycle: Output,
@@ -244,19 +279,44 @@ impl Pistons {
                 == 0.0,
             "only electric piston starters are implemented yet"
         );
-        for key in [
-            "turbocharged",
-            "supercharged",
-            "diesel",
-            "two_stroke_cycle",
-            "manifold_pressure_regulator",
-            "emergency_boost_type",
-        ] {
+        for key in ["diesel", "two_stroke_cycle", "emergency_boost_type"] {
             ensure!(
                 config.number("piston_engine", key)?.unwrap_or(0.0) == 0.0,
                 "piston {key} is not implemented yet"
             );
         }
+        let boosted = ["turbocharged", "supercharged"].iter().any(|key| {
+            config
+                .number("piston_engine", key)
+                .ok()
+                .flatten()
+                .unwrap_or(0.0)
+                != 0.0
+        });
+        let boost = if boosted {
+            let design_inhg = config
+                .number("piston_engine", "max_design_mp")?
+                .unwrap_or(29.92);
+            let critical_feet = config
+                .number("piston_engine", "critical_altitude")?
+                .unwrap_or(0.0);
+            ensure!(
+                (10.0..=80.0).contains(&design_inhg) && (0.0..=60_000.0).contains(&critical_feet),
+                "invalid boosted piston design manifold pressure or critical altitude"
+            );
+            if let Some(minimum) = config.number("piston_engine", "min_design_mp")? {
+                ensure!(
+                    minimum >= 0.0 && minimum <= design_inhg,
+                    "invalid boosted piston minimum design manifold pressure"
+                );
+            }
+            Some(Boost {
+                design_pressure: design_inhg * 3386.389,
+                critical_pressure: Atmosphere::standard(critical_feet * 0.3048)?.pressure,
+            })
+        } else {
+            None
+        };
         let records = air::parse(&data.air)?;
         let mut throttle = records.iter().filter(|r| r.id == 0x506);
         let manifold = if let Some(record) = throttle.next() {
@@ -383,6 +443,7 @@ impl Pistons {
                     direction,
                     rpm: 0.0,
                     angle: 0.0,
+                    beta: propeller.initial_beta(),
                     command: Command::default(),
                     fuel_available: false,
                     oil_temperature: None,
@@ -472,6 +533,7 @@ impl Pistons {
             gyro_yaw,
             p_factor_on_yaw,
             vacuum_max_pressure,
+            boost,
             engines,
         })
     }
@@ -488,6 +550,7 @@ impl Pistons {
         command: Command,
         fuel: bool,
         oil_temperature_c: f64,
+        beta: f64,
     ) -> Result<EngineOutput> {
         ensure!(
             air.pressure.is_finite()
@@ -496,12 +559,35 @@ impl Pistons {
                 && air.temperature > 0.0,
             "invalid piston inlet conditions"
         );
+        let efficiency = self.manifold.sample(command.throttle);
+        let manifold_pressure = match &self.boost {
+            // The design pressure is the full-throttle manifold pressure,
+            // so normalize the throttle efficiency curve by its endpoint.
+            Some(boost) => boost.manifold_pressure(
+                air.pressure,
+                (efficiency / self.manifold.sample(1.0).max(0.01)).min(1.0),
+            ),
+            None => air.pressure * efficiency,
+        };
+        let inlet_temperature = match &self.boost {
+            Some(boost) => {
+                boost.inlet_temperature(air.temperature, manifold_pressure, air.pressure)
+            }
+            None => air.temperature,
+        };
+        // Fuel metering follows the air actually inducted. A boosted
+        // engine at altitude inducts near sea-level density, so metering
+        // against ambient density would drown it at full rich.
+        let metering_density = match &self.boost {
+            Some(_) => manifold_pressure / (287.05287 * inlet_temperature),
+            None => air.density,
+        };
         let ratio = if !command.fuel_valve || !fuel || command.mixture == 0.0 {
             0.0
         } else if self.automatic_mixture {
             0.083
         } else {
-            self.mixture.sample(command.mixture) * 1.225 / air.density
+            self.mixture.sample(command.mixture) * 1.225 / metering_density.max(0.05)
         };
         let ignition = self.automatic_ignition || command.magnetos.iter().any(|v| *v);
         // Approximate minimum cranking speed until ignition timing is simulated.
@@ -514,12 +600,11 @@ impl Pistons {
         } else {
             0.97
         };
-        let manifold_pressure = air.pressure * self.manifold.sample(command.throttle);
         let cycle = self.cycle.sample(
             rpm,
             Charge {
                 pressure: manifold_pressure,
-                temperature: air.temperature,
+                temperature: inlet_temperature,
                 heat_release: if combustion {
                     0.083
                         * 43_500_000.0
@@ -541,16 +626,17 @@ impl Pistons {
             rpm,
             rpm_percent: rpm / self.cycle.maximum_rpm * 100.0,
             propeller_angle: 0.0,
+            prop_beta: beta,
             manifold_pressure,
             mixture_ratio: ratio,
             cycle,
-            propeller: self.propeller.sample(air, rpm, speed)?,
+            propeller: self.propeller.sample_beta(air, rpm, speed, beta)?,
             fuel_kilograms_per_second,
             combustion,
             exhaust_temperature_c: exhaust_temperature(
                 air.temperature - 273.15,
                 ratio,
-                manifold_pressure / air.pressure,
+                manifold_pressure / 101_325.0,
                 combustion,
             ),
             oil_temperature_c: 0.0,
@@ -569,6 +655,7 @@ impl Pistons {
             engine.command,
             engine.fuel_available,
             engine.oil_temperature.unwrap_or(air.temperature - 273.15),
+            engine.beta,
         )?;
         output.propeller_angle = engine.angle;
         output.exhaust_temperature_c = engine
@@ -602,6 +689,7 @@ impl Pistons {
                     Command::default(),
                     true,
                     air.temperature - 273.15 + 60.0,
+                    engine.beta,
                 )?;
                 Ok(output.cycle.shaft_torque - output.propeller.absorbed_torque)
             };
@@ -627,6 +715,7 @@ impl Pistons {
                     Command::default(),
                     true,
                     air.temperature - 273.15 + 60.0,
+                    engine.beta,
                 )?
                 .exhaust_temperature_c;
             speeds.push((rpm, exhaust));
@@ -660,12 +749,22 @@ impl Pistons {
             commands.iter().all(|c| c.throttle.is_finite()
                 && (0.0..=1.0).contains(&c.throttle)
                 && c.mixture.is_finite()
-                && (0.0..=1.0).contains(&c.mixture)),
+                && (0.0..=1.0).contains(&c.mixture)
+                && c.prop_lever.is_finite()
+                && (0.0..=1.0).contains(&c.prop_lever)),
             "invalid piston engine controls"
         );
         let steps = (dt * 240.0).ceil().max(1.0) as u32;
         let h = dt / f64::from(steps);
         for (index, &command) in commands.iter().enumerate() {
+            // The governor moves blade angle toward the selected RPM
+            // before the shaft integration for this step.
+            if let Some(governor) = self.propeller.governor() {
+                let engine = &mut self.engines[index];
+                let rate = governor.beta_rate(engine.rpm, command.prop_lever, engine.beta);
+                engine.beta = governor.clamp_beta(engine.beta + rate * dt, command.prop_lever);
+            }
+            let beta = self.engines[index].beta;
             let speed = velocity.dot(self.engines[index].direction).max(0.0);
             let oil_temperature_c = self.engines[index]
                 .oil_temperature
@@ -678,6 +777,7 @@ impl Pistons {
                     command,
                     fuel_available,
                     oil_temperature_c,
+                    beta,
                 )?;
                 Ok(
                     (output.cycle.shaft_torque - output.propeller.absorbed_torque
@@ -714,8 +814,15 @@ impl Pistons {
                 rpm = next;
                 ensure!(rpm.is_finite(), "non-finite piston shaft speed");
             }
-            let output =
-                self.sample(rpm, air, speed, command, fuel_available, oil_temperature_c)?;
+            let output = self.sample(
+                rpm,
+                air,
+                speed,
+                command,
+                fuel_available,
+                oil_temperature_c,
+                beta,
+            )?;
             let ambient = air.temperature - 273.15;
             let load = (output.cycle.shaft_power.max(0.0) / self.rated_power).clamp(0.0, 1.0);
             let engine = &mut self.engines[index];
@@ -963,5 +1070,212 @@ mod wake_geometry_tests {
             vertical: true,
         };
         assert_eq!(tail_overlap(vertical, DVec3::ZERO, DVec3::X, 1.0), 0.5);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        lookup::Grid,
+        piston::{PistonCycle, PistonParameters},
+        propeller::PropellerParameters,
+    };
+    use esp_formats::cfg::Config;
+
+    fn synthetic(boosted: bool) -> Pistons {
+        synthetic_with(boosted, false)
+    }
+
+    fn synthetic_with(boosted: bool, governed: bool) -> Pistons {
+        let boost = if boosted {
+            "turbocharged=1\nmax_design_mp=35\ncritical_altitude=18000\n"
+        } else {
+            ""
+        };
+        let config = Config::parse(&format!(
+            "[GeneralEngineData]\nengine_type=0\nengine.0=0,0,0\n\
+             [weight_and_balance]\nreference_datum_position=0,0,0\n\
+             [piston_engine]\nmax_rated_hp=300\n{boost}"
+        ))
+        .unwrap();
+        let data = FlightData {
+            configuration: config,
+            air: Vec::new(),
+        };
+        let grid = |value: f64| {
+            Grid::from_values(
+                3,
+                3,
+                &[0.0, 0.0, 2.0, 15.0, value, value, 25.0, value, value],
+            )
+            .unwrap()
+        };
+        let power = if governed {
+            // Power coefficient rises steeply with blade angle.
+            Grid::from_values(3, 3, &[0.0, 0.0, 2.0, 10.0, 0.03, 0.03, 35.0, 0.14, 0.14]).unwrap()
+        } else {
+            grid(0.05)
+        };
+        Pistons::from_data(
+            &data,
+            || {
+                Propeller::new(PropellerParameters {
+                    efficiency: grid(0.8),
+                    power,
+                    diameter: 2.0,
+                    inertia: 5.0,
+                    reduction: 1.0,
+                    beta: 20.0,
+                    low_speed_limit: 24.0,
+                    thrust_scalar: 1.0,
+                    governor: governed.then_some(crate::propeller::Governor {
+                        min_rpm: 1800.0,
+                        max_rpm: 2700.0,
+                        beta_min: 12.0,
+                        beta_max: 35.0,
+                        beta_feather: Some(80.0),
+                    }),
+                })
+            },
+            || {
+                PistonCycle::new(PistonParameters {
+                    efficiency: Curve::from_values(&[(0.0, 0.8), (2700.0, 0.8)]).unwrap(),
+                    friction: Curve::from_values(&[(0.0, 5.0), (2700.0, 20.0)]).unwrap(),
+                    displacement: 0.0009,
+                    cylinders: 6.0,
+                    compression: 8.5,
+                    maximum_rpm: 2700.0,
+                    power_scalar: 1.0,
+                    mechanical_scalars: [1.0, 1.0],
+                    friction_scalars: [1.0, 1.0],
+                    fuel_scalar: 1.0,
+                    specific_consumption: 0.49,
+                })
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn turbo_holds_design_manifold_pressure_to_critical_altitude() {
+        let turbo = synthetic(true);
+        let aspirated = synthetic(false);
+        let command = Command {
+            throttle: 1.0,
+            ..Command::default()
+        };
+        let sample = |engines: &Pistons, altitude_m: f64| {
+            engines
+                .sample(
+                    2500.0,
+                    &Atmosphere::standard(altitude_m).unwrap(),
+                    50.0,
+                    command,
+                    true,
+                    80.0,
+                    20.0,
+                )
+                .unwrap()
+        };
+        let design = 35.0 * 3386.389;
+        for altitude in [0.0, 3000.0, 5486.0] {
+            let output = sample(&turbo, altitude);
+            assert!(
+                (output.manifold_pressure - design).abs() / design < 0.01,
+                "altitude {altitude}: MP {} vs design {design}",
+                output.manifold_pressure
+            );
+            assert!(output.combustion);
+        }
+        // Above critical altitude the manifold pressure lapses, and the
+        // naturally aspirated engine has lost far more power by then.
+        // Both engines need leaning at altitude to combust at all, the
+        // turbo less so because its manifold density stays higher.
+        let high_turbo = turbo
+            .sample(
+                2500.0,
+                &Atmosphere::standard(9000.0).unwrap(),
+                50.0,
+                Command {
+                    throttle: 1.0,
+                    mixture: 0.5,
+                    ..Command::default()
+                },
+                true,
+                80.0,
+                20.0,
+            )
+            .unwrap();
+        let high_aspirated = aspirated
+            .sample(
+                2500.0,
+                &Atmosphere::standard(9000.0).unwrap(),
+                50.0,
+                Command {
+                    throttle: 1.0,
+                    mixture: 0.15,
+                    ..Command::default()
+                },
+                true,
+                80.0,
+                20.0,
+            )
+            .unwrap();
+        assert!(high_turbo.manifold_pressure < design * 0.85);
+        assert!(high_turbo.manifold_pressure > high_aspirated.manifold_pressure * 1.8);
+        assert!(high_turbo.cycle.shaft_power > high_aspirated.cycle.shaft_power * 1.5);
+        assert!(high_turbo.combustion && high_aspirated.combustion);
+        // At sea level the turbo boosts above ambient; part throttle does not.
+        let sea = sample(&turbo, 0.0);
+        assert!(sea.manifold_pressure > 101_325.0);
+        let part = turbo
+            .sample(
+                2500.0,
+                &Atmosphere::standard(0.0).unwrap(),
+                50.0,
+                Command {
+                    throttle: 0.4,
+                    ..Command::default()
+                },
+                true,
+                80.0,
+                20.0,
+            )
+            .unwrap();
+        assert!(part.manifold_pressure < sea.manifold_pressure * 0.75);
+    }
+
+    #[test]
+    fn governor_holds_selected_rpm_and_feathers() {
+        let air = Atmosphere::standard(0.0).unwrap();
+        let run = |lever: f64| {
+            let mut engines = synthetic_with(false, true);
+            engines.engines[0].rpm = 2400.0;
+            let command = Command {
+                throttle: 1.0,
+                prop_lever: lever,
+                ..Command::default()
+            };
+            for _ in 0..100 {
+                engines
+                    .advance(0.1, &air, DVec3::X * 50.0, &[command], true)
+                    .unwrap();
+            }
+            let output = engines.output(0, &air, DVec3::X * 50.0).unwrap();
+            (output.rpm, output.prop_beta, output.propeller.thrust)
+        };
+        let (cruise_rpm, cruise_beta, _) = run(0.5);
+        assert!(
+            (cruise_rpm - 2250.0).abs() < 200.0,
+            "governor did not hold selected RPM: {cruise_rpm}"
+        );
+        assert!(cruise_beta > 13.0, "beta did not coarsen: {cruise_beta}");
+        let (full_rpm, _, full_thrust) = run(1.0);
+        assert!(full_rpm > cruise_rpm + 200.0, "{full_rpm} vs {cruise_rpm}");
+        let (feather_rpm, feather_beta, feather_thrust) = run(0.0);
+        assert!(feather_beta > 60.0, "did not feather: {feather_beta}");
+        assert!(feather_rpm < cruise_rpm);
+        assert!(feather_thrust < full_thrust);
     }
 }

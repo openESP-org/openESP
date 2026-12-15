@@ -47,13 +47,9 @@ impl SurfaceCondition {
 }
 
 pub fn precipitation(variables: &mut Variables) -> [f64; 2] {
-    ["RAIN", "SNOW"].map(|kind| {
+    ["OPENESP PRECIPITATION RAIN", "OPENESP PRECIPITATION SNOW"].map(|name| {
         variables
-            .read(&Reference::new(
-                'A',
-                &format!("OPENESP PRECIPITATION {kind}"),
-                Some("number"),
-            ))
+            .read(&Reference::new('A', name, Some("number")))
             .ok()
             .and_then(|value| value.number().ok())
             .filter(|value| value.is_finite())
@@ -73,9 +69,13 @@ pub fn icing_moisture(variables: &mut Variables, altitude_msl: f64, origin_msl: 
     };
     let mut moisture = 0.0f64;
     let mut lowest_base = None::<f64>;
-    for index in 1..=3 {
-        let base = read(variables, &format!("OPENESP CLOUD BASE:{index}"), "meters");
-        let coverage = read(variables, &format!("OPENESP CLOUD COVER:{index}"), "number");
+    for (base_name, cover_name) in [
+        ("OPENESP CLOUD BASE:1", "OPENESP CLOUD COVER:1"),
+        ("OPENESP CLOUD BASE:2", "OPENESP CLOUD COVER:2"),
+        ("OPENESP CLOUD BASE:3", "OPENESP CLOUD COVER:3"),
+    ] {
+        let base = read(variables, base_name, "meters");
+        let coverage = read(variables, cover_name, "number");
         if let (Some(base), Some(coverage)) = (base, coverage)
             && coverage > 0.0
         {
@@ -217,7 +217,40 @@ pub fn wind(variables: &mut Variables) -> Result<DVec3> {
     // METAR provides a mean and a peak, not the actual gust time series.
     // Use a bounded, smooth deterministic approximation around the mean.
     let variation = ((time * 0.41).sin() + 0.5 * (time * 0.19).sin()) / 1.5;
-    vector(direction, (speed + (peak - speed) * variation).max(0.0))
+    let mut wind = vector(direction, (speed + (peak - speed) * variation).max(0.0))?;
+    let turbulence = variables
+        .read(&Reference::new('A', "OPENESP TURBULENCE", Some("number")))
+        .ok()
+        .and_then(|value| value.number().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    if turbulence > 0.0 {
+        // Mechanical turbulence fades with height above the surface;
+        // a floor remains for convective conditions aloft.
+        let height = variables
+            .read(&Reference::new(
+                'A',
+                "PLANE ALT ABOVE GROUND",
+                Some("meters"),
+            ))
+            .ok()
+            .and_then(|value| value.number().ok())
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .unwrap_or(0.0);
+        let scale = turbulence * (1.0 - height / 3000.0).clamp(0.35, 1.0);
+        // Vertical and lateral gust amplitudes in m/s. The frequencies
+        // are incommensurate so the motion does not visibly repeat.
+        let vertical = scale
+            * 3.0
+            * ((time * 0.53).sin() + 0.6 * (time * 1.31 + 1.7).sin() + 0.3 * (time * 2.9).sin())
+            / 1.9;
+        let lateral = scale * 2.0 * ((time * 0.37 + 0.9).sin() + 0.5 * (time * 1.13).sin()) / 1.5;
+        let radians = direction.to_radians();
+        // Lateral axis perpendicular to the mean wind, z is down.
+        wind += DVec3::new(lateral * radians.sin(), -lateral * radians.cos(), vertical);
+    }
+    Ok(wind)
 }
 
 pub fn publish(state: &State, wind: DVec3, variables: &mut Variables) {
@@ -357,6 +390,42 @@ mod tests {
         assert_eq!(read(&mut vars, "KOHLSMAN SETTING MB", "millibars"), 1013.25);
         assert!(Conditions::new(0.0, 15.0).is_err());
         assert!(Conditions::new(1013.25, f64::NAN).is_err());
+    }
+
+    #[test]
+    fn turbulence_adds_bounded_vertical_and_lateral_gusts() {
+        use esp_script::Value;
+        let mut variables = Variables::default();
+        variables.set_number("AMBIENT WIND DIRECTION", "degrees", 270.0);
+        variables.set_number("AMBIENT WIND VELOCITY", "knots", 15.0);
+        let sample = |variables: &mut Variables, time: f64| {
+            variables.set('E', "SIMULATION TIME", Some("seconds"), Value::Number(time));
+            wind(variables).unwrap()
+        };
+        // No turbulence variable: purely horizontal steady wind.
+        for step in 0..50 {
+            let w = sample(&mut variables, f64::from(step) * 0.37);
+            assert_eq!(w.z, 0.0);
+            assert!(w.x.abs() < 1e-9, "lateral gust without turbulence: {w:?}");
+        }
+        variables.set_number("OPENESP TURBULENCE", "number", 1.0);
+        let mut max_vertical = 0.0f64;
+        let mut max_lateral = 0.0f64;
+        for step in 0..600 {
+            let w = sample(&mut variables, f64::from(step) * 0.1);
+            assert!(w.z.abs() <= 3.0 + 1e-9, "vertical gust unbounded: {w:?}");
+            max_vertical = max_vertical.max(w.z.abs());
+            max_lateral = max_lateral.max(w.x.abs());
+        }
+        assert!(max_vertical > 1.5, "no vertical turbulence: {max_vertical}");
+        assert!(max_lateral > 0.8, "no lateral turbulence: {max_lateral}");
+        // Turbulence fades with height but does not vanish.
+        variables.set_number("PLANE ALT ABOVE GROUND", "meters", 6000.0);
+        let mut high = 0.0f64;
+        for step in 0..600 {
+            high = high.max(sample(&mut variables, f64::from(step) * 0.1).z.abs());
+        }
+        assert!(high < max_vertical * 0.5 && high > 0.3, "{high}");
     }
 
     #[test]

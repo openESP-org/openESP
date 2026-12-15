@@ -84,6 +84,11 @@ pub fn convert(value: &Value, from: Option<&str>, to: Option<&str>) -> Option<Va
         "megahertz" | "mhz" => Some((11, 1_000_000.0)),
         "radians per second" | "radian per second" => Some((12, 1.0)),
         "degrees per second" | "degree per second" => Some((12, std::f64::consts::PI / 180.0)),
+        "meters per second squared" => Some((14, 1.0)),
+        "feet per second squared" => Some((14, 0.3048)),
+        "gforce" | "g force" => Some((14, 9.80665)),
+        "millimeters per hour" => Some((15, 1.0)),
+        "inches per hour" => Some((15, 25.4)),
         _ => None,
     };
     if from == "frequency bcd16" {

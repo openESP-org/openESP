@@ -67,6 +67,11 @@ impl Flight {
                         "percent",
                         100.0,
                     );
+                    variables.set_number(
+                        &format!("GENERAL ENG PROPELLER LEVER POSITION:{id}"),
+                        "percent",
+                        100.0,
+                    );
                     for side in ["LEFT", "RIGHT"] {
                         variables.set_number(
                             &format!("RECIP ENG {side} MAGNETO:{id}"),
@@ -121,6 +126,7 @@ impl Flight {
                         ("PROP ROTATION ANGLE", "radians", output.propeller_angle),
                         ("PROP MAX RPM PERCENT", "percent", output.rpm_percent),
                         ("PROP THRUST", "newtons", output.propeller.thrust),
+                        ("PROP BETA", "degrees", output.prop_beta),
                         (
                             "RECIP ENG MANIFOLD PRESSURE",
                             "pascals",
