@@ -25,6 +25,13 @@ use crate::cli::Arguments;
 use crate::cli::{parse_event, parse_utc_time};
 use crate::{flight::Flight, navigation, scenery, speed_limits::SpeedLimits, vor, weather};
 
+type LiveWeatherReceiver = mpsc::Receiver<
+    anyhow::Result<(
+        Vec<esp_weather::StationObservation>,
+        Option<esp_weather::aloft::WindProfile>,
+    )>,
+>;
+
 type LoadedAircraft = (
     Aircraft,
     Option<(Flight, SpeedLimits)>,
@@ -50,14 +57,7 @@ struct App {
     simconnect_camera: esp_simconnect::CameraOffset,
     simconnect_facilities_scan: Option<mpsc::Receiver<Vec<esp_simconnect::Facility>>>,
     simconnect_facilities_centre: Option<(f64, f64)>,
-    live_weather: Option<
-        mpsc::Receiver<
-            anyhow::Result<(
-                Vec<esp_weather::StationObservation>,
-                Option<esp_weather::aloft::WindProfile>,
-            )>,
-        >,
-    >,
+    live_weather: Option<LiveWeatherReceiver>,
     weather_position: Option<Arc<std::sync::Mutex<(f64, f64)>>>,
     weather_stations: Vec<esp_weather::StationObservation>,
     weather_applied_at: Option<(f64, f64)>,
