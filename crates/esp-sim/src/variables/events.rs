@@ -649,6 +649,32 @@ impl Variables {
             | "NAV2_RADIO_FRACT_DEC"
             | "NAV2_RADIO_FRACT_INC_CARRY"
             | "NAV2_RADIO_FRACT_DEC_CARRY" => self.nav_radio_event(name, value),
+            "COM1_RADIO_SET"
+            | "COM1_STBY_RADIO_SET"
+            | "COM1_RADIO_SET_HZ"
+            | "COM1_STBY_RADIO_SET_HZ"
+            | "COM_STBY_RADIO_SET_HZ"
+            | "COM1_RADIO_SWAP"
+            | "COM1_RADIO_WHOLE_INC"
+            | "COM1_RADIO_WHOLE_DEC"
+            | "COM1_RADIO_FRACT_INC"
+            | "COM1_RADIO_FRACT_DEC"
+            | "COM1_RADIO_FRACT_INC_CARRY"
+            | "COM1_RADIO_FRACT_DEC_CARRY"
+            | "COM2_RADIO_SET"
+            | "COM2_STBY_RADIO_SET"
+            | "COM2_RADIO_SET_HZ"
+            | "COM2_STBY_RADIO_SET_HZ"
+            | "COM2_RADIO_SWAP"
+            | "COM2_RADIO_WHOLE_INC"
+            | "COM2_RADIO_WHOLE_DEC"
+            | "COM2_RADIO_FRACT_INC"
+            | "COM2_RADIO_FRACT_DEC"
+            | "COM2_RADIO_FRACT_INC_CARRY"
+            | "COM2_RADIO_FRACT_DEC_CARRY" => self.com_radio_event(name, value),
+            "XPNDR_SET" | "XPNDR_IDENT_TOGGLE" | "XPNDR_IDENT_ON" | "XPNDR_IDENT_OFF" => {
+                self.transponder_event(name, value)
+            }
             "PARKING_BRAKES" => self.toggle("BRAKE PARKING POSITION"),
             "SPOILERS_ARM_TOGGLE" => self.toggle("SPOILERS ARMED"),
             "SPOILERS_ARM_ON" | "SPOILERS_ARM_OFF" | "SPOILERS_ARM_SET" => {

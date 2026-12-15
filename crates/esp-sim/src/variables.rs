@@ -84,6 +84,26 @@ impl Default for Variables {
         variables.set_number("NAV ACTIVE FREQUENCY:2", "megahertz", 113.0);
         variables.set_number("NAV STANDBY FREQUENCY:2", "megahertz", 110.5);
         variables.set_number("NAV OBS:2", "degrees", 0.0);
+        // Radio state: no RF model, but the tuned frequencies and
+        // squawk are simulator state gauges and clients share.
+        for index in 1..=2 {
+            variables.set_number(&format!("COM ACTIVE FREQUENCY:{index}"), "megahertz", 118.0);
+            variables.set_number(&format!("COM STANDBY FREQUENCY:{index}"), "megahertz", 121.5);
+            variables.set_number(
+                &format!("COM TRANSMIT:{index}"),
+                "bool",
+                f64::from(index == 1),
+            );
+            variables.set_number(&format!("COM RECEIVE:{index}"), "bool", 1.0);
+            variables.set_number(&format!("ADF ACTIVE FREQUENCY:{index}"), "hertz", 200_000.0);
+            variables.set_number(&format!("ADF STANDBY FREQUENCY:{index}"), "hertz", 200_000.0);
+        }
+        variables.set_number("TRANSPONDER CODE:1", "number", 1200.0);
+        variables.set_number("TRANSPONDER IDENT:1", "bool", 0.0);
+        // No callsign is assigned until a client or gauge sets one.
+        for name in ["ATC ID", "ATC AIRLINE", "ATC FLIGHT NUMBER", "ATC TYPE", "ATC MODEL"] {
+            variables.set('A', name, None, Value::Text(String::new()));
+        }
         for index in 1..=4 {
             variables.set_number(&format!("KOHLSMAN SETTING MB:{index}"), "pascals", 101325.0);
         }
@@ -105,6 +125,14 @@ fn variable_name<'a>(category: char, name: &'a str) -> Cow<'a, str> {
             "NAV STANDBY FREQUENCY" | "NAV1 STANDBY FREQUENCY" => "NAV STANDBY FREQUENCY:1",
             "NAV2 ACTIVE FREQUENCY" => "NAV ACTIVE FREQUENCY:2",
             "NAV2 STANDBY FREQUENCY" => "NAV STANDBY FREQUENCY:2",
+            "COM ACTIVE FREQUENCY" | "COM1 ACTIVE FREQUENCY" => "COM ACTIVE FREQUENCY:1",
+            "COM STANDBY FREQUENCY" | "COM1 STANDBY FREQUENCY" => "COM STANDBY FREQUENCY:1",
+            "COM2 ACTIVE FREQUENCY" => "COM ACTIVE FREQUENCY:2",
+            "COM2 STANDBY FREQUENCY" => "COM STANDBY FREQUENCY:2",
+            "ADF ACTIVE FREQUENCY" => "ADF ACTIVE FREQUENCY:1",
+            "ADF STANDBY FREQUENCY" => "ADF STANDBY FREQUENCY:1",
+            "TRANSPONDER CODE" => "TRANSPONDER CODE:1",
+            "TRANSPONDER IDENT" => "TRANSPONDER IDENT:1",
             _ => "",
         };
         if !rewritten.is_empty() {
@@ -640,23 +668,43 @@ impl Variables {
     }
 
     fn nav_radio_event(&mut self, name: &str, value: f64) -> Result<(), Error> {
-        let index = if name.starts_with("NAV2") { 2 } else { 1 };
-        let name = name.replacen("NAV2", "NAV1", 1);
+        self.radio_event("NAV", name, value)
+    }
+
+    fn com_radio_event(&mut self, name: &str, value: f64) -> Result<(), Error> {
+        self.radio_event("COM", name, value)
+    }
+
+    /// NAV (108 to 118 MHz) and COM (118 to 137 MHz) tuning.
+    /// COM channel spacing is 25 kHz; 8.33 kHz channels are not
+    /// modelled, so a set frequency is stored as given.
+    fn radio_event(&mut self, kind: &str, name: &str, value: f64) -> Result<(), Error> {
+        let (low, high) = if kind == "NAV" {
+            (108_000_000i64, 118_000_000i64)
+        } else {
+            (118_000_000, 137_000_000)
+        };
+        let index = if name.starts_with(&format!("{kind}2")) {
+            2
+        } else {
+            1
+        };
+        let name = name.replacen(&format!("{kind}2"), &format!("{kind}1"), 1);
         let name = name.as_str();
-        let active_name = format!("NAV ACTIVE FREQUENCY:{index}");
-        let standby_name = format!("NAV STANDBY FREQUENCY:{index}");
+        let active_name = format!("{kind} ACTIVE FREQUENCY:{index}");
+        let standby_name = format!("{kind} STANDBY FREQUENCY:{index}");
         let active = active_name.as_str();
         let standby = standby_name.as_str();
         let read_hz = |v: &mut Self, name| -> Result<f64, Error> {
             let value = v
                 .read(&Reference::new('A', name, Some("hertz")))?
                 .number()?;
-            if !value.is_finite() || !(108_000_000.0..118_000_000.0).contains(&value) {
+            if !value.is_finite() || !(low as f64..high as f64).contains(&value) {
                 return Err(Error::Number);
             }
             Ok(value.round())
         };
-        if name == "NAV1_RADIO_SWAP" {
+        if name == format!("{kind}1_RADIO_SWAP") {
             let active_value = read_hz(self, active)?;
             let standby_value = read_hz(self, standby)?;
             self.set_number(active, "hertz", standby_value);
@@ -672,15 +720,11 @@ impl Variables {
             } else {
                 crate::units::frequency_from_bcd16(value).ok_or(Error::Number)?
             };
-            if !(108_000_000.0..118_000_000.0).contains(&hz) {
+            if !(low as f64..high as f64).contains(&hz) {
                 return Err(Error::Number);
             }
             self.set_number(
-                if name.starts_with("NAV1_STBY") {
-                    standby
-                } else {
-                    active
-                },
+                if name.contains("STBY") { standby } else { active },
                 "hertz",
                 hz,
             );
@@ -689,16 +733,55 @@ impl Variables {
         let hz = read_hz(self, standby)? as i64;
         let increase = name.contains("_INC");
         let direction = if increase { 1 } else { -1 };
+        let span = high - low;
         let next = if name.contains("WHOLE") {
-            108_000_000 + (hz - 108_000_000 + direction * 1_000_000).rem_euclid(10_000_000)
+            low + (hz - low + direction * 1_000_000).rem_euclid(span)
         } else if name.ends_with("CARRY") {
-            108_000_000 + (hz - 108_000_000 + direction * 50_000).rem_euclid(10_000_000)
+            low + (hz - low + direction * 50_000).rem_euclid(span)
         } else {
             hz - hz.rem_euclid(1_000_000)
                 + (hz.rem_euclid(1_000_000) + direction * 25_000).rem_euclid(1_000_000)
         };
         self.set_number(standby, "hertz", next as f64);
         Ok(())
+    }
+
+    fn transponder_event(&mut self, name: &str, value: f64) -> Result<(), Error> {
+        match name {
+            "XPNDR_SET" => {
+                // The code arrives as BCD: 1200 is sent as 0x1200.
+                if !value.is_finite() || value.fract() != 0.0 || !(0.0..=65535.0).contains(&value)
+                {
+                    return Err(Error::Number);
+                }
+                let encoded = value as u16;
+                let digits = [
+                    (encoded >> 12) & 15,
+                    (encoded >> 8) & 15,
+                    (encoded >> 4) & 15,
+                    encoded & 15,
+                ];
+                if digits.iter().any(|digit| *digit > 7) {
+                    return Err(Error::Number);
+                }
+                let code = digits[0] as f64 * 1000.0
+                    + digits[1] as f64 * 100.0
+                    + digits[2] as f64 * 10.0
+                    + digits[3] as f64;
+                self.set_number("TRANSPONDER CODE:1", "number", code);
+                Ok(())
+            }
+            "XPNDR_IDENT_TOGGLE" => self.toggle("TRANSPONDER IDENT:1"),
+            "XPNDR_IDENT_ON" | "XPNDR_IDENT_OFF" => {
+                self.set_number(
+                    "TRANSPONDER IDENT:1",
+                    "bool",
+                    f64::from(name == "XPNDR_IDENT_ON"),
+                );
+                Ok(())
+            }
+            _ => Err(Error::Unsupported(format!("event {name}"))),
+        }
     }
 }
 
