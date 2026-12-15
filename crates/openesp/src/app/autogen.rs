@@ -47,7 +47,9 @@ const MAX_TILES: usize = 900;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Source {
     Photo,
-    LandClass { fallback_variant: bool },
+    LandClass {
+        fallback_variant: bool,
+    },
     #[default]
     None,
 }
@@ -307,6 +309,7 @@ impl Stream {
             .tiles
             .values()
             .flat_map(|tile| tile.library_objects.iter().copied())
+            .filter(|object| object.centre[0].hypot(object.centre[2]) <= self.radius)
             .collect();
         Loaded {
             autogen: self.assemble([0.0, 0.0]),
