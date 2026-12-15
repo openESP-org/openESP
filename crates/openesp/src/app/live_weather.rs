@@ -99,16 +99,46 @@ pub(super) fn apply(variables: &mut Variables, report: &esp_weather::Observation
         "number",
         report.precipitation[1],
     );
+    // Standard simulator weather variables for add-ons and rendering:
+    // precip state 0 none, 1 rain, 2 snow, rate in mm of water per hour.
+    let [rain, snow] = report.precipitation;
+    variables.set_number(
+        "AMBIENT PRECIP STATE",
+        "enum",
+        if snow > rain && snow > 0.0 {
+            2.0
+        } else if rain > 0.0 {
+            1.0
+        } else {
+            0.0
+        },
+    );
+    variables.set_number(
+        "AMBIENT PRECIP RATE",
+        "millimeters per hour",
+        rain * 25.0 + snow * 10.0,
+    );
+    variables.set_number("OPENESP TURBULENCE", "number", report.turbulence);
+    if let Some(dewpoint) = report.dewpoint_c {
+        variables.set_number("AMBIENT DEW POINT", "celsius", dewpoint);
+    }
     if let Some(clouds) = &report.clouds {
-        for index in 0..3 {
+        for (index, (base_name, cover_name)) in [
+            ("OPENESP CLOUD BASE:1", "OPENESP CLOUD COVER:1"),
+            ("OPENESP CLOUD BASE:2", "OPENESP CLOUD COVER:2"),
+            ("OPENESP CLOUD BASE:3", "OPENESP CLOUD COVER:3"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let layer = clouds.get(index);
             variables.set_number(
-                &format!("OPENESP CLOUD BASE:{}", index + 1),
+                base_name,
                 "meters",
                 layer.map_or(0.0, |layer| altitude + layer.base_agl_m),
             );
             variables.set_number(
-                &format!("OPENESP CLOUD COVER:{}", index + 1),
+                cover_name,
                 "number",
                 layer.map_or(0.0, |layer| layer.coverage),
             );
@@ -148,6 +178,25 @@ mod tests {
         .unwrap();
         apply(&mut variables, &report);
         assert_eq!(weather::precipitation(&mut variables), [0.3, 0.0]);
+        let read = |variables: &mut Variables, name, unit| {
+            variables
+                .read(&Reference::new('A', name, Some(unit)))
+                .unwrap()
+                .number()
+                .unwrap()
+        };
+        assert_eq!(read(&mut variables, "AMBIENT PRECIP STATE", "enum"), 1.0);
+        assert!(
+            (read(
+                &mut variables,
+                "AMBIENT PRECIP RATE",
+                "millimeters per hour"
+            ) - 7.5)
+                .abs()
+                < 1e-9
+        );
+        assert!(read(&mut variables, "OPENESP TURBULENCE", "number") > 0.3);
+        assert_eq!(read(&mut variables, "AMBIENT DEW POINT", "celsius"), 5.0);
         let wind = weather::wind(&mut variables).unwrap();
         assert!((wind.y - 20.0 * 1852.0 / 3600.0).abs() < 1e-6);
         let atmosphere = weather::conditions(&mut variables)
