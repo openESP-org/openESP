@@ -390,7 +390,7 @@ impl App {
                         } else {
                             self.arguments.scenery_layers.clone()
                         };
-                        scenery::objects(
+                        scenery::objects_with_radius(
                             &layers,
                             self.arguments.scenery_textures.as_deref(),
                             self.arguments.latitude,
@@ -398,6 +398,7 @@ impl App {
                             ground.as_ref(),
                             reference_msl,
                             installed.as_deref(),
+                            self.arguments.scenery_radius_km * 1000.0,
                         )?
                     } else {
                         Vec::new()

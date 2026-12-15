@@ -83,9 +83,10 @@ unless a higher folder excludes it.
 
 Loading is culled geographically. Folder scans read BGL headers first and
 only parse airport sections; placement and exclusion files whose header
-bounds are all more than 50 km from the selected airport are dropped
-without parsing, as are individual placements beyond 50 km. Library files
-are kept, but only models a retained placement references are decoded.
+bounds are all beyond the cull radius from the selected airport are dropped
+without parsing, as are individual placements beyond it. The radius is
+50 km by default and set with `--scenery-radius-km` (0.1 to 500). Library
+files are kept, but only models a retained placement references are decoded.
 
 Folder scans are indexed persistently: the first scan of a folder records
 each BGL file's size, modification time, header bounds and parsed airports

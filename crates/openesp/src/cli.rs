@@ -38,6 +38,8 @@ pub(crate) struct Arguments {
     pub(crate) scenery_library: Vec<PathBuf>,
     #[arg(long, help = "Texture directory for scenery model libraries")]
     pub(crate) scenery_textures: Option<PathBuf>,
+    #[arg(long, default_value_t = 50.0, value_parser = parse_scenery_radius, help = "Cull scenery object files and placements beyond this many kilometres from the selected airport")]
+    pub(crate) scenery_radius_km: f64,
     /// Object BGLs grouped by scenery priority, lowest first, filled in by
     /// folder and discovery loading. Empty for explicit file options.
     #[arg(skip)]
@@ -227,6 +229,17 @@ pub(crate) struct StartupEvent {
     pub(crate) value: f64,
 }
 
+fn parse_scenery_radius(text: &str) -> Result<f64, String> {
+    let value = text
+        .parse::<f64>()
+        .map_err(|_| "scenery radius must be a number of kilometres".to_string())?;
+    if value.is_finite() && (0.1..=500.0).contains(&value) {
+        Ok(value)
+    } else {
+        Err("scenery radius must be between 0.1 and 500 kilometres".into())
+    }
+}
+
 fn parse_msaa(text: &str) -> Result<u32, String> {
     match text.parse::<u32>() {
         Ok(value @ (1 | 2 | 4 | 8)) => Ok(value),
@@ -302,4 +315,31 @@ fn parse_variable(text: &str) -> Result<Variable, String> {
         unit: unit.into(),
         value,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn scenery_radius_defaults_to_50_km_and_is_validated() {
+        let args = Arguments::parse_from(["openesp", "--aircraft", "test"]);
+        assert_eq!(args.scenery_radius_km, 50.0);
+        let args = Arguments::parse_from([
+            "openesp",
+            "--aircraft",
+            "test",
+            "--scenery-radius-km",
+            "12.5",
+        ]);
+        assert_eq!(args.scenery_radius_km, 12.5);
+        for value in ["0", "-5", "501", "nan", "inf", "far"] {
+            let flag = format!("--scenery-radius-km={value}");
+            assert!(
+                Arguments::try_parse_from(["openesp", "--aircraft", "test", &flag]).is_err(),
+                "{value}"
+            );
+        }
+    }
 }

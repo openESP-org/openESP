@@ -114,7 +114,11 @@ pub(super) fn configure(arguments: &mut Arguments) -> Result<()> {
     for (_, scan) in scans.iter().rev() {
         let mut layer = Vec::new();
         for file in &scan.objects {
-            if !file.near(arguments.latitude, arguments.longitude) {
+            if !file.near(
+                arguments.latitude,
+                arguments.longitude,
+                arguments.scenery_radius_km * 1000.0,
+            ) {
                 continue;
             }
             let identity = std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone());
@@ -571,6 +575,9 @@ mod tests {
         let near = qmid(8, 106, 56);
         let far = qmid(8, 56, 30);
         write_bgl_at(&area.join("near_objects.bgl"), 0x25, &[], near);
+        // Adjacent cell east of the airport: its west edge is about
+        // 68 km away, outside the default radius but inside 100 km.
+        write_bgl_at(&area.join("mid_objects.bgl"), 0x25, &[], qmid(8, 107, 56));
         write_bgl_at(&area.join("far_objects.bgl"), 0x25, &[], far);
         write_bgl_at(&area.join("far_library.bgl"), 0x2b, &[], far);
         write_bgl(&area.join("exclusions.bgl"), 0x2e, &[]);
@@ -605,6 +612,32 @@ mod tests {
         );
         assert_eq!(args.scenery_layers, [objects]);
         assert_eq!(args.scenery_airport.unwrap().runways.len(), 1);
+
+        let mut args = Arguments::parse_from([
+            "openesp",
+            "--aircraft",
+            "test",
+            "--scenery-cfg",
+            cfg.to_str().unwrap(),
+            "--airport",
+            "AAAA",
+            "--runway",
+            "09",
+            "--scenery-radius-km",
+            "100",
+        ]);
+        configure(&mut args).unwrap();
+        let mut objects = vec![args.scenery_objects.clone().unwrap()];
+        objects.extend(args.scenery_library.iter().cloned());
+        assert_eq!(
+            objects,
+            [
+                area.join("exclusions.bgl"),
+                area.join("far_library.bgl"),
+                area.join("mid_objects.bgl"),
+                area.join("near_objects.bgl"),
+            ]
+        );
     }
 
     #[test]
