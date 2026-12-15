@@ -19,31 +19,62 @@ fn cloud_noise(p: vec3<f32>) -> f32 {
     return mix(mix(a, b, s.y), mix(c, d, s.y), s.z);
 }
 
-fn cloud_density(position: vec3<f32>, layer: vec4<f32>) -> f32 {
+// Density at a point, filtered for a march step of filter_m metres.
+// Octaves finer than the step fade to their mean instead of aliasing:
+// at grazing angles the far steps are kilometres long, and point
+// samples there saturate into hard horizon streaks. The mean blend
+// keeps the expected opacity while the variance goes away, and faded
+// octaves are not evaluated at all.
+fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
     let local = (position.y - layer.x) / layer.y;
     if local <= 0.0 || local >= 1.0 { return 0.0; }
+    let mean_weight = smoothstep(400.0, 1300.0, filter_m);
+    var mean = 0.0;
+    if mean_weight > 0.0 {
+        let envelope = smoothstep(0.0, 0.10, local) * (1.0 - smoothstep(0.45, 1.0, local));
+        mean = envelope * 0.95 * layer.z * (0.55 + 0.45 * layer.z);
+        if mean_weight >= 0.999 { return mean; }
+    }
     let p = position * vec3(0.00065, 0.0014, 0.00065) + vec3(17.3, 11.7, 29.1);
     // Three shape octaves; the offsets keep the octaves from aligning.
-    let shape_noise = 0.50 * cloud_noise(p)
-        + 0.30 * cloud_noise(p * 2.13 + vec3(5.2, 1.3, 2.8))
-        + 0.20 * cloud_noise(p * 4.71 + vec3(1.7, 9.2, 4.1));
+    var shape_noise = 0.50 * cloud_noise(p);
+    let w2 = 1.0 - smoothstep(500.0, 1500.0, filter_m);
+    if w2 > 0.001 {
+        shape_noise += 0.30 * mix(0.5, cloud_noise(p * 2.13 + vec3(5.2, 1.3, 2.8)), w2);
+    } else {
+        shape_noise += 0.15;
+    }
+    let w3 = 1.0 - smoothstep(200.0, 650.0, filter_m);
+    if w3 > 0.001 {
+        shape_noise += 0.20 * mix(0.5, cloud_noise(p * 4.71 + vec3(1.7, 9.2, 4.1)), w3);
+    } else {
+        shape_noise += 0.10;
+    }
     let threshold = 0.69 - layer.z * 0.44;
     var shape = smoothstep(threshold, threshold + 0.14, shape_noise);
     // Overcast keeps a floor so the layer never fully opens.
     shape = max(shape, max((layer.z - 0.9) * 3.0, 0.0));
-    if shape <= 0.0 { return 0.0; }
+    if shape <= 0.0 { return mean * mean_weight; }
     // Flat-ish base, tops that billow higher over dense cores.
     let base = smoothstep(0.0, 0.10, local + (shape_noise - 0.5) * 0.08);
     let top = 1.0 - smoothstep(0.45, 1.0, local - (shape_noise - 0.5) * 0.55);
-    if base * top <= 0.001 { return 0.0; }
+    if base * top <= 0.001 { return mean * mean_weight; }
     // Two detail octaves erode edges far more than cores.
-    let detail = 0.65 * cloud_noise(p * 7.1 + vec3(3.1, 7.7, 1.9))
-        + 0.35 * cloud_noise(p * 15.3 + vec3(8.4, 2.2, 6.6));
+    var detail = 0.5;
+    let wd = 1.0 - smoothstep(120.0, 400.0, filter_m);
+    // Dense cores barely erode, so the mean detail is enough there.
+    if wd > 0.001 && shape < 0.9 {
+        let sampled = 0.65 * cloud_noise(p * 7.1 + vec3(3.1, 7.7, 1.9))
+            + 0.35 * cloud_noise(p * 15.3 + vec3(8.4, 2.2, 6.6));
+        detail = mix(0.5, sampled, wd);
+    }
     let eroded = clamp(shape - detail * (0.42 * (1.0 - shape) + 0.08 * shape), 0.0, 1.0);
-    return eroded * base * top;
+    return mix(eroded * base * top, mean, mean_weight);
 }
 
 // Integrate the same density used by visible clouds along a short solar ray.
+// The 950 m floor on the filter keeps this to the two coarse shape
+// octaves; detail erosion averages out over a shadow integral anyway.
 fn cloud_sunlight(position: vec3<f32>, sun: vec3<f32>) -> f32 {
     if sun.y <= 0.02 { return 1.0; }
     let origin = vec3(camera.world.x + position.x, camera.sun.w + position.y, camera.world.y + position.z);
@@ -56,7 +87,7 @@ fn cloud_sunlight(position: vec3<f32>, sun: vec3<f32>) -> f32 {
         let step = (end - start) / 4.0;
         for (var j = 0; j < 4; j += 1) {
             let p = origin + sun * (start + (f32(j) + 0.5) * step);
-            optical_depth += cloud_density(p, layer) * step * CLOUD_EXTINCTION;
+            optical_depth += cloud_density(p, layer, max(step, 950.0)) * step * CLOUD_EXTINCTION;
             if optical_depth > 4.0 { return exp(-optical_depth); }
         }
     }
@@ -69,27 +100,42 @@ fn cloud_phase(mu: f32, g: f32) -> f32 {
     return (1.0 - g * g) / (denom * sqrt(max(denom, 0.001)));
 }
 
-// Optical depth from a sample toward the sun, through its own layer only.
-// Other layers still shadow the ground via cloud_sunlight; marching them
-// here too would multiply the cost of every view step.
-fn cloud_light_depth(position: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>) -> f32 {
+// Optical depth from a sample toward the sun: three steps through its
+// own layer, then two through each other layer the ray crosses, so an
+// upper deck shadows the clouds below it. Other layers use the cheap
+// filtered density and are skipped once the sample is already dark.
+fn cloud_light_depth(position: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32) -> f32 {
     // At twilight the sun is below the horizon but clouds are still lit;
     // march toward where the light comes from, not down into the layer.
     let dir = normalize(vec3(sun.x, max(sun.y, 0.04), sun.z));
     let to_top = (layer.x + layer.y - position.y) / dir.y;
     let reach = clamp(to_top, 80.0, 900.0);
-    let step = reach / 4.0;
+    let step = reach / 3.0;
     var depth = 0.0;
-    for (var j = 0; j < 4; j += 1) {
+    for (var j = 0; j < 3; j += 1) {
         let p = position + dir * ((f32(j) + 0.5) * step);
-        depth += cloud_density(p, layer) * step * CLOUD_EXTINCTION;
-        if depth > 4.0 { break; }
+        depth += cloud_density(p, layer, max(step, 950.0)) * step * CLOUD_EXTINCTION;
+        if depth > 4.0 { return depth; }
+    }
+    for (var k = 0; k < 3; k += 1) {
+        if k == index { continue; }
+        let other = camera.clouds[k];
+        if other.z <= 0.0 || other.y <= 0.0 { continue; }
+        let start = max((other.x - position.y) / dir.y, 0.0);
+        let end = (other.x + other.y - position.y) / dir.y;
+        if end <= start { continue; }
+        let other_step = (end - start) / 2.0;
+        for (var j = 0; j < 2; j += 1) {
+            let p = position + dir * (start + (f32(j) + 0.5) * other_step);
+            depth += cloud_density(p, other, max(other_step, 950.0)) * other_step * CLOUD_EXTINCTION;
+            if depth > 4.0 { return depth; }
+        }
     }
     return depth;
 }
 
 // A bounded ray march through a procedural volume for each reported cloud layer.
-fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, max_distance: f32) -> vec4<f32> {
+fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max_distance: f32) -> vec4<f32> {
     if layer.z <= 0.0 || layer.y <= 0.0 { return vec4(0.0); }
     var start = 0.0;
     var end = max_distance;
@@ -106,8 +152,9 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, max_distance: f
     if end <= start { return vec4(0.0); }
     let span = end - start;
     // Adaptive count, geometric spacing: fine steps near the camera where
-    // detail is visible, coarse steps far away where opacity saturates.
-    let steps = clamp(i32(span / 110.0), 12, 26);
+    // detail is visible, coarse steps far away where the density filter
+    // has already averaged the detail out.
+    let steps = clamp(i32(span / 160.0), 10, 20);
     let daylight = smoothstep(-0.105, 0.087, sun.y);
     let mu = dot(ray, sun);
     // Forward lobe for the silver lining, weak back lobe for lit tops.
@@ -119,28 +166,33 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, max_distance: f
     let ground_ambient = mix(vec3(0.008, 0.009, 0.013), vec3(0.10, 0.10, 0.11), daylight);
     // Per-direction jitter breaks up step banding without a noise texture.
     let jitter = fract(sin(dot(ray, vec3(12.9898, 78.233, 37.719)) + layer.x * 0.01) * 43758.5453);
+    // On long grazing spans the jitter itself decorrelates neighbouring
+    // rows into streaks; the density filter handles banding there.
+    let jitter_amp = 1.0 - smoothstep(1500.0, 8000.0, span);
     var transmittance = 1.0;
     var colour = vec3(0.0);
-    for (var i = 0; i < 26; i += 1) {
+    for (var i = 0; i < 20; i += 1) {
         if i >= steps { break; }
         let t0 = f32(i) / f32(steps);
         let t1 = f32(i + 1) / f32(steps);
         let near = start + span * pow(t0, 1.5);
         let far = start + span * pow(t1, 1.5);
-        let distance = mix(near, far, jitter);
+        let distance = mix(near, far, 0.5 + (jitter - 0.5) * jitter_amp);
         let step = far - near;
         let height = camera.sun.w + ray.y * distance;
         let local = clamp((height - layer.x) / layer.y, 0.0, 1.0);
         let position = vec3(camera.world.x + ray.x * distance, height, camera.world.y + ray.z * distance);
-        let density = cloud_density(position, layer);
+        let density = cloud_density(position, layer, step);
         if density <= 0.001 { continue; }
         // Fade the nearest metres so entering a cloud is not a hard wall,
         // and thin the far field into haze instead of a solid horizon band.
         let fade = smoothstep(0.0, 60.0, distance) * exp(-distance / 30000.0);
         let alpha = 1.0 - exp(-density * step * CLOUD_EXTINCTION * fade);
         var light = mix(ground_ambient, sky_ambient, 0.10 + 0.90 * local);
-        if daylight > 0.001 {
-            let depth = cloud_light_depth(position, sun, layer);
+        // Samples that contribute under a percent of the pixel keep the
+        // ambient term only; the sun march is the expensive part.
+        if daylight > 0.001 && transmittance * alpha > 0.01 {
+            let depth = cloud_light_depth(position, sun, layer, index);
             // Softened Beer term stands in for multiple scattering.
             let sun_transmittance = exp(-depth * 0.9) + 0.15 * exp(-depth * 0.2);
             // Powder: thin edges facing the sun darken, so rims stay bright
@@ -150,7 +202,7 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, max_distance: f
         }
         colour += transmittance * alpha * light;
         transmittance *= 1.0 - alpha;
-        if transmittance < 0.02 { break; }
+        if transmittance < 0.03 { break; }
     }
     return vec4(colour, 1.0 - transmittance);
 }
