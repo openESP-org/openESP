@@ -60,6 +60,7 @@ struct App {
     simconnect_facilities_scan: Option<mpsc::Receiver<Vec<esp_simconnect::Facility>>>,
     simconnect_facilities_centre: Option<(f64, f64)>,
     simconnect_overlay: simconnect_overlay::Painter,
+    simconnect_ai: ai::AiTraffic,
     simconnect_open_menu: Option<u32>,
     live_weather: Option<LiveWeatherReceiver>,
     weather_position: Option<Arc<std::sync::Mutex<(f64, f64)>>>,
@@ -934,6 +935,26 @@ impl App {
         if let Some(offset) = simconnect_camera {
             self.apply_simconnect_camera(offset);
         }
+        if let (Some(hub), Some(renderer)) = (&mut self.simconnect, &mut self.renderer) {
+            let origin_altitude = self
+                .variables
+                .read(&Reference::new(
+                    'A',
+                    "WORLD ORIGIN ALTITUDE",
+                    Some("meters"),
+                ))
+                .ok()
+                .and_then(|value| value.number().ok())
+                .filter(|value| value.is_finite())
+                .unwrap_or(0.0);
+            self.simconnect_ai.service(
+                hub,
+                renderer,
+                self.arguments.latitude,
+                self.arguments.longitude,
+                origin_altitude,
+            );
+        }
         if let (Some(hub), Some(window)) = (&self.simconnect, &self.window) {
             let overlay = hub.overlay();
             if self.simconnect_open_menu.is_some_and(|open| {
@@ -1304,6 +1325,7 @@ impl ApplicationHandler for App {
     }
 }
 
+mod ai;
 mod audio;
 mod autogen;
 mod controls;
@@ -1753,6 +1775,13 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         .controls
         .clone()
         .or_else(gamepad::default_config_path);
+    let simconnect_ai = ai::AiTraffic::new(ai::roots(
+        arguments
+            .aircraft
+            .as_deref()
+            .unwrap_or(std::path::Path::new("")),
+        arguments.fsx_root.as_deref(),
+    ));
     Ok(App {
         arguments,
         loaded,
@@ -1774,6 +1803,7 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         simconnect_facilities_scan,
         simconnect_facilities_centre,
         simconnect_overlay: simconnect_overlay::Painter::new(),
+        simconnect_ai,
         simconnect_open_menu: None,
         live_weather,
         weather_position,
@@ -2209,6 +2239,7 @@ mod tests {
             simconnect_facilities_scan: None,
             simconnect_facilities_centre: None,
             simconnect_overlay: simconnect_overlay::Painter::new(),
+            simconnect_ai: ai::AiTraffic::new(Vec::new()),
             simconnect_open_menu: None,
             live_weather: None,
             weather_position: None,
