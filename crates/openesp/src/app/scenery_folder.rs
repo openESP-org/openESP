@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::scenery_cache::{Index, ObjectEntry, Stamp};
 use crate::cli::Arguments;
 
 struct Discovery {
@@ -21,7 +22,11 @@ pub(super) fn configure(arguments: &mut Arguments) -> Result<()> {
     let Some(folder) = arguments.scenery.as_deref() else {
         return Ok(());
     };
-    let discovery = discover(folder, arguments.airport.as_deref())?;
+    let mut index = Index::open_default();
+    let result = discover(folder, arguments.airport.as_deref(), &mut index);
+    index.save();
+    index.report();
+    let discovery = result?;
     arguments.scenery_bgl = Some(discovery.airport);
     arguments.airport = Some(discovery.merged.ident.clone());
     arguments.latitude = discovery.merged.latitude;
@@ -44,10 +49,28 @@ pub(super) struct FolderScan {
 
 /// A BGL that can contribute placements, exclusions or library models.
 /// Bounds come from the header QMIDs when the file declares them.
+#[derive(Clone)]
 pub(super) struct ObjectFile {
     pub(super) path: PathBuf,
     bounds: Option<Vec<Bounds>>,
     library: bool,
+}
+
+impl ObjectFile {
+    fn entry(&self) -> ObjectEntry {
+        ObjectEntry {
+            bounds: self.bounds.clone(),
+            library: self.library,
+        }
+    }
+
+    fn from_entry(path: PathBuf, entry: ObjectEntry) -> Self {
+        Self {
+            path,
+            bounds: entry.bounds,
+            library: entry.library,
+        }
+    }
 }
 
 impl ObjectFile {
@@ -65,9 +88,12 @@ impl ObjectFile {
 }
 
 /// Scan one add-on folder (or its `Scenery` directory) for airport and
-/// object/library BGLs. In strict mode a bad BGL fails the scan; otherwise
-/// it is reported and skipped so one broken file cannot hide the rest.
-pub(super) fn scan(folder: &Path, strict: bool) -> Result<FolderScan> {
+/// object/library BGLs. Files unchanged since the last scan come from
+/// the persistent index instead of being read again. In strict mode a
+/// bad BGL fails the scan; otherwise it is reported and skipped so one
+/// broken file cannot hide the rest. Bad files are not indexed, so they
+/// are retried (and reported) on every scan.
+pub(super) fn scan(folder: &Path, strict: bool, index: &mut Index) -> Result<FolderScan> {
     ensure!(
         folder.is_dir(),
         "scenery folder {} does not exist",
@@ -97,9 +123,27 @@ pub(super) fn scan(folder: &Path, strict: bool) -> Result<FolderScan> {
         airports: Vec::new(),
         objects: Vec::new(),
     };
+    let mut seen = std::collections::HashSet::new();
     for path in files {
+        let key = Index::key(&path);
+        seen.insert(key.clone());
+        let stamp = Stamp::of(&path);
+        if let Some((airports, object)) = index.lookup(&key, stamp) {
+            scan.airports
+                .extend(airports.into_iter().map(|airport| (path.clone(), airport)));
+            if let Some(object) = object {
+                scan.objects.push(ObjectFile::from_entry(path, object));
+            }
+            continue;
+        }
         match scan_file(&path) {
             Ok((airports, objects)) => {
+                index.insert(
+                    key,
+                    stamp,
+                    airports.clone(),
+                    objects.as_ref().map(ObjectFile::entry),
+                );
                 scan.airports
                     .extend(airports.into_iter().map(|airport| (path.clone(), airport)));
                 if let Some(objects) = objects {
@@ -110,6 +154,7 @@ pub(super) fn scan(folder: &Path, strict: bool) -> Result<FolderScan> {
             Err(error) => eprintln!("scenery: skipping {}: {error:#}", path.display()),
         }
     }
+    index.retain_directory(&scan.directory, &seen);
     Ok(scan)
 }
 
@@ -242,8 +287,8 @@ pub(super) fn merge_airports(layers: &[Vec<Airport>]) -> Option<Airport> {
     Some(merged)
 }
 
-fn discover(folder: &Path, ident: Option<&str>) -> Result<Discovery> {
-    let scan = scan(folder, true)?;
+fn discover(folder: &Path, ident: Option<&str>, index: &mut Index) -> Result<Discovery> {
+    let scan = scan(folder, true, index)?;
     ensure!(
         scan.files > 0,
         "no BGL files found in {}",
@@ -326,7 +371,122 @@ mod tests {
                 .is_ok()
         );
         let empty = tempfile::tempdir().unwrap();
-        assert!(discover(empty.path(), None).is_err());
+        assert!(discover(empty.path(), None, &mut Index::disabled()).is_err());
+    }
+
+    fn write_bgl(path: &Path, kind: u32, records: &[u8]) {
+        let mut bytes = vec![0u8; 92];
+        let put = |bytes: &mut [u8], offset: usize, value: u32| {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(&mut bytes, 0, 0x19920201);
+        put(&mut bytes, 4, 56);
+        put(&mut bytes, 16, 0x08051803);
+        put(&mut bytes, 20, 1);
+        put(&mut bytes, 56, kind);
+        put(&mut bytes, 60, 1);
+        put(&mut bytes, 64, 1);
+        put(&mut bytes, 68, 76);
+        put(&mut bytes, 72, 16);
+        put(&mut bytes, 76, 0x1234);
+        put(&mut bytes, 80, 1);
+        put(&mut bytes, 84, 92);
+        put(&mut bytes, 88, records.len() as u32);
+        bytes.extend(records);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn airport_record(ident: &str) -> Vec<u8> {
+        let mut code = 0u32;
+        for byte in ident.bytes() {
+            code = code * 38 + u32::from(byte - b'A') + 12;
+        }
+        let mut body = vec![0u8; 50];
+        body[34..38].copy_from_slice(&(code << 5).to_le_bytes());
+        let mut runway = vec![0u8; 38];
+        runway[2..6].copy_from_slice(&[9, 0, 27, 0]);
+        runway[26..30].copy_from_slice(&3000f32.to_le_bytes());
+        runway[30..34].copy_from_slice(&45f32.to_le_bytes());
+        runway[34..38].copy_from_slice(&90f32.to_le_bytes());
+        let mut record = Vec::new();
+        record.extend(0x003cu16.to_le_bytes());
+        record.extend(100u32.to_le_bytes());
+        record.extend(body);
+        record.extend(0x003eu16.to_le_bytes());
+        record.extend(44u32.to_le_bytes());
+        record.extend(runway);
+        record
+    }
+
+    #[test]
+    fn scan_index_populates_hits_invalidates_and_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        let scenery = root.path().join("Scenery");
+        std::fs::create_dir_all(&scenery).unwrap();
+        write_bgl(&scenery.join("airport.bgl"), 3, &airport_record("AAAA"));
+        write_bgl(&scenery.join("objects.bgl"), 0x25, &[]);
+        write_bgl(&scenery.join("library.bgl"), 0x2b, &[]);
+        write_bgl(&scenery.join("terrain.bgl"), 0x67, &[]);
+        let cache = root.path().join("cache/scenery-index.bin");
+
+        let scan_once = |cache: &Path| {
+            let mut index = Index::open_at(cache.to_path_buf());
+            let scan = scan(root.path(), false, &mut index).unwrap();
+            index.save();
+            (scan, index.hits, index.misses)
+        };
+
+        // First scan reads every file and populates the index.
+        let (scanned, hits, misses) = scan_once(&cache);
+        assert_eq!((hits, misses), (0, 4));
+        assert_eq!(scanned.files, 4);
+        assert_eq!(scanned.airports.len(), 1);
+        assert_eq!(scanned.airports[0].1.ident, "AAAA");
+        assert_eq!(scanned.objects.len(), 2);
+        assert!(scanned.objects.iter().any(|file| file.library));
+        assert!(cache.is_file());
+        let populated = std::fs::read(&cache).unwrap();
+
+        // Second scan is served from the index and does not rewrite it.
+        let (scanned, hits, misses) = scan_once(&cache);
+        assert_eq!((hits, misses), (4, 0));
+        assert_eq!(scanned.airports[0].1.ident, "AAAA");
+        assert_eq!(scanned.objects.len(), 2);
+        assert_eq!(std::fs::read(&cache).unwrap(), populated);
+
+        // A changed file is rescanned; the rest still hit.
+        let mut changed = airport_record("BBBB");
+        changed.extend(airport_record("CCCC"));
+        write_bgl(&scenery.join("airport.bgl"), 3, &changed);
+        let (scanned, hits, misses) = scan_once(&cache);
+        assert_eq!((hits, misses), (3, 1));
+        assert_eq!(scanned.airports.len(), 2);
+        assert_eq!(scanned.airports[0].1.ident, "BBBB");
+
+        // A corrupt index falls back to a full scan and is rebuilt.
+        std::fs::write(&cache, b"garbage, not an index").unwrap();
+        let (scanned, hits, misses) = scan_once(&cache);
+        assert_eq!((hits, misses), (0, 4));
+        assert_eq!(scanned.airports[0].1.ident, "BBBB");
+        let (_, hits, misses) = scan_once(&cache);
+        assert_eq!((hits, misses), (4, 0));
+
+        // Deleted files are pruned from the index.
+        std::fs::remove_file(scenery.join("terrain.bgl")).unwrap();
+        let (scanned, hits, misses) = scan_once(&cache);
+        assert_eq!((hits, misses), (3, 0));
+        assert_eq!(scanned.files, 3);
+        assert!(!String::from_utf8_lossy(&std::fs::read(&cache).unwrap()).contains("terrain.bgl"));
+
+        // A disabled index and an unwritable cache path never break scans.
+        let mut index = Index::disabled();
+        assert_eq!(scan(root.path(), false, &mut index).unwrap().files, 3);
+        assert_eq!((index.hits, index.misses), (0, 3));
+        let blocker = root.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let (scanned, _, misses) = scan_once(&blocker.join("scenery-index.bin"));
+        assert_eq!(scanned.files, 3);
+        assert_eq!(misses, 3);
     }
 
     fn airport(runways: &[u8], delete: Option<DeleteAirport>) -> Airport {
@@ -442,8 +602,13 @@ mod tests {
     #[ignore = "requires LTFO in OPENESP_SCENERY_FOLDER and Prepar3D in OPENESP_P3D_ROOT"]
     fn discovers_real_addon_and_supports_direct_scenery_directory() {
         let folder = PathBuf::from(std::env::var_os("OPENESP_SCENERY_FOLDER").unwrap());
-        let package = discover(&folder, Some("ltfo")).unwrap();
-        let direct = discover(&folder.join("Scenery"), Some("LTFO")).unwrap();
+        let package = discover(&folder, Some("ltfo"), &mut Index::disabled()).unwrap();
+        let direct = discover(
+            &folder.join("Scenery"),
+            Some("LTFO"),
+            &mut Index::disabled(),
+        )
+        .unwrap();
         assert_eq!(package.airport, direct.airport);
         assert_eq!(package.objects, direct.objects);
         assert!(package.objects.len() > 10);
@@ -454,7 +619,7 @@ mod tests {
                 .to_string_lossy()
                 .contains("GP"))
         );
-        assert!(discover(&folder, Some("ZZZZ")).is_err());
+        assert!(discover(&folder, Some("ZZZZ"), &mut Index::disabled()).is_err());
         let mut args = Arguments::parse_from([
             "openesp",
             "--aircraft",

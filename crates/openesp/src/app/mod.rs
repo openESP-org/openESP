@@ -973,6 +973,7 @@ mod effects;
 mod gamepad;
 mod installed_airport;
 mod live_weather;
+mod scenery_cache;
 mod scenery_discovery;
 mod scenery_folder;
 mod spawn;

@@ -27,9 +27,16 @@ pub(super) fn configure(arguments: &mut Arguments) -> Result<()> {
         !folders.is_empty(),
         "no active scenery folders resolved from the given scenery.cfg or add-on packages"
     );
+    let mut index = super::scenery_cache::Index::open_default();
     let mut scans = Vec::new();
     for folder in &folders {
-        let scan = scenery_folder::scan(&folder.path, false)?;
+        let scan = match scenery_folder::scan(&folder.path, false, &mut index) {
+            Ok(scan) => scan,
+            Err(error) => {
+                index.save();
+                return Err(error);
+            }
+        };
         if scan.files == 0 {
             eprintln!(
                 "scenery: skipping '{}': no BGL files in {}",
@@ -40,6 +47,8 @@ pub(super) fn configure(arguments: &mut Arguments) -> Result<()> {
         }
         scans.push((folder, scan));
     }
+    index.save();
+    index.report();
     let ident = arguments.airport.as_deref();
     // Candidate airports in priority order, merged across folders with
     // delete records applied to lower folders.

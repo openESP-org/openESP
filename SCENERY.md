@@ -86,6 +86,13 @@ only parse airport sections; placement and exclusion files whose header
 bounds are all more than 50 km from the selected airport are dropped
 without parsing, as are individual placements beyond 50 km. Library files
 are kept, but only models a retained placement references are decoded.
-Pointing `--scenery-cfg` at a full stock installation still scans every
-area folder and parses its airport files, so it remains heavy until a
-persistent scenery index exists.
+
+Folder scans are indexed persistently: the first scan of a folder records
+each BGL file's size, modification time, header bounds and parsed airports
+in `scenery-index.bin` in the user cache directory (`%LOCALAPPDATA%\openESP`
+on Windows, `~/Library/Caches/openesp` on macOS, `$XDG_CACHE_HOME/openesp`
+or `~/.cache/openesp` elsewhere). Later startups reuse entries whose size
+and modification time still match, so only changed files are read again.
+A corrupt or outdated index is ignored and rebuilt. Set
+`OPENESP_SCENERY_CACHE` to another file path, or to `off` to disable the
+index. Deleting the index file is always safe.
