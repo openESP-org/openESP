@@ -58,6 +58,11 @@ pub(crate) struct Arguments {
         help = "Serve SimConnect clients on this loopback TCP port (for example 500); off by default"
     )]
     pub(crate) simconnect_port: Option<u16>,
+    #[arg(
+        long = "simconnect-pipe",
+        help = "Serve SimConnect clients on this Windows named pipe (for example openESP/SimConnect); off by default"
+    )]
+    pub(crate) simconnect_pipe: Option<String>,
     #[arg(long = "cloud-resolution", default_value = "half", value_parser = parse_cloud_resolution, help = "Cloud march resolution: full, half, or quarter")]
     pub(crate) cloud_divisor: u32,
     #[arg(long, value_parser = parse_utc_time, help = "Set starting UTC time as HH:MM or HH:MM:SS")]
