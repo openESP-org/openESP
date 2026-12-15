@@ -1,5 +1,5 @@
 use esp_script::{Error, Host, Reference, Value};
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 pub struct Variables {
     values: HashMap<(char, String), Variable>,
@@ -96,15 +96,19 @@ struct Variable {
     value: Value,
 }
 
-fn variable_name(category: char, name: &str) -> String {
+fn variable_name<'a>(category: char, name: &'a str) -> Cow<'a, str> {
     if category == 'A' {
-        for prefix in ["NAV", "NAV1", "NAV2"] {
-            let index = if prefix == "NAV2" { 2 } else { 1 };
-            for suffix in ["ACTIVE FREQUENCY", "STANDBY FREQUENCY"] {
-                if name == format!("{prefix} {suffix}") {
-                    return format!("NAV {suffix}:{index}");
-                }
-            }
+        // Static spellings: this runs on every variable read and
+        // write, so it must not format candidate names to compare.
+        let rewritten = match name {
+            "NAV ACTIVE FREQUENCY" | "NAV1 ACTIVE FREQUENCY" => "NAV ACTIVE FREQUENCY:1",
+            "NAV STANDBY FREQUENCY" | "NAV1 STANDBY FREQUENCY" => "NAV STANDBY FREQUENCY:1",
+            "NAV2 ACTIVE FREQUENCY" => "NAV ACTIVE FREQUENCY:2",
+            "NAV2 STANDBY FREQUENCY" => "NAV STANDBY FREQUENCY:2",
+            _ => "",
+        };
+        if !rewritten.is_empty() {
+            return Cow::Borrowed(rewritten);
         }
     }
     if category == 'A' {
@@ -115,18 +119,18 @@ fn variable_name(category: char, name: &str) -> String {
         ] {
             if let Some(suffix) = name.strip_prefix(prefix) {
                 if suffix.is_empty() {
-                    return "KOHLSMAN SETTING:1".into();
+                    return Cow::Borrowed("KOHLSMAN SETTING:1");
                 }
                 if let Some(index) = suffix.strip_prefix(':')
                     && index.parse::<u32>().is_ok_and(|n| n > 0)
                 {
-                    return format!("KOHLSMAN SETTING:{index}");
+                    return Cow::Owned(format!("KOHLSMAN SETTING:{index}"));
                 }
             }
         }
     }
     if category == 'A' && name == "FUEL TANK SELECTOR" {
-        return "FUEL TANK SELECTOR:1".into();
+        return Cow::Borrowed("FUEL TANK SELECTOR:1");
     }
     if category == 'A' && !name.contains(':') {
         for prefix in ["TURB ENG", "RECIP ENG", "GENERAL ENG", "ENG", "PROP"] {
@@ -137,12 +141,12 @@ fn variable_name(category: char, name: &str) -> String {
                     && let Ok(index) = rest[..count].parse::<u32>()
                     && index > 0
                 {
-                    return format!("{prefix} {suffix}:{index}");
+                    return Cow::Owned(format!("{prefix} {suffix}:{index}"));
                 }
             }
         }
     }
-    name.into()
+    Cow::Borrowed(name)
 }
 
 impl Variables {
@@ -350,11 +354,12 @@ impl Variables {
 
     pub fn set(&mut self, category: char, name: &str, unit: Option<&str>, value: Value) {
         let reference = Reference::new(category, name, unit);
+        let name = match variable_name(reference.category, &reference.name) {
+            Cow::Owned(name) => name,
+            Cow::Borrowed(_) => reference.name,
+        };
         self.values.insert(
-            (
-                reference.category,
-                variable_name(reference.category, &reference.name),
-            ),
+            (reference.category, name),
             Variable {
                 unit: reference.unit,
                 value,
@@ -730,7 +735,7 @@ impl Host for Variables {
         let local = reference.category == 'L' || reference.category == 'G';
         let Some(variable) = self.values.get(&(
             reference.category,
-            variable_name(reference.category, &reference.name),
+            variable_name(reference.category, &reference.name).into_owned(),
         )) else {
             if reference.category == 'A'
                 && let Some((value, unit)) = self
