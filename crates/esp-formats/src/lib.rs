@@ -1,4 +1,5 @@
 //! esp-formats owns binary decoders for simulator content files.
+pub mod addon;
 pub mod air;
 pub mod bgl;
 pub mod cabinet;
