@@ -11,11 +11,13 @@
 //! The hub owns no simulator state. The app polls it once per frame
 //! with its variables, and client reader threads only move packets.
 
+mod calls;
 mod client_data;
 mod facilities;
 mod pipe;
 mod weather;
 
+pub use calls::CameraOffset;
 use esp_script::{Host, Reference, Value};
 use esp_sim::variables::Variables;
 use std::{
@@ -34,6 +36,8 @@ pub const SUPPORTED: &[&str] = &[
     "SimConnect_RemoveClientEvent",
     "SimConnect_SetNotificationGroupPriority (stored; masking not applied)",
     "SimConnect_ClearNotificationGroup",
+    "SimConnect_RequestNotificationGroup (no dialog mode; nothing to deliver)",
+    "SimConnect_CameraSetRelative6DOF (offset applied by the app; bank rolls the view)",
     "SimConnect_AddToDataDefinition",
     "SimConnect_ClearDataDefinition",
     "SimConnect_RequestDataOnSimObject (user object, all periods, changed and tagged flags)",
@@ -67,6 +71,7 @@ const OBJECT_USER: u32 = 0;
 
 // Send packet types.
 const OPEN: u32 = 0x01;
+const CLOSE: u32 = 0x02;
 const MAP_CLIENT_EVENT: u32 = 0x04;
 const TRANSMIT_CLIENT_EVENT: u32 = 0x05;
 const SET_SYSTEM_EVENT_STATE: u32 = 0x06;
@@ -74,6 +79,7 @@ const ADD_TO_NOTIFICATION_GROUP: u32 = 0x07;
 const REMOVE_CLIENT_EVENT: u32 = 0x08;
 const SET_NOTIFICATION_GROUP_PRIORITY: u32 = 0x09;
 const CLEAR_NOTIFICATION_GROUP: u32 = 0x0a;
+const REQUEST_NOTIFICATION_GROUP: u32 = 0x0b;
 const ADD_TO_DATA_DEFINITION: u32 = 0x0c;
 const CLEAR_DATA_DEFINITION: u32 = 0x0d;
 const REQUEST_DATA: u32 = 0x0e;
@@ -102,7 +108,7 @@ const EXCEPTION_NAME_UNRECOGNIZED: u32 = 7;
 const EXCEPTION_EVENT_ID_DUPLICATE: u32 = 9;
 const EXCEPTION_INVALID_DATA_TYPE: u32 = 18;
 const EXCEPTION_DEFINITION_ERROR: u32 = 28;
-const EXCEPTION_INVALID_ENUM: u32 = 10;
+const EXCEPTION_INVALID_ENUM: u32 = 27;
 const EXCEPTION_INVALID_DATA_SIZE: u32 = 19;
 const EXCEPTION_DUPLICATE_ID: u32 = 29;
 const EXCEPTION_DATUM_ID: u32 = 30;
@@ -208,6 +214,7 @@ pub struct Hub {
     client_areas: HashMap<String, client_data::Area>,
     last_facilities: Vec<Facility>,
     created_stations: HashMap<String, weather::CreatedStation>,
+    camera: Option<(u64, CameraOffset)>,
 }
 
 impl Default for Hub {
@@ -229,6 +236,7 @@ impl Hub {
             client_areas: HashMap::new(),
             last_facilities: Vec::new(),
             created_stations: HashMap::new(),
+            camera: None,
         }
     }
 
@@ -290,6 +298,9 @@ impl Hub {
                 Message::Closed(id) => {
                     self.writers.remove(&id);
                     self.sessions.remove(&id);
+                    if self.camera.is_some_and(|(owner, _)| owner == id) {
+                        self.camera = None;
+                    }
                 }
                 Message::Packet(id, packet) => self.handle(id, &packet, variables, frame),
             }
@@ -436,6 +447,22 @@ impl Hub {
         }
         match kind {
             OPEN => self.open(client, protocol, send_id, body, frame),
+            CLOSE => {
+                if let Some(session) = self.sessions.get_mut(&client) {
+                    session.opened = false;
+                }
+                if self.camera.is_some_and(|(owner, _)| owner == client) {
+                    self.camera = None;
+                }
+            }
+            REQUEST_NOTIFICATION_GROUP => {
+                // Events are requested for dialog mode, which never
+                // happens here (DialogMode state reads 0), so there
+                // is nothing to store or deliver.
+                if body_u32(body, 0).is_none() {
+                    return self.exception(client, EXCEPTION_ERROR, send_id, 0);
+                }
+            }
             MAP_CLIENT_EVENT => {
                 let (Some(event_id), Some(name)) = (body_u32(body, 0), body_string(body, 4)) else {
                     return self.exception(client, EXCEPTION_ERROR, send_id, 0);
@@ -749,6 +776,9 @@ impl Hub {
                 .contains(&kind) =>
             {
                 self.handle_weather(client, kind, send_id, body, variables, frame)
+            }
+            kind if Self::is_named_call(kind) => {
+                self.handle_named_call(client, kind, send_id, body)
             }
             _ => self.exception(client, EXCEPTION_ERROR, send_id, kind),
         }
@@ -1945,6 +1975,121 @@ mod tests {
         let reply = read_packet(&mut client);
         assert_eq!(u32_at(&reply, 8), 11);
         assert_eq!(reply.len(), 16 + 64 * 64);
+    }
+
+    #[test]
+    fn ai_menu_text_input_and_flight_calls_fail_honestly() {
+        let (mut hub, mut client, mut variables) = connect();
+        // Well-formed bodies per the SDK signatures; every call
+        // must answer with an exception, never silence or success.
+        let cases: &[(u32, usize, u32)] = &[
+            (calls::AI_CREATE_PARKED, 772, 22),
+            (calls::AI_CREATE_ENROUTE, 788, 22),
+            (calls::AI_CREATE_NON_ATC, 572, 22),
+            (calls::AI_CREATE_SIMULATED, 316, 22),
+            (calls::AI_RELEASE_CONTROL, 8, 3),
+            (calls::AI_REMOVE_OBJECT, 8, 3),
+            (calls::AI_SET_FLIGHT_PLAN, 264, 3),
+            (calls::EXECUTE_MISSION_ACTION, 16, EXCEPTION_ERROR),
+            (calls::COMPLETE_MISSION_ACTION, 16, EXCEPTION_ERROR),
+            (calls::FLIGHT_LOAD, 256, EXCEPTION_ERROR),
+            (calls::FLIGHT_SAVE, 516, EXCEPTION_ERROR),
+            (calls::FLIGHT_PLAN_LOAD, 256, 23),
+            (calls::SET_SYSTEM_STATE, 520, EXCEPTION_ERROR),
+            (calls::MENU_ADD_ITEM, 264, EXCEPTION_ERROR),
+            (calls::MENU_DELETE_ITEM, 4, EXCEPTION_ERROR),
+            (calls::MENU_ADD_SUB_ITEM, 268, EXCEPTION_ERROR),
+            (calls::MENU_DELETE_SUB_ITEM, 8, EXCEPTION_ERROR),
+            (calls::TEXT, 16, EXCEPTION_ERROR),
+            (calls::MAP_INPUT_EVENT, 280, EXCEPTION_ERROR),
+            (calls::SET_INPUT_GROUP_PRIORITY, 8, EXCEPTION_ERROR),
+            (calls::REMOVE_INPUT_EVENT, 260, EXCEPTION_ERROR),
+            (calls::CLEAR_INPUT_GROUP, 8, EXCEPTION_ERROR),
+            (calls::SET_INPUT_GROUP_STATE, 8, EXCEPTION_ERROR),
+            (calls::REQUEST_RESERVED_KEY, 260, EXCEPTION_ERROR),
+        ];
+        for (index, (kind, size, _)) in cases.iter().enumerate() {
+            let mut body = vec![0u8; *size];
+            // Object ids in the AI control calls name no real object.
+            if matches!(
+                *kind,
+                calls::AI_RELEASE_CONTROL | calls::AI_REMOVE_OBJECT | calls::AI_SET_FLIGHT_PLAN
+            ) {
+                body[..4].copy_from_slice(&7u32.to_le_bytes());
+            }
+            client
+                .write_all(&packet(*kind, index as u32 + 1, &body))
+                .unwrap();
+        }
+        // Removing the user aircraft is an illegal operation, and a
+        // truncated create is a plain error.
+        client
+            .write_all(&packet(calls::AI_REMOVE_OBJECT, 100, &words(&[0, 1])))
+            .unwrap();
+        client
+            .write_all(&packet(calls::AI_CREATE_NON_ATC, 101, &[0u8; 10]))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        for (index, (_, _, exception)) in cases.iter().enumerate() {
+            let reply = read_packet(&mut client);
+            assert_eq!(u32_at(&reply, 8), RECV_EXCEPTION);
+            assert_eq!(u32_at(&reply, 12), *exception, "case {index}");
+            assert_eq!(u32_at(&reply, 16), index as u32 + 1);
+        }
+        let reply = read_packet(&mut client);
+        assert_eq!(u32_at(&reply, 12), 25);
+        assert_eq!(u32_at(&reply, 16), 100);
+        let reply = read_packet(&mut client);
+        assert_eq!(u32_at(&reply, 12), EXCEPTION_ERROR);
+        assert_eq!(u32_at(&reply, 16), 101);
+    }
+
+    #[test]
+    fn camera_offset_is_stored_clamped_and_cleared_on_close() {
+        let (mut hub, mut client, mut variables) = connect();
+        assert_eq!(hub.camera_offset(), None);
+        let mut body = Vec::new();
+        for value in [0.1f32, -0.05, 0.2, 10.0, 5.0, -20.0] {
+            body.extend(value.to_le_bytes());
+        }
+        client
+            .write_all(&packet(calls::CAMERA_SET_RELATIVE_6DOF, 1, &body))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let offset = hub.camera_offset().expect("camera offset");
+        assert_eq!(offset.delta_m, [0.1, -0.05, 0.2]);
+        assert_eq!(offset.pitch_deg, 10.0);
+        assert_eq!(offset.bank_deg, 5.0);
+        assert_eq!(offset.heading_deg, -20.0);
+        // Ignore-field keeps the pitch, out-of-range values clamp.
+        let mut body = Vec::new();
+        for value in [99.0f32, 0.0, 0.0, f32::MAX, 0.0, 270.0] {
+            body.extend(value.to_le_bytes());
+        }
+        client
+            .write_all(&packet(calls::CAMERA_SET_RELATIVE_6DOF, 2, &body))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let offset = hub.camera_offset().expect("camera offset");
+        assert_eq!(offset.delta_m[0], 5.0);
+        assert_eq!(offset.pitch_deg, 10.0);
+        assert_eq!(offset.heading_deg, 180.0);
+        // A non-finite field is an exception and changes nothing.
+        let mut body = Vec::new();
+        for value in [f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0] {
+            body.extend(value.to_le_bytes());
+        }
+        client
+            .write_all(&packet(calls::CAMERA_SET_RELATIVE_6DOF, 3, &body))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let reply = read_packet(&mut client);
+        assert_eq!(u32_at(&reply, 8), RECV_EXCEPTION);
+        assert_eq!(hub.camera_offset().expect("offset").pitch_deg, 10.0);
+        client.write_all(&packet(CLOSE, 4, &[])).unwrap();
+        pump(&mut hub, &mut variables);
+        assert_eq!(hub.camera_offset(), None);
+        assert_eq!(hub.client_count(), 0);
     }
 
     #[test]
