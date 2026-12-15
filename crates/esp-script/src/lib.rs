@@ -175,6 +175,11 @@ fn token<'a>(input: &mut &'a str) -> ModalResult<Token<'a>> {
     // An unterminated comment swallows the rest of the script instead of
     // failing the element.
     let trimmed = input.trim_start();
+    if let Some(rest) = trimmed.strip_prefix(')') {
+        // A stray closing parenthesis appears in shipped update scripts.
+        *input = rest;
+        return Ok(Token::Comment);
+    }
     if let Some(rest) = trimmed.strip_prefix('(') {
         let rest = rest.trim_start();
         if let Some(body) = rest.strip_prefix('*') {

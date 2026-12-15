@@ -328,6 +328,20 @@ impl Parser<'_> {
                 parts.push(Part::Loop(body, condition));
                 continue;
             }
+            if rest.starts_with("%{if}") {
+                // A bare `%{if}` with no preceding expression appears in
+                // shipped gauges after `%{else}`; treat it as a block
+                // that always renders.
+                self.position += 5;
+                let (yes, stop) = self.block(depth + 1)?;
+                let no = if stop == Stop::Else {
+                    self.block(depth + 1)?.0
+                } else {
+                    Vec::new()
+                };
+                parts.push(Part::If(Program::compile("1")?, yes, no));
+                continue;
+            }
             if rest.starts_with("%{") {
                 let end = rest.find('}').ok_or(Error::Conditional)?;
                 let command = rest[2..end].trim();
