@@ -44,6 +44,15 @@ impl Qmid {
         self.v
     }
 
+    pub fn new(level: u8, u: u32, v: u32) -> Option<Self> {
+        if !(2..=29).contains(&level) {
+            return None;
+        }
+        let columns = 3u32 << (level - 2);
+        let rows = 2u32 << (level - 2);
+        (u < columns && v < rows).then_some(Self { level, u, v })
+    }
+
     /// Decode the two little-endian DWORDs stored in a BGL record.
     pub fn from_packed(words: [u32; 2]) -> Option<Self> {
         let packed = u64::from(words[0]) | (u64::from(words[1]) << 32);
@@ -61,9 +70,7 @@ impl Qmid {
             u |= (((packed >> (2 * bit)) & 1) as u32) << bit;
             v |= (((packed >> (2 * bit + 1)) & 1) as u32) << bit;
         }
-        let columns = 3u32 << (level - 2);
-        let rows = 2u32 << (level - 2);
-        (u < columns && v < rows).then_some(Self { level, u, v })
+        Self::new(level, u, v)
     }
 
     pub fn bounds(self) -> Bounds {
