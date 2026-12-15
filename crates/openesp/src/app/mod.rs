@@ -405,6 +405,7 @@ impl App {
                         mesh
                     });
                     let photos = terrain::photos(&self.arguments, terrain.as_deref())?;
+                    let autogen = autogen::load(&self.arguments, terrain.as_deref());
                     let render_terrain = terrain
                         .as_deref()
                         .zip(self.terrain_stream.as_ref())
@@ -422,35 +423,46 @@ impl App {
                                     .as_ref()
                                     .map(|_| scene.elevation_m)
                             });
-                    let (objects, placements) = if let Some(path) = &self.arguments.scenery_objects
-                    {
-                        let installed = self.arguments.fsx_root.clone().or_else(|| {
-                            esp_installs::discover()
-                                .into_iter()
-                                .next()
-                                .map(|install| install.root)
-                        });
-                        let layers = if self.arguments.scenery_layers.is_empty() {
-                            std::iter::once(path.clone())
-                                .chain(self.arguments.scenery_library.iter().cloned())
-                                .map(|path| vec![path])
-                                .collect()
+                    let extra: Vec<scenery::ExtraPlacement> = autogen
+                        .library_objects
+                        .iter()
+                        .map(|object| scenery::ExtraPlacement {
+                            guid: *object.guid.as_bytes(),
+                            centre: object.centre,
+                            heading: object.heading,
+                        })
+                        .collect();
+                    let (objects, placements) =
+                        if self.arguments.scenery_objects.is_some() || !extra.is_empty() {
+                            let path = self.arguments.scenery_objects.clone();
+                            let installed = self.arguments.fsx_root.clone().or_else(|| {
+                                esp_installs::discover()
+                                    .into_iter()
+                                    .next()
+                                    .map(|install| install.root)
+                            });
+                            let layers = if self.arguments.scenery_layers.is_empty() {
+                                path.into_iter()
+                                    .chain(self.arguments.scenery_library.iter().cloned())
+                                    .map(|path| vec![path])
+                                    .collect()
+                            } else {
+                                self.arguments.scenery_layers.clone()
+                            };
+                            scenery::objects_with_radius(
+                                &layers,
+                                self.arguments.scenery_textures.as_deref(),
+                                self.arguments.latitude,
+                                self.arguments.longitude,
+                                ground.as_ref(),
+                                reference_msl,
+                                installed.as_deref(),
+                                self.arguments.scenery_radius_km * 1000.0,
+                                &extra,
+                            )?
                         } else {
-                            self.arguments.scenery_layers.clone()
+                            (Vec::new(), esp_render::Placements::default())
                         };
-                        scenery::objects_with_radius(
-                            &layers,
-                            self.arguments.scenery_textures.as_deref(),
-                            self.arguments.latitude,
-                            self.arguments.longitude,
-                            ground.as_ref(),
-                            reference_msl,
-                            installed.as_deref(),
-                            self.arguments.scenery_radius_km * 1000.0,
-                        )?
-                    } else {
-                        (Vec::new(), esp_render::Placements::default())
-                    };
                     if let Some(flight) = &mut self.flight {
                         flight.set_origin_elevation(scene.elevation_m)?;
                         if let Some(ground) = ground {
@@ -468,6 +480,7 @@ impl App {
                             placements: &placements,
                             photos: &photos,
                             terrain: render_terrain.as_ref(),
+                            autogen: &autogen.autogen,
                         },
                         self.arguments.msaa,
                         self.arguments.cloud_divisor,
@@ -1071,6 +1084,7 @@ impl ApplicationHandler for App {
 }
 
 mod audio;
+mod autogen;
 mod effects;
 mod gamepad;
 mod installed_airport;

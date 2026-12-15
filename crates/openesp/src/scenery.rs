@@ -199,6 +199,18 @@ struct Placed {
     altitude_m: f64,
     flags: u16,
     orientation: [f64; 3],
+    /// Local (east, height, north) for autogen library objects,
+    /// which are placed against the terrain mesh directly.
+    local: Option<[f64; 3]>,
+}
+
+/// A library object placed by autogen annotation, in the local
+/// frame. Resolved against the same model libraries and global
+/// models as BGL placements.
+pub(crate) struct ExtraPlacement {
+    pub(crate) guid: [u8; 16],
+    pub(crate) centre: [f64; 3],
+    pub(crate) heading: f64,
 }
 
 /// Load placed library objects from scenery layers, lowest priority first.
@@ -225,6 +237,7 @@ pub fn objects(
         reference_msl,
         simulator_root,
         OBJECT_RADIUS_M,
+        &[],
     )?
     .0)
 }
@@ -241,6 +254,7 @@ pub(crate) fn objects_with_radius(
     reference_msl: Option<f64>,
     simulator_root: Option<&Path>,
     radius_m: f64,
+    extra: &[ExtraPlacement],
 ) -> Result<(Vec<esp_render::SceneryObject>, esp_render::Placements)> {
     let (objects, placements, report) = load_objects(
         layers,
@@ -251,6 +265,7 @@ pub(crate) fn objects_with_radius(
         reference_msl,
         simulator_root,
         radius_m,
+        extra,
     )?;
     if report.total() > 0 {
         eprintln!(
@@ -311,6 +326,7 @@ fn load_objects(
     reference_msl: Option<f64>,
     simulator_root: Option<&Path>,
     radius_m: f64,
+    extra: &[ExtraPlacement],
 ) -> Result<(
     Vec<esp_render::SceneryObject>,
     esp_render::Placements,
@@ -400,6 +416,7 @@ fn load_objects(
                                     altitude_m: object.placement.altitude_meters(),
                                     flags: object.placement.flags,
                                     orientation: object.placement.orientation_degrees(),
+                                    local: None,
                                 });
                             }
                             Definition::Windsock(sock) => other.push(OtherPlaced {
@@ -437,6 +454,22 @@ fn load_objects(
                 }
             }
         }
+    }
+    for object in extra {
+        let Ok((latitude, longitude)) = origin.position(object.centre[2], object.centre[0]) else {
+            continue;
+        };
+        placed.push(Placed {
+            layer: 0,
+            guid: object.guid,
+            scale: 1.0,
+            latitude,
+            longitude,
+            altitude_m: 0.0,
+            flags: 1,
+            orientation: [0.0, 0.0, object.heading.to_degrees()],
+            local: Some(object.centre),
+        });
     }
     let total = placed.len();
     placed.retain(|object| {
@@ -519,12 +552,19 @@ fn load_objects(
         let (north, east) = origin.local_position(object.latitude, object.longitude)?;
         let [pitch, bank, heading] = object.orientation.map(f64::to_radians);
         let local_ground = ground.map(|ground| ground.surface(north, east).elevation);
-        let height = placement_height(
-            object.flags,
-            object.altitude_m,
-            airport_elevation,
-            local_ground,
-        );
+        let (east, height, north) = match object.local {
+            Some([east, height, north]) => (east, height, north),
+            None => (
+                east,
+                placement_height(
+                    object.flags,
+                    object.altitude_m,
+                    airport_elevation,
+                    local_ground,
+                ),
+                north,
+            ),
+        };
         let transform =
             glam::Mat4::from_translation(glam::Vec3::new(east as f32, height as f32, north as f32))
                 * glam::Mat4::from_rotation_y(heading as f32)
@@ -991,6 +1031,7 @@ mod object_tests {
                 None,
                 None,
                 radius_m,
+                &[],
             )
             .unwrap()
             .0
@@ -1000,6 +1041,25 @@ mod object_tests {
         assert_eq!(load(10_000.0), 1);
         assert_eq!(load(OBJECT_RADIUS_M), 2);
         assert_eq!(load(400_000.0), 3);
+        // Autogen library objects resolve against the same library.
+        let extra = [ExtraPlacement {
+            guid,
+            centre: [500.0, 0.0, 500.0],
+            heading: 0.5,
+        }];
+        let (models, _) = objects_with_radius(
+            &[vec![low]],
+            None,
+            0.0,
+            0.0,
+            None,
+            None,
+            None,
+            10_000.0,
+            &extra,
+        )
+        .unwrap();
+        assert_eq!(models.len(), 2);
     }
 
     #[test]
@@ -1019,7 +1079,18 @@ mod object_tests {
         let low = root.path().join("low.bgl");
         write_bgl(&low, &[(0x25, 1, placements), (0x2b, 5, library(guid))]);
         let load = |layers: &[Vec<PathBuf>]| {
-            load_objects(layers, None, 0.0, 0.0, None, None, None, OBJECT_RADIUS_M).unwrap()
+            load_objects(
+                layers,
+                None,
+                0.0,
+                0.0,
+                None,
+                None,
+                None,
+                OBJECT_RADIUS_M,
+                &[],
+            )
+            .unwrap()
         };
         // The far windsock is culled; the near one and the beacon
         // render, the effect has no simulator root to resolve against
@@ -1103,6 +1174,7 @@ mod object_tests {
             None,
             None,
             OBJECT_RADIUS_M,
+            &[],
         )
         .unwrap();
         assert!(placements.windsocks.is_empty());
