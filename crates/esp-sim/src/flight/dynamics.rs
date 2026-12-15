@@ -377,10 +377,22 @@ impl Flight {
                     && !engines.is_piston()
                     && (ignition_mode == 2.0 && ignition_power || ignition_mode == 1.0 && starter);
                 any_ignition |= ignition;
+                let prop_lever = variables
+                    .read(&Reference::new(
+                        'A',
+                        &format!("GENERAL ENG PROPELLER LEVER POSITION:{index}"),
+                        Some("percent over 100"),
+                    ))
+                    .ok()
+                    .and_then(|value| value.number().ok())
+                    .filter(|value| value.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0);
                 self.commands.push(Command {
                     throttle,
                     fuel_valve,
                     mixture,
+                    prop_lever,
                     magnetos,
                     starter,
                     ignition,

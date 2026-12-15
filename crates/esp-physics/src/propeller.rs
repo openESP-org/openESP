@@ -22,6 +22,57 @@ pub struct PropellerParameters {
     pub beta: f64,
     pub low_speed_limit: f64,
     pub thrust_scalar: f64,
+    pub governor: Option<Governor>,
+}
+
+/// Constant-speed governor limits from [propeller]. RPM values are engine
+/// RPM, beta values are blade angle in degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Governor {
+    pub min_rpm: f64,
+    pub max_rpm: f64,
+    pub beta_min: f64,
+    pub beta_max: f64,
+    pub beta_feather: Option<f64>,
+}
+
+impl Governor {
+    pub fn selected_rpm(&self, lever: f64) -> f64 {
+        self.min_rpm + lever.clamp(0.0, 1.0) * (self.max_rpm - self.min_rpm)
+    }
+
+    /// Blade angle rate in degrees per second. Overspeed coarsens the
+    /// blades to load the engine, underspeed fines them off, both bounded
+    /// by the pitch-change mechanism rate. A lever at the bottom of its
+    /// travel feathers when the installation allows it.
+    pub fn beta_rate(&self, engine_rpm: f64, lever: f64, beta: f64) -> f64 {
+        if lever <= 0.02
+            && let Some(feather) = self.beta_feather
+        {
+            return (feather - beta).clamp(-10.0, 10.0);
+        }
+        let selected = self.selected_rpm(lever);
+        if selected <= 0.0 {
+            return 0.0;
+        }
+        let rate = ((engine_rpm - selected) / selected * 60.0).clamp(-15.0, 15.0);
+        if (beta <= self.beta_min && rate < 0.0) || (beta >= self.beta_max && rate > 0.0) {
+            0.0
+        } else {
+            rate
+        }
+    }
+
+    pub fn clamp_beta(&self, beta: f64, lever: f64) -> f64 {
+        let maximum = if lever <= 0.02 {
+            self.beta_feather
+                .unwrap_or(self.beta_max)
+                .max(self.beta_max)
+        } else {
+            self.beta_max
+        };
+        beta.clamp(self.beta_min, maximum)
+    }
 }
 pub struct Propeller {
     efficiency: Grid,
@@ -32,6 +83,7 @@ pub struct Propeller {
     beta: f64,
     low_speed_limit: f64,
     thrust_scalar: f64,
+    governor: Option<Governor>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -56,6 +108,7 @@ impl Propeller {
             beta,
             low_speed_limit,
             thrust_scalar,
+            governor,
         } = parameters;
         ensure!(
             diameter > 0.0
@@ -65,6 +118,17 @@ impl Propeller {
                 && thrust_scalar >= 0.0,
             "invalid propeller dimensions, inertia or tuning"
         );
+        if let Some(governor) = governor {
+            ensure!(
+                governor.min_rpm > 0.0
+                    && governor.max_rpm >= governor.min_rpm
+                    && governor.beta_max >= governor.beta_min
+                    && governor
+                        .beta_feather
+                        .is_none_or(|feather| feather >= governor.beta_max),
+                "invalid propeller governor limits"
+            );
+        }
         Ok(Self {
             efficiency,
             power,
@@ -74,6 +138,7 @@ impl Propeller {
             beta,
             low_speed_limit,
             thrust_scalar,
+            governor,
         })
     }
     pub fn radius(&self) -> f64 {
@@ -92,7 +157,26 @@ impl Propeller {
         self.reduction
     }
 
+    pub fn governor(&self) -> Option<Governor> {
+        self.governor
+    }
+
+    pub fn initial_beta(&self) -> f64 {
+        self.governor
+            .map_or(self.beta, |governor| governor.beta_min)
+    }
+
     pub fn sample(&self, air: &Atmosphere, engine_rpm: f64, axial_speed: f64) -> Result<Output> {
+        self.sample_beta(air, engine_rpm, axial_speed, self.beta)
+    }
+
+    pub fn sample_beta(
+        &self,
+        air: &Atmosphere,
+        engine_rpm: f64,
+        axial_speed: f64,
+        beta: f64,
+    ) -> Result<Output> {
         ensure!(
             engine_rpm.is_finite()
                 && engine_rpm >= 0.0
@@ -110,12 +194,12 @@ impl Propeller {
         let rpm = engine_rpm / self.reduction;
         let turns = rpm / 60.0;
         let advance_ratio = axial_speed / (turns * self.diameter);
-        let efficiency = self.efficiency.sample(self.beta, advance_ratio);
+        let efficiency = self.efficiency.sample(beta, advance_ratio);
         ensure!(
             (0.0..=1.0).contains(&efficiency),
             "unsupported propeller efficiency outside physical range"
         );
-        let cp = self.power.sample(self.beta, advance_ratio);
+        let cp = self.power.sample(beta, advance_ratio);
         let absorbed_power = cp * air.density * turns.powi(3) * self.diameter.powi(5);
         let absorbed_torque = absorbed_power / (TAU * turns * self.reduction);
         let high = if axial_speed > 0.0 {
@@ -137,9 +221,7 @@ impl Propeller {
             for _ in 0..40 {
                 let induced = (lo + hi) * 0.5;
                 let flow = axial_speed + induced;
-                let eta = self
-                    .efficiency
-                    .sample(self.beta, flow / (turns * self.diameter));
+                let eta = self.efficiency.sample(beta, flow / (turns * self.diameter));
                 ensure!(
                     (0.0..=1.0).contains(&eta),
                     "unsupported low-speed propeller efficiency"
@@ -209,6 +291,7 @@ mod tests {
             beta: 20.0,
             low_speed_limit: 24.0,
             thrust_scalar: 1.0,
+            governor: None,
         }
     }
 

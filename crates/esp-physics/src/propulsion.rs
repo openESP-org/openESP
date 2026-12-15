@@ -19,6 +19,7 @@ pub struct Command {
     pub throttle: f64,
     pub fuel_valve: bool,
     pub mixture: f64,
+    pub prop_lever: f64,
     pub magnetos: [bool; 2],
     pub starter: bool,
     pub ignition: bool,
@@ -91,6 +92,7 @@ impl Propulsion {
                     throttle: c.throttle,
                     fuel_valve: c.fuel_valve,
                     mixture: c.mixture,
+                    prop_lever: c.prop_lever,
                     magnetos: c.magnetos,
                     starter: c.starter,
                 }));
