@@ -90,7 +90,7 @@ pub struct Renderer {
     multisampled_color: Option<wgpu::TextureView>,
     sample_count: u32,
     pipelines: Vec<wgpu::RenderPipeline>,
-    sky: wgpu::RenderPipeline,
+    sky: sky::Sky,
     camera_buffer: wgpu::Buffer,
     camera_bind: wgpu::BindGroup,
     exterior: Vec<Draw>,
@@ -274,6 +274,7 @@ impl Renderer {
         aircraft: &Aircraft,
         scene: Scene<'_>,
         requested_samples: u32,
+        cloud_divisor: u32,
     ) -> Result<Self> {
         let Scene {
             runways,
@@ -459,7 +460,23 @@ impl Renderer {
         };
         let mut pipelines = vec![pipeline(ground_key)?];
         let mut pipeline_indices = HashMap::from([(ground_key, 0)]);
-        let sky = sky::pipeline(&device, &camera_layout, config.format, sample_count);
+        let sky = sky::Sky::new(
+            &device,
+            &camera_layout,
+            config.format,
+            sample_count,
+            cloud_divisor,
+            config.width,
+            config.height,
+        );
+        eprintln!(
+            "clouds: {}",
+            match cloud_divisor {
+                1 => "full resolution",
+                4 => "quarter resolution",
+                _ => "half resolution",
+            }
+        );
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera"),
             contents: bytemuck::bytes_of(&sky::CameraUniform {
@@ -1046,6 +1063,7 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
         self.depth = depth_target(&self.device, &self.config, self.sample_count);
         self.multisampled_color = color_target(&self.device, &self.config, self.sample_count);
+        self.sky.resize(&self.device, width, height);
     }
 
     pub fn update_panel(&self, name: &str, width: u32, height: u32, pixels: &[u8]) -> Result<()> {
@@ -1197,6 +1215,13 @@ impl Renderer {
         });
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let has_clouds = weather
+            .clouds
+            .iter()
+            .flatten()
+            .any(|layer| layer.coverage > 0.0);
+        self.sky
+            .march_clouds(&mut encoder, &self.camera_bind, has_clouds);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("aircraft scene"),
@@ -1227,8 +1252,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.camera_bind, &[]);
-            pass.set_pipeline(&self.sky);
-            pass.draw(0..3, 0..1);
+            self.sky.draw(&mut pass, has_clouds);
             let draw_one = |pass: &mut wgpu::RenderPass<'_>, draw: &Draw| {
                 pass.set_pipeline(&self.pipelines[draw.pipeline]);
                 pass.set_bind_group(1, &draw.bind, &[]);

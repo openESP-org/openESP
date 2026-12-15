@@ -420,6 +420,7 @@ impl App {
                             terrain: render_terrain.as_ref(),
                         },
                         self.arguments.msaa,
+                        self.arguments.cloud_divisor,
                     ))?;
                     if let Some(effects) = &effects
                         && let Err(error) = renderer.set_light_effects(effects)
@@ -1337,6 +1338,34 @@ mod tests {
                 .unwrap()
                 .msaa,
             4
+        );
+        assert_eq!(
+            Arguments::try_parse_from(["openesp", "--aircraft", "test"])
+                .unwrap()
+                .cloud_divisor,
+            2
+        );
+        assert_eq!(
+            Arguments::try_parse_from([
+                "openesp",
+                "--aircraft",
+                "test",
+                "--cloud-resolution",
+                "full"
+            ])
+            .unwrap()
+            .cloud_divisor,
+            1
+        );
+        assert!(
+            Arguments::try_parse_from([
+                "openesp",
+                "--aircraft",
+                "test",
+                "--cloud-resolution",
+                "eighth"
+            ])
+            .is_err()
         );
     }
 
