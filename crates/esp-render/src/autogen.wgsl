@@ -12,6 +12,10 @@ struct Camera {
     rain: vec4<f32>,
     ground: vec4<f32>,
     spotlights: array<mat4x4<f32>, 8>,
+    photo: vec4<f32>,
+    photo2: vec4<f32>,
+    interact: vec4<f32>,
+    interact2: vec4<f32>,
 }
 struct AutogenUniform {
     // Camera position in the local frame, unused w.
@@ -41,10 +45,7 @@ fn shade(colour: vec3<f32>, normal: vec3<f32>, distance: f32, ray: vec3<f32>) ->
         let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
         lit += colour * vec3(0.55, 0.65, 0.85) * camera.moon.w * night * 0.35;
     }
-    if camera.lighting.y > 0.0 {
-        let fog = 1.0 - exp(-3.912 * distance / max(camera.lighting.y, 1.0));
-        lit = mix(lit, haze_colour(ray), fog);
-    }
+    lit = height_fog(lit, ray * distance);
     return lit;
 }
 
@@ -105,12 +106,12 @@ struct BuildingOutput {
             colour = mix(vec3(0.10, 0.13, 0.16),
                 vec3(1.0, 0.72, 0.38) * step(0.45, lit), night);
             if night > 0.5 && lit > 0.45 {
-                return vec4(precipitation(colour, input.position.xy), 1.0);
+                return vec4(photo_grade(precipitation(colour, input.position.xy)), 1.0);
             }
         }
     }
     let lit = shade(colour, normal, input.distance, input.ray);
-    return vec4(precipitation(lit, input.position.xy), 1.0);
+    return vec4(photo_grade(precipitation(lit, input.position.xy)), 1.0);
 }
 
 struct TreeOutput {
@@ -158,5 +159,5 @@ struct TreeOutput {
         colour = input.colour * (0.7 + 0.6 * input.uv.y) * (0.75 + 0.5 * noise) * 1.6;
     }
     let lit = shade(colour, vec3(0.0, 1.0, 0.0), input.distance, input.ray);
-    return vec4(precipitation(lit, input.position.xy), fade);
+    return vec4(photo_grade(precipitation(lit, input.position.xy)), fade);
 }
