@@ -70,7 +70,7 @@ struct App {
     keys: HashSet<KeyCode>,
     keyboard_axes: [f64; 3],
     gamepad: gamepad::Gamepad,
-    braking: bool,
+    braking: [bool; 2],
     mouse_look: bool,
     cursor: Option<(f64, f64)>,
     pressed_panel: Option<(String, Vec<usize>, [f64; 2])>,
@@ -391,6 +391,7 @@ impl App {
                     }
                     let window = self.window.as_ref().context("window is absent")?;
                     window.set_title(&format!("openESP - {}", aircraft.title));
+                    self.gamepad.set_aircraft(&aircraft.title);
                     let scene = if let Some(airport) = &self.arguments.scenery_airport {
                         scenery::airport_scene(
                             airport,
@@ -641,14 +642,30 @@ impl App {
         }
         let pad = self.gamepad.poll();
         for (name, value) in pad.events {
-            self.variables.dispatch_event(name, Value::Number(value))?;
+            // An axis for a system this aircraft does not have
+            // (mixture on a jet, reversers on a piston) is not
+            // fatal; report it once and keep flying.
+            if let Err(error) = self.variables.dispatch_event(name, Value::Number(value))
+                && self
+                    .reported_diagnostics
+                    .insert(format!("controls event {name}"))
+            {
+                eprintln!("controls: {name} unavailable on this aircraft: {error}");
+            }
         }
-        let braking = pad.brakes || self.keys.contains(&KeyCode::KeyB);
+        let keyboard_brake = self.keys.contains(&KeyCode::KeyB);
+        let braking = [
+            pad.left_brake || keyboard_brake,
+            pad.right_brake || keyboard_brake,
+        ];
         if braking != self.braking {
             self.braking = braking;
-            for name in ["BRAKE LEFT POSITION", "BRAKE RIGHT POSITION"] {
+            for (name, held) in [
+                ("BRAKE LEFT POSITION", braking[0]),
+                ("BRAKE RIGHT POSITION", braking[1]),
+            ] {
                 self.variables
-                    .set_number(name, "percent over 100", f64::from(braking));
+                    .set_number(name, "percent over 100", f64::from(held));
             }
         }
         self.variables.set_number(
@@ -1180,6 +1197,7 @@ impl ApplicationHandler for App {
 
 mod audio;
 mod autogen;
+mod controls;
 mod effects;
 mod gamepad;
 mod installed_airport;
@@ -1546,6 +1564,10 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
     } else {
         None
     };
+    let controls_path = arguments
+        .controls
+        .clone()
+        .or_else(gamepad::default_config_path);
     Ok(App {
         arguments,
         loaded,
@@ -1576,8 +1598,8 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         camera: Camera::looking_at(DVec3::ZERO, DVec3::Z),
         keys: HashSet::new(),
         keyboard_axes: [0.0; 3],
-        gamepad: gamepad::Gamepad::new(),
-        braking: false,
+        gamepad: gamepad::Gamepad::new(controls_path),
+        braking: [false; 2],
         mouse_look: false,
         cursor: None,
         pressed_panel: None,
@@ -2007,8 +2029,8 @@ mod tests {
             camera: Camera::looking_at(DVec3::ZERO, DVec3::Z),
             keys: HashSet::new(),
             keyboard_axes: [0.0; 3],
-            gamepad: gamepad::Gamepad::new(),
-            braking: false,
+            gamepad: gamepad::Gamepad::new(None),
+            braking: [false; 2],
             mouse_look: true,
             cursor: None,
             pressed_panel: Some(("$TEST".into(), areas, [0.5, 0.5])),

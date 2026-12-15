@@ -233,6 +233,11 @@ pub(crate) struct Arguments {
     pub(crate) variables: Vec<Variable>,
     #[arg(long = "event", value_parser = parse_event, help = "Send a startup simulator event: NAME or NAME=VALUE")]
     pub(crate) events: Vec<StartupEvent>,
+    #[arg(
+        long,
+        help = "Joystick, yoke, pedal and throttle profile file; defaults to controls.cfg in the per-user config folder, see CONTROLS.md"
+    )]
+    pub(crate) controls: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -342,6 +347,20 @@ fn parse_variable(text: &str) -> Result<Variable, String> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn controls_path_is_optional() {
+        let args = Arguments::parse_from(["openesp", "--aircraft", "test"]);
+        assert_eq!(args.controls, None);
+        let args = Arguments::parse_from([
+            "openesp",
+            "--aircraft",
+            "test",
+            "--controls",
+            "my-controls.cfg",
+        ]);
+        assert_eq!(args.controls, Some(PathBuf::from("my-controls.cfg")));
+    }
 
     #[test]
     fn scenery_radius_defaults_to_50_km_and_is_validated() {
