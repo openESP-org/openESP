@@ -44,7 +44,7 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
     var result = lit;
     for (var i = 0; i < 3; i += 1) {
         let index = select(2 - i, i, ray.y < 0.0);
-        let cloud = cloud_layer(ray, sun, camera.clouds[index], min(distance, 40000.0));
+        let cloud = cloud_layer(ray, sun, camera.clouds[index], index, min(distance, 40000.0));
         result = result * (1.0 - cloud.a) + cloud.rgb;
     }
     return result;

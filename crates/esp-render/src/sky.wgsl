@@ -76,7 +76,7 @@ struct Output {
     var color = vec3(1.0) - exp(-radiance - vec3(sun_disc * 6.0));
     for (var i = 0; i < 3; i += 1) {
         let index = select(2 - i, i, ray.y < 0.0);
-        let cloud = cloud_layer(ray, sun, camera.clouds[index], 40000.0);
+        let cloud = cloud_layer(ray, sun, camera.clouds[index], index, 40000.0);
         color = color * (1.0 - cloud.a) + cloud.rgb;
     }
     if camera.lighting.y > 0.0 {
