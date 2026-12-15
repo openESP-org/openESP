@@ -9,6 +9,9 @@ pub struct Variables {
     electrical: Option<crate::electrical::Electrical>,
     throttle_lower_limit: f64,
     control_surfaces: Option<[f64; 4]>,
+    /// Helicopter: the unindexed throttle axis and keys drive the
+    /// collective, as in FSX, instead of the engine throttle lever.
+    collective: bool,
     aileron_step: f64,
     air_data_pressures: Option<[f64; 2]>,
 }
@@ -23,6 +26,7 @@ impl Default for Variables {
             electrical: None,
             throttle_lower_limit: 0.0,
             control_surfaces: None,
+            collective: false,
             aileron_step: 0.0,
             air_data_pressures: None,
         };
@@ -294,6 +298,16 @@ impl Variables {
         self.throttle_lower_limit = lower;
         self.set_number("THROTTLE LOWER LIMIT", "percent", lower * 100.0);
         Ok(())
+    }
+
+    /// Helicopter controls: collective lever, rotor brake handle and
+    /// the governor and clutch switches gauges read and toggle.
+    pub fn configure_collective(&mut self, running: bool) {
+        self.collective = true;
+        self.set_number("COLLECTIVE POSITION", "percent", 0.0);
+        self.set_number("ROTOR BRAKE HANDLE POS", "percent over 100", 0.0);
+        self.set_number("ROTOR GOV SWITCH POS", "bool", f64::from(running));
+        self.set_number("ROTOR CLUTCH SWITCH POS", "bool", f64::from(running));
     }
 
     pub fn configure_fuel_selectors(&mut self, count: u32) {

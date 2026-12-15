@@ -20,7 +20,10 @@ use glam::{DMat3, DQuat, DVec3, EulerRot, Quat};
 mod content;
 
 pub struct Flight {
-    model: Aerodynamics,
+    /// Fixed-wing aerodynamics; absent on a helicopter, whose rotor
+    /// model carries fuselage drag instead.
+    model: Option<Aerodynamics>,
+    helicopter: Option<helicopter::Rotor>,
     loading: Loading,
     weights: WeightBalance,
     payload: bool,
@@ -104,15 +107,20 @@ impl Flight {
         fuel_fraction: f64,
         payload: bool,
     ) -> Result<Self> {
+        let helicopter = matches!(
+            data.configuration
+                .number("GeneralEngineData", "engine_type")?,
+            Some(3.0)
+        );
         ensure!(
             knots.is_finite()
                 && knots >= 0.0
                 && height.is_finite()
                 && height >= 0.0
-                && (height == 0.0 || knots > 0.0),
+                // A helicopter can start in a hover.
+                && (height == 0.0 || knots > 0.0 || helicopter),
             "invalid flight starting state"
         );
-        let model = crate::loading::aerodynamic_model(data)?;
         let aileron_up_limit = data
             .configuration
             .number("airplane_geometry", "aileron_up_limit")?
@@ -179,6 +187,11 @@ impl Flight {
             "invalid fuel selector count"
         );
         let loading = weights.load(fuel_fraction, payload)?;
+        let (model, helicopter) = if helicopter {
+            (None, Some(helicopter::Rotor::new(data, loading.cg)?))
+        } else {
+            (Some(crate::loading::aerodynamic_model(data)?), None)
+        };
         let pitot_heat_effectiveness = data
             .configuration
             .number("pitot_static", "pitot_heat")?
@@ -220,6 +233,7 @@ impl Flight {
             .on_ground;
         Ok(Self {
             model,
+            helicopter,
             loading,
             weights,
             payload,
@@ -287,6 +301,10 @@ impl Flight {
         }
     }
 
+    pub fn is_helicopter(&self) -> bool {
+        self.helicopter.is_some()
+    }
+
     pub fn configure_controls(&self, variables: &mut Variables) -> Result<()> {
         Autopilot::configure(variables, self.msl_altitude(&self.current))?;
         variables.configure_aileron_travel(self.aileron_up_limit)
@@ -305,6 +323,7 @@ impl Flight {
 
 mod dynamics;
 mod engines;
+mod helicopter;
 mod instruments;
 mod loading;
 mod pose;

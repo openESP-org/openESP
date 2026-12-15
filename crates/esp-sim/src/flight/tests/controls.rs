@@ -79,6 +79,8 @@ fn spoilerons_follow_aileron_direction_and_add_roll_moment() {
         let flow = DVec3::X * 80.0;
         let clean = flight
             .model
+            .as_ref()
+            .unwrap()
             .forces(
                 flow,
                 DVec3::ZERO,
@@ -91,6 +93,8 @@ fn spoilerons_follow_aileron_direction_and_add_roll_moment() {
         base.spoiler_difference = left - right;
         let asymmetric = flight
             .model
+            .as_ref()
+            .unwrap()
             .forces(
                 flow,
                 DVec3::ZERO,
