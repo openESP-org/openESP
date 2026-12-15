@@ -159,11 +159,29 @@ struct Batch {
     instance_count: u32,
 }
 
+impl Batch {
+    fn set_instances(&mut self, device: &Device, label: &str, instances: &[AutogenInstance]) {
+        // Keep a one instance buffer when empty; the count is
+        // what the draw uses, and zero sized buffers are invalid.
+        let raw: Vec<InstanceRaw> = if instances.is_empty() {
+            vec![bytemuck::Zeroable::zeroed()]
+        } else {
+            instances.iter().map(InstanceRaw::from).collect()
+        };
+        self.instances = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(&raw),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.instance_count = instances.len() as u32;
+    }
+}
+
 pub(super) struct AutogenDraw {
     uniform: wgpu::Buffer,
     bind: wgpu::BindGroup,
-    buildings: Option<Batch>,
-    trees: Option<Batch>,
+    buildings: Batch,
+    trees: Batch,
 }
 
 impl AutogenDraw {
@@ -225,10 +243,7 @@ impl AutogenDraw {
                           indices: &[u32],
                           instances: &[AutogenInstance],
                           blended: bool|
-         -> Option<Batch> {
-            if instances.is_empty() {
-                return None;
-            }
+         -> Batch {
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -266,8 +281,7 @@ impl AutogenDraw {
                 multiview_mask: None,
                 cache: None,
             });
-            let raw: Vec<InstanceRaw> = instances.iter().map(InstanceRaw::from).collect();
-            Some(Batch {
+            let mut batch = Batch {
                 pipeline,
                 vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(label),
@@ -280,13 +294,16 @@ impl AutogenDraw {
                     usage: wgpu::BufferUsages::INDEX,
                 }),
                 index_count: indices.len() as u32,
-                instances: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                instances: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
-                    contents: bytemuck::cast_slice(&raw),
+                    size: std::mem::size_of::<InstanceRaw>() as u64,
                     usage: wgpu::BufferUsages::VERTEX,
+                    mapped_at_creation: false,
                 }),
-                instance_count: instances.len() as u32,
-            })
+                instance_count: 0,
+            };
+            batch.set_instances(device, label, instances);
+            batch
         };
         let (box_vertices, box_indices) = box_geometry();
         let buildings = make_batch(
@@ -326,8 +343,18 @@ impl AutogenDraw {
         }
     }
 
+    /// Replace both instance buffers, for streamed tiles. The
+    /// pipelines and geometry are reused; only the per instance
+    /// data is re-uploaded.
+    pub(super) fn replace(&mut self, device: &Device, autogen: &Autogen) {
+        self.buildings
+            .set_instances(device, "autogen buildings", &autogen.buildings);
+        self.trees
+            .set_instances(device, "autogen trees", &autogen.trees);
+    }
+
     pub(super) fn draw(&self, queue: &Queue, pass: &mut wgpu::RenderPass<'_>, camera: glam::DVec3) {
-        if self.buildings.is_none() && self.trees.is_none() {
+        if self.buildings.instance_count == 0 && self.trees.instance_count == 0 {
             return;
         }
         queue.write_buffer(
@@ -336,7 +363,10 @@ impl AutogenDraw {
             bytemuck::bytes_of(&[camera.x as f32, camera.y as f32, camera.z as f32, 0.0]),
         );
         pass.set_bind_group(1, &self.bind, &[]);
-        for batch in [&self.buildings, &self.trees].into_iter().flatten() {
+        for batch in [&self.buildings, &self.trees]
+            .into_iter()
+            .filter(|batch| batch.instance_count > 0)
+        {
             pass.set_pipeline(&batch.pipeline);
             pass.set_vertex_buffer(0, batch.vertices.slice(..));
             pass.set_vertex_buffer(1, batch.instances.slice(..));
@@ -496,14 +526,7 @@ mod tests {
                 });
             }
         }
-        let render = |autogen: &Autogen| -> Vec<u8> {
-            let draw = AutogenDraw::new(
-                &device,
-                &camera_layout,
-                wgpu::TextureFormat::Rgba8UnormSrgb,
-                1,
-                autogen,
-            );
+        let render_draw = |draw: &AutogenDraw| -> Vec<u8> {
             let mut encoder = device.create_command_encoder(&Default::default());
             {
                 let view = target.create_view(&Default::default());
@@ -564,6 +587,15 @@ mod tests {
             output.unmap();
             image
         };
+        let render = |autogen: &Autogen| -> Vec<u8> {
+            render_draw(&AutogenDraw::new(
+                &device,
+                &camera_layout,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                1,
+                autogen,
+            ))
+        };
         let empty = render(&Autogen::default());
         let clear = [empty[0], empty[1], empty[2]];
         let covered = |image: &[u8]| {
@@ -614,5 +646,22 @@ mod tests {
             green_pixels > 300,
             "autogen trees not green: {green_pixels}"
         );
+        // Streaming replaces instances on a live draw: empty to
+        // full to empty must track the fresh-draw pixel counts.
+        let mut draw = AutogenDraw::new(
+            &device,
+            &camera_layout,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            1,
+            &Autogen::default(),
+        );
+        assert_eq!(covered(&render_draw(&draw)), 0);
+        draw.replace(&device, &autogen);
+        let streamed = covered(&render_draw(&draw));
+        draw.replace(&device, &Autogen::default());
+        let cleared = covered(&render_draw(&draw));
+        eprintln!("autogen offscreen replace: streamed {streamed}, cleared {cleared}");
+        assert_eq!(streamed, covered_pixels);
+        assert_eq!(cleared, 0);
     }
 }
