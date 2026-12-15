@@ -38,9 +38,51 @@ pub fn check(report: &mut Report, root: &Path, fsx_root: Option<&Path>) {
         );
         return;
     }
+    check_helicopter(report, &config_path);
     let mut cache = PathCache::default();
     for variant in &variants {
         check_variant(report, root, fsx_root, variant, &mut cache);
+    }
+}
+
+/// A helicopter (engine_type 3) flies on the rotor model; name the
+/// authored rotor geometry, or warn when the sections the flight
+/// model needs are absent.
+fn check_helicopter(report: &mut Report, config_path: &Path) {
+    let Ok(bytes) = std::fs::read(config_path) else {
+        return;
+    };
+    let Ok(config) = cfg::Config::from_bytes(&bytes, encoding_rs::WINDOWS_1252) else {
+        return;
+    };
+    if config
+        .number("GeneralEngineData", "engine_type")
+        .ok()
+        .flatten()
+        != Some(3.0)
+    {
+        return;
+    }
+    report.record(Feature::Helicopter);
+    match cfg::helicopter::MainRotor::from_config(&config) {
+        Ok(main) => match (main.radius_feet, main.rated_rpm) {
+            (Some(radius), Some(rpm)) => report.line(
+                "  ",
+                &format!(
+                    "helicopter: engine_type 3, main rotor radius {radius} ft at {rpm} rpm; \
+                     collective, cyclic and pedals fly, see the matrix warning for limits"
+                ),
+            ),
+            _ => report.warning(
+                "  ",
+                "helicopter: engine_type 3 but [mainrotor] radius or ratedrpm is missing; \
+                 the flight model will refuse this aircraft",
+            ),
+        },
+        Err(error) => report.warning(
+            "  ",
+            &format!("helicopter: [mainrotor] does not parse: {error}"),
+        ),
     }
 }
 
