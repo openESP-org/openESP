@@ -47,6 +47,9 @@ struct App {
     variables: Variables,
     simconnect: Option<esp_simconnect::Hub>,
     simconnect_facilities: Vec<esp_simconnect::Facility>,
+    simconnect_camera: esp_simconnect::CameraOffset,
+    simconnect_facilities_scan: Option<mpsc::Receiver<Vec<esp_simconnect::Facility>>>,
+    simconnect_facilities_centre: Option<(f64, f64)>,
     live_weather: Option<mpsc::Receiver<anyhow::Result<Vec<esp_weather::StationObservation>>>>,
     weather_position: Option<Arc<std::sync::Mutex<(f64, f64)>>>,
     weather_stations: Vec<esp_weather::StationObservation>,
@@ -108,6 +111,34 @@ impl App {
             };
             self.camera.frame = rotation;
         }
+    }
+
+    /// Apply the change in a SimConnect CameraSetRelative6DOF
+    /// offset since the last frame, in aircraft axes. The offset
+    /// is absolute from the eyepoint, so only the difference
+    /// moves the camera; a disconnect returns it to zero.
+    fn apply_simconnect_camera(&mut self, offset: esp_simconnect::CameraOffset) {
+        let applied = self.simconnect_camera;
+        if offset == applied {
+            return;
+        }
+        let Some(renderer) = &self.renderer else {
+            return;
+        };
+        let rotation = glam::Quat::from_mat4(&renderer.aircraft_rotation);
+        let delta = Vec3::from_array(offset.delta_m) - Vec3::from_array(applied.delta_m);
+        self.camera.position += (rotation * delta).as_dvec3();
+        self.camera.yaw += (offset.heading_deg - applied.heading_deg).to_radians();
+        self.camera.pitch = (self.camera.pitch
+            - (offset.pitch_deg - applied.pitch_deg).to_radians())
+        .clamp(-1.55, 1.55);
+        let bank = (offset.bank_deg - applied.bank_deg).to_radians();
+        if bank != 0.0 {
+            let forward = self.camera.forward();
+            self.camera.frame =
+                (glam::Quat::from_axis_angle(forward, -bank) * self.camera.frame).normalize();
+        }
+        self.simconnect_camera = offset;
     }
 
     fn update_flight_pose(&mut self, alpha: f64) -> Result<()> {
@@ -714,6 +745,45 @@ impl App {
                 }
             }
         }
+        if let Some(scan) = &self.simconnect_facilities_scan
+            && let Ok(mut facilities) = scan.try_recv()
+        {
+            // Keep the loaded airport even if the scan missed it.
+            for facility in &self.simconnect_facilities {
+                if !facilities
+                    .iter()
+                    .any(|found| found.ident.eq_ignore_ascii_case(&facility.ident))
+                {
+                    facilities.insert(0, facility.clone());
+                }
+            }
+            eprintln!("simconnect: {} airports in facilities list", facilities.len());
+            self.simconnect_facilities = facilities;
+            self.simconnect_facilities_scan = None;
+        }
+        if self.simconnect.is_some() && self.simconnect_facilities_scan.is_none() {
+            let read = |variables: &mut Variables, name: &str| {
+                variables
+                    .read(&Reference::new('A', name, Some("degrees")))
+                    .ok()
+                    .and_then(|value| value.number().ok())
+            };
+            if let (Some((centre_lat, centre_lon)), Some(latitude), Some(longitude)) = (
+                self.simconnect_facilities_centre,
+                read(&mut self.variables, "PLANE LATITUDE"),
+                read(&mut self.variables, "PLANE LONGITUDE"),
+            ) {
+                let north = (latitude - centre_lat) * 110.57;
+                let east = (longitude - centre_lon)
+                    * 111.32
+                    * centre_lat.to_radians().cos().abs().max(0.01);
+                if north.hypot(east) > 100.0 {
+                    self.simconnect_facilities_centre = Some((latitude, longitude));
+                    self.simconnect_facilities_scan =
+                        Some(spawn_facilities_scan(&self.arguments, (latitude, longitude)));
+                }
+            }
+        }
         if let Some(hub) = &mut self.simconnect {
             let simulation_seconds = self
                 .variables
@@ -754,6 +824,7 @@ impl App {
                     weather_stations: &stations,
                 },
             );
+            self.apply_simconnect_camera(hub.camera_offset().unwrap_or_default());
         }
         if let Some(renderer) = &mut self.renderer {
             if let Some(state) = &self.exterior_state {
@@ -1082,6 +1153,35 @@ mod scenery_folder;
 mod spawn;
 mod terrain;
 
+/// Scan stock and scenery-layer BGLs for airports within 200 km
+/// of a centre on a background thread, for SimConnect facilities
+/// lists. The loaded airport list stays in place until it lands.
+fn spawn_facilities_scan(
+    arguments: &Arguments,
+    centre: (f64, f64),
+) -> mpsc::Receiver<Vec<esp_simconnect::Facility>> {
+    let root = arguments
+        .fsx_root
+        .clone()
+        .or_else(|| esp_installs::discover().into_iter().next().map(|install| install.root));
+    let extra: Vec<std::path::PathBuf> = arguments.scenery_layers.iter().flatten().cloned().collect();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let facilities = esp_nav::airports::near(root.as_deref(), &extra, centre.0, centre.1, 200.0)
+            .into_iter()
+            .map(|airport| esp_simconnect::Facility {
+                ident: airport.ident,
+                region: String::new(),
+                latitude: airport.latitude,
+                longitude: airport.longitude,
+                altitude_m: airport.elevation_m,
+            })
+            .collect();
+        let _ = sender.send(facilities);
+    });
+    receiver
+}
+
 fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result<App> {
     scenery_folder::configure(&mut arguments)?;
     scenery_discovery::configure(&mut arguments)?;
@@ -1363,6 +1463,17 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
             altitude_m: airport.elevation_m,
         })
         .collect();
+    let (simconnect_facilities_scan, simconnect_facilities_centre) =
+        if arguments.simconnect_port.is_some() || arguments.simconnect_pipe.is_some() {
+            let centre = arguments
+                .scenery_airport
+                .as_ref()
+                .map(|airport| (airport.latitude, airport.longitude))
+                .unwrap_or((arguments.latitude, arguments.longitude));
+            (Some(spawn_facilities_scan(&arguments, centre)), Some(centre))
+        } else {
+            (None, None)
+        };
     let simconnect = if arguments.simconnect_port.is_some() || arguments.simconnect_pipe.is_some() {
         let hub = esp_simconnect::Hub::new();
         if let Some(port) = arguments.simconnect_port {
@@ -1394,6 +1505,9 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         variables,
         simconnect,
         simconnect_facilities,
+        simconnect_camera: esp_simconnect::CameraOffset::default(),
+        simconnect_facilities_scan,
+        simconnect_facilities_centre,
         live_weather,
         weather_position,
         weather_stations: Vec::new(),
@@ -1822,6 +1936,9 @@ mod tests {
             variables,
             simconnect: None,
             simconnect_facilities: Vec::new(),
+            simconnect_camera: esp_simconnect::CameraOffset::default(),
+            simconnect_facilities_scan: None,
+            simconnect_facilities_centre: None,
             live_weather: None,
             weather_position: None,
             weather_stations: Vec::new(),
