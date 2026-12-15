@@ -29,6 +29,10 @@ fn coefficients(air: &mut Vec<u8>, id: u32, values: &[f64]) {
 /// Synthetic aircraft with a lift curve that stalls at 16 degrees.
 /// Wing area is in square feet as authored in aircraft.cfg.
 fn aircraft(wing_area_ft2: f64, span_ft: f64) -> Aerodynamics {
+    aircraft_with_pitch(wing_area_ft2, span_ft, [0.0; 13])
+}
+
+fn aircraft_with_pitch(wing_area_ft2: f64, span_ft: f64, pitch: [f64; 13]) -> Aerodynamics {
     let config = Config::parse(&format!(
         "[weight_and_balance]\nreference_datum_position=0,0,0\n\
          [airplane_geometry]\nwing_area={wing_area_ft2}\nwing_span={span_ft}\n\
@@ -53,7 +57,7 @@ fn aircraft(wing_area_ft2: f64, span_ft: f64) -> Aerodynamics {
     curve(&mut air, 0x473, &[(-0.2, 0.16), (0.0, 0.0), (0.6, -0.48)]);
     coefficients(&mut air, 0x1539, &[0.0; 6]);
     coefficients(&mut air, 0x1540, &[0.03, 0.0, 0.0, 0.0]);
-    coefficients(&mut air, 0x1541, &[0.0; 13]);
+    coefficients(&mut air, 0x1541, &pitch);
     coefficients(&mut air, 0x1542, &[0.0; 4]);
     coefficients(&mut air, 0x1543, &[0.0; 6]);
     coefficients(&mut air, 0x1544, &[0.0; 9]);
@@ -149,4 +153,61 @@ fn more_thrust_climbs_better_at_the_same_weight() {
     let gradient = |thrust: f64| (thrust - drag) / weight;
     assert!(gradient(4000.0) > gradient(2000.0) + 0.1);
     assert!(gradient(2000.0) > 0.0, "drag {drag}");
+}
+
+#[test]
+fn alpha_dot_derivatives_add_lift_and_pitch_damping() {
+    // Pitch block order: cm_ih, cm_de, cm_de_propwash, cl_q, cl_adot,
+    // cm_adot, cm_q, then the remaining terms.
+    let mut pitch = [0.0; 13];
+    pitch[4] = 2.0;
+    pitch[5] = -4.0;
+    let model = aircraft_with_pitch(174.0, 36.0, pitch);
+    let velocity = DVec3::new(50.0 * 0.1f64.cos(), 0.0, 50.0 * 0.1f64.sin());
+    let sample = |alpha_dot: f64| {
+        model
+            .forces(
+                velocity,
+                DVec3::ZERO,
+                1.225,
+                Controls {
+                    alpha_dot,
+                    ..Controls::default()
+                },
+                &[],
+                DVec3::ZERO,
+            )
+            .unwrap()
+    };
+    let steady = sample(0.0);
+    let rising = sample(0.5);
+    let falling = sample(-0.5);
+    // dCL = cl_adot * alpha_dot * chord / (2V) is about 0.015 here,
+    // a few hundred newtons at this dynamic pressure.
+    let lift_gain = -(rising.force.z - steady.force.z);
+    assert!(
+        lift_gain > 200.0 && lift_gain < 600.0,
+        "lift gain {lift_gain}"
+    );
+    assert!((falling.force.z - steady.force.z - lift_gain).abs() < 1.0);
+    // Negative cm_adot with alpha rising is a nose-down damping moment
+    // in forward-right-down axes, and it reverses with alpha falling.
+    let moment = rising.moment.y - steady.moment.y;
+    assert!(moment > 500.0 && moment < 2000.0, "moment {moment}");
+    assert!((falling.moment.y - steady.moment.y + moment).abs() < 1.0);
+    assert!(
+        model
+            .forces(
+                velocity,
+                DVec3::ZERO,
+                1.225,
+                Controls {
+                    alpha_dot: f64::NAN,
+                    ..Controls::default()
+                },
+                &[],
+                DVec3::ZERO,
+            )
+            .is_err()
+    );
 }
