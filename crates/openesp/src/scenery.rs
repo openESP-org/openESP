@@ -184,9 +184,10 @@ pub(crate) fn airport_scene(
     })
 }
 
-/// Placements farther than this from the local origin are not loaded. The
-/// terrain mesh covers 30 km around the origin, so this keeps a margin
-/// beyond it without loading a whole stock installation.
+/// Default cull radius for placed objects, matching
+/// `--scenery-radius-km`. The terrain mesh covers 30 km around the
+/// origin, so this keeps a margin beyond it without loading a whole
+/// stock installation.
 pub(crate) const OBJECT_RADIUS_M: f64 = 50_000.0;
 
 struct Placed {
@@ -213,6 +214,31 @@ pub fn objects(
     ground: Option<&esp_sim::flight::ground::Ground>,
     reference_msl: Option<f64>,
     simulator_root: Option<&Path>,
+) -> Result<Vec<esp_render::SceneryObject>> {
+    objects_with_radius(
+        layers,
+        texture_directory,
+        latitude,
+        longitude,
+        ground,
+        reference_msl,
+        simulator_root,
+        OBJECT_RADIUS_M,
+    )
+}
+
+/// As [`objects`], culling placements farther than `radius_m` from the
+/// local origin instead of the default radius.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn objects_with_radius(
+    layers: &[Vec<PathBuf>],
+    texture_directory: Option<&Path>,
+    latitude: f64,
+    longitude: f64,
+    ground: Option<&esp_sim::flight::ground::Ground>,
+    reference_msl: Option<f64>,
+    simulator_root: Option<&Path>,
+    radius_m: f64,
 ) -> Result<Vec<esp_render::SceneryObject>> {
     use std::{
         collections::{HashMap, HashSet},
@@ -308,7 +334,7 @@ pub fn objects(
         let Ok((north, east)) = origin.local_position(object.latitude, object.longitude) else {
             return false;
         };
-        north.hypot(east) <= OBJECT_RADIUS_M
+        north.hypot(east) <= radius_m
             && !exclusions.iter().any(|(layer, exclusion)| {
                 *layer > object.layer
                     && exclusion.excludes_library()
@@ -650,6 +676,35 @@ mod object_tests {
         assert_eq!(load(&[vec![low.clone()], vec![windsock]]), 3);
         // Without any exclusion only the distant placement is culled.
         assert_eq!(load(&[vec![low]]), 2);
+    }
+
+    #[test]
+    fn cull_radius_controls_which_placements_load() {
+        let root = tempfile::tempdir().unwrap();
+        let guid = [7u8; 16];
+        let mut placements = placed(0.0, 0.0, guid);
+        placements.extend(placed(0.1, 0.1, guid));
+        placements.extend(placed(2.0, 2.0, guid));
+        let low = root.path().join("low.bgl");
+        write_bgl(&low, &[(0x25, 1, placements), (0x2b, 5, library(guid))]);
+        let load = |radius_m: f64| {
+            objects_with_radius(
+                &[vec![low.clone()]],
+                None,
+                0.0,
+                0.0,
+                None,
+                None,
+                None,
+                radius_m,
+            )
+            .unwrap()
+            .len()
+        };
+        // Placements sit at the origin, about 16 km and about 314 km away.
+        assert_eq!(load(10_000.0), 1);
+        assert_eq!(load(OBJECT_RADIUS_M), 2);
+        assert_eq!(load(400_000.0), 3);
     }
 
     #[test]

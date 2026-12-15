@@ -23,7 +23,12 @@ pub(super) fn configure(arguments: &mut Arguments) -> Result<()> {
         return Ok(());
     };
     let mut index = Index::open_default();
-    let result = discover(folder, arguments.airport.as_deref(), &mut index);
+    let result = discover(
+        folder,
+        arguments.airport.as_deref(),
+        arguments.scenery_radius_km * 1000.0,
+        &mut index,
+    );
     index.save();
     index.report();
     let discovery = result?;
@@ -77,12 +82,12 @@ impl ObjectFile {
     /// Whether this file can affect scenery near a point. Library files are
     /// always kept: their models may be referenced from anywhere, and the
     /// object loader only decodes models a retained placement needs.
-    pub(super) fn near(&self, latitude: f64, longitude: f64) -> bool {
+    pub(super) fn near(&self, latitude: f64, longitude: f64, radius_m: f64) -> bool {
         self.library
             || self.bounds.as_ref().is_none_or(|bounds| {
                 bounds
                     .iter()
-                    .any(|bounds| bounds.near(latitude, longitude, crate::scenery::OBJECT_RADIUS_M))
+                    .any(|bounds| bounds.near(latitude, longitude, radius_m))
             })
     }
 }
@@ -287,7 +292,12 @@ pub(super) fn merge_airports(layers: &[Vec<Airport>]) -> Option<Airport> {
     Some(merged)
 }
 
-fn discover(folder: &Path, ident: Option<&str>, index: &mut Index) -> Result<Discovery> {
+fn discover(
+    folder: &Path,
+    ident: Option<&str>,
+    radius_m: f64,
+    index: &mut Index,
+) -> Result<Discovery> {
     let scan = scan(folder, true, index)?;
     ensure!(
         scan.files > 0,
@@ -330,7 +340,7 @@ fn discover(folder: &Path, ident: Option<&str>, index: &mut Index) -> Result<Dis
     let objects: Vec<PathBuf> = scan
         .objects
         .iter()
-        .filter(|file| file.near(merged.latitude, merged.longitude))
+        .filter(|file| file.near(merged.latitude, merged.longitude, radius_m))
         .map(|file| file.path.clone())
         .collect();
     eprintln!(
@@ -371,7 +381,7 @@ mod tests {
                 .is_ok()
         );
         let empty = tempfile::tempdir().unwrap();
-        assert!(discover(empty.path(), None, &mut Index::disabled()).is_err());
+        assert!(discover(empty.path(), None, 50_000.0, &mut Index::disabled()).is_err());
     }
 
     fn write_bgl(path: &Path, kind: u32, records: &[u8]) {
@@ -602,10 +612,11 @@ mod tests {
     #[ignore = "requires LTFO in OPENESP_SCENERY_FOLDER and Prepar3D in OPENESP_P3D_ROOT"]
     fn discovers_real_addon_and_supports_direct_scenery_directory() {
         let folder = PathBuf::from(std::env::var_os("OPENESP_SCENERY_FOLDER").unwrap());
-        let package = discover(&folder, Some("ltfo"), &mut Index::disabled()).unwrap();
+        let package = discover(&folder, Some("ltfo"), 50_000.0, &mut Index::disabled()).unwrap();
         let direct = discover(
             &folder.join("Scenery"),
             Some("LTFO"),
+            50_000.0,
             &mut Index::disabled(),
         )
         .unwrap();
@@ -619,7 +630,7 @@ mod tests {
                 .to_string_lossy()
                 .contains("GP"))
         );
-        assert!(discover(&folder, Some("ZZZZ"), &mut Index::disabled()).is_err());
+        assert!(discover(&folder, Some("ZZZZ"), 50_000.0, &mut Index::disabled()).is_err());
         let mut args = Arguments::parse_from([
             "openesp",
             "--aircraft",
