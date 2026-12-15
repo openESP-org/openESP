@@ -1,5 +1,8 @@
 use anyhow::{Context, Result};
-use esp_formats::{cfg::panel::WindowKind, gauge::Gauge};
+use esp_formats::{
+    cfg::panel::{Gauge as PanelGauge, WindowKind},
+    gauge::Gauge,
+};
 use esp_script::{Host, Program};
 use glam::{DAffine2, DVec2};
 use image::{
@@ -47,12 +50,22 @@ pub struct DllGaugeReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticBackground {
+    pub resource_id: Option<u32>,
+    pub resource_name: Option<String>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DllGaugeOutcome {
     /// The gauge exists in the DLL. It is known, not run: no DLL code is
-    /// executed and no bitmap background is drawn for it.
+    /// executed. `background` is set only when the module's sole bitmap
+    /// was drawn as static art; the gauge still counts as omitted.
     PresentNotExecuted {
         header: esp_formats::gau::GaugeHeader,
         bitmap_count: Option<usize>,
+        background: Option<StaticBackground>,
     },
     GaugeMissing {
         available: Vec<String>,
@@ -62,24 +75,80 @@ pub enum DllGaugeOutcome {
     },
 }
 
-fn dll_gauge_report(panel: &Panel, reference: &str) -> Option<DllGaugeReport> {
+fn dll_gauge(
+    panel: &Panel,
+    gauge: &PanelGauge<'_>,
+    width: u32,
+    height: u32,
+    layout_width: f64,
+    layout_height: f64,
+) -> Result<(Option<Canvas>, Option<DllGaugeReport>)> {
+    let reference = gauge.reference;
     match panel.inspect_dll_gauge(reference) {
-        Ok(None) => None,
+        Ok(None) => Ok((None, None)),
         Ok(Some(dll)) => {
             let module_file = dll
                 .path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let mut canvas = None;
             let outcome = match dll.gauge {
                 Some(header) => {
+                    let background = dll.background.as_ref().map(|background| StaticBackground {
+                        resource_id: background.resource_id,
+                        resource_name: background.resource_name.clone(),
+                        width: background.image.width(),
+                        height: background.image.height(),
+                    });
                     eprintln!(
-                        "dll gauge {reference}: present in {module_file} ({:?}), not executed",
-                        dll.module.architecture
+                        "dll gauge {reference}: present in {module_file} ({:?}), not executed{}",
+                        dll.module.architecture,
+                        if background.is_some() {
+                            ", static bitmap background drawn"
+                        } else {
+                            ""
+                        }
                     );
+                    if let Some(background) = &dll.background {
+                        let image = &background.image;
+                        let aspect = f64::from(image.height()) / f64::from(image.width());
+                        let width_mm = gauge
+                            .width
+                            .or_else(|| (header.size_x_mm > 0).then(|| f64::from(header.size_x_mm)))
+                            .unwrap_or_else(|| {
+                                gauge
+                                    .height
+                                    .map_or(f64::from(image.width()), |height| height / aspect)
+                            });
+                        let height_mm = gauge.height.unwrap_or(width_mm * aspect);
+                        canvas = Some(Canvas {
+                            size: (image.width(), image.height()),
+                            target: (
+                                dimension(width_mm * f64::from(width) / layout_width)?,
+                                dimension(height_mm * f64::from(height) / layout_height)?,
+                            ),
+                            position: (
+                                (gauge.x * f64::from(width) / layout_width).round() as i64,
+                                (gauge.y * f64::from(height) / layout_height).round() as i64,
+                            ),
+                            layers: vec![Layer {
+                                image: (**image).clone(),
+                                text: None,
+                                masks: Vec::new(),
+                                motion: Vec::new(),
+                                transform: DAffine2::IDENTITY,
+                                visible: true,
+                                conditions: Vec::new(),
+                            }],
+                            cached: None,
+                            fallback: None,
+                        });
+                    }
                     DllGaugeOutcome::PresentNotExecuted {
                         header,
                         bitmap_count: dll.bitmap_count,
+                        background,
                     }
                 }
                 None => {
@@ -97,23 +166,29 @@ fn dll_gauge_report(panel: &Panel, reference: &str) -> Option<DllGaugeReport> {
                     }
                 }
             };
-            Some(DllGaugeReport {
-                reference: reference.to_owned(),
-                module_file,
-                architecture: Some(dll.module.architecture),
-                outcome,
-            })
+            Ok((
+                canvas,
+                Some(DllGaugeReport {
+                    reference: reference.to_owned(),
+                    module_file,
+                    architecture: Some(dll.module.architecture),
+                    outcome,
+                }),
+            ))
         }
         Err(error) => {
             eprintln!("dll gauge {reference}: {error:#}");
-            Some(DllGaugeReport {
-                reference: reference.to_owned(),
-                module_file: String::new(),
-                architecture: None,
-                outcome: DllGaugeOutcome::Unreadable {
-                    error: format!("{error:#}"),
-                },
-            })
+            Ok((
+                None,
+                Some(DllGaugeReport {
+                    reference: reference.to_owned(),
+                    module_file: String::new(),
+                    architecture: None,
+                    outcome: DllGaugeOutcome::Unreadable {
+                        error: format!("{error:#}"),
+                    },
+                }),
+            ))
         }
     }
 }
@@ -550,7 +625,18 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
             let mut omitted_elements = 0;
             let Some(xml) = panel.read_xml_gauge(gauge.reference, 8 * 1024 * 1024)? else {
                 let Some(instrument) = fallback::Instrument::new(gauge.reference) else {
-                    return Ok((None, dll_gauge_report(panel, gauge.reference)));
+                    let (canvas, report) = dll_gauge(
+                        panel,
+                        gauge,
+                        width,
+                        height,
+                        dimensions.width,
+                        layout_height,
+                    )?;
+                    return Ok((
+                        canvas.map(|canvas| (canvas, Vec::new(), 0, Vec::new(), Vec::new())),
+                        report,
+                    ));
                 };
                 let (native_width, native_height) = instrument.size();
                 let target_width = dimension(gauge.width.unwrap_or(f64::from(native_width)) * f64::from(width) / dimensions.width)?;
@@ -968,13 +1054,24 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
     let mut dll_gauges = Vec::new();
     for loaded in loaded {
         let (loaded, dll_report) = loaded?;
+        // A DLL gauge counts as omitted even when its static background
+        // was drawn: the gauge itself was not executed.
+        let present_not_executed = matches!(
+            dll_report.as_ref().map(|report| &report.outcome),
+            Some(DllGaugeOutcome::PresentNotExecuted { .. })
+        );
+        if present_not_executed {
+            omitted_gauges += 1;
+        }
         if let Some(report) = dll_report {
             dll_gauges.push(report);
         }
         let Some((mut canvas, mut gauge_conditions, omitted, raw_areas, mut gauge_updates)) =
             loaded
         else {
-            omitted_gauges += 1;
+            if !present_not_executed {
+                omitted_gauges += 1;
+            }
             continue;
         };
         for layer in &mut canvas.layers {
@@ -1314,10 +1411,12 @@ mod tests {
             DllGaugeOutcome::PresentNotExecuted {
                 header,
                 bitmap_count,
+                background,
             } => {
                 assert_eq!(header.name, "Attitude");
                 assert_eq!(header.size_x_mm, 80);
                 assert_eq!(*bitmap_count, Some(0));
+                assert_eq!(*background, None);
             }
             outcome => panic!("unexpected outcome {outcome:?}"),
         }
@@ -1331,6 +1430,78 @@ mod tests {
             image.dll_gauges[2].outcome,
             DllGaugeOutcome::Unreadable { .. }
         ));
+    }
+
+    #[test]
+    fn draws_only_unambiguous_dll_gauge_backgrounds() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("panel");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("panel.cfg"),
+            "[VCockpit01]\nsize_mm=100,100\npixel_size=100,100\ntexture=$panel\nbackground_color=10,20,30\ngauge00=Solo!Attitude,10,10,2,2\ngauge01=Pair!Attitude,20,10,2,2\ngauge02=Duo!Attitude,30,10,2,2",
+        )
+        .unwrap();
+        let dib = crate::panel::dll_fixture::background_dib();
+        std::fs::write(
+            directory.join("Solo.gau"),
+            crate::panel::dll_fixture::build_with_bitmaps(false, &["Attitude"], &[&dib]),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("Pair.gau"),
+            crate::panel::dll_fixture::build_with_bitmaps(false, &["Attitude"], &[&dib, &dib]),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("Duo.gau"),
+            crate::panel::dll_fixture::build_with_bitmaps(true, &["Attitude", "Clock"], &[&dib]),
+        )
+        .unwrap();
+        let panel = Panel::load(root.path(), None).unwrap().unwrap();
+        let mut image = load_panel(&panel, "$panel").unwrap().unwrap();
+        // All three gauges are omitted as gauges; only Solo's sole bitmap
+        // is drawn, as static art at its panel position and size.
+        assert_eq!(image.omitted_gauges, 3);
+        assert_eq!(image.dll_gauges.len(), 3);
+        assert_eq!(image.image.get_pixel(10, 10).0, [255, 0, 0, 255]);
+        assert_eq!(image.image.get_pixel(11, 10).0, [0, 255, 0, 255]);
+        assert_eq!(image.image.get_pixel(10, 11).0, [0, 0, 255, 255]);
+        assert_eq!(image.image.get_pixel(11, 11).0, [255, 255, 255, 255]);
+        assert_eq!(image.image.get_pixel(20, 10).0, [10, 20, 30, 255]);
+        assert_eq!(image.image.get_pixel(30, 10).0, [10, 20, 30, 255]);
+        let backgrounds: Vec<_> = image
+            .dll_gauges
+            .iter()
+            .map(|report| match &report.outcome {
+                DllGaugeOutcome::PresentNotExecuted {
+                    bitmap_count,
+                    background,
+                    ..
+                } => (*bitmap_count, background.clone()),
+                outcome => panic!("unexpected outcome {outcome:?}"),
+            })
+            .collect();
+        assert_eq!(
+            backgrounds,
+            [
+                (
+                    Some(1),
+                    Some(StaticBackground {
+                        resource_id: Some(101),
+                        resource_name: None,
+                        width: 2,
+                        height: 2,
+                    })
+                ),
+                (Some(2), None),
+                (Some(1), None),
+            ]
+        );
+        // Nothing about the static art responds to simulation state.
+        let before = image.image.clone();
+        assert!(!image.update(&mut TestHost(1.0)));
+        assert_eq!(image.image, before);
     }
 
     struct TestHost(f64);
