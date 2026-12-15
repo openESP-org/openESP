@@ -460,7 +460,7 @@ impl Hub {
                 // happens here (DialogMode state reads 0), so there
                 // is nothing to store or deliver.
                 if body_u32(body, 0).is_none() {
-                    return self.exception(client, EXCEPTION_ERROR, send_id, 0);
+                    self.exception(client, EXCEPTION_ERROR, send_id, 0);
                 }
             }
             MAP_CLIENT_EVENT => {
