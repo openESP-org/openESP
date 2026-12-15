@@ -42,6 +42,11 @@ impl SurfaceCondition {
     ) -> esp_physics::ground::Surface {
         surface.tyre_friction *= (1.0 - 0.3 * self.wetness) * (1.0 - 0.65 * self.snow);
         surface.rolling_resistance += 0.02 * self.snow;
+        // Soft wet ground: the softer the surface already is, the
+        // more rain turns it to drag. Pavement barely notices,
+        // grass bogs.
+        let softness = (surface.rolling_resistance / 0.085).clamp(0.0, 1.0);
+        surface.rolling_resistance += 0.05 * self.wetness * softness;
         surface
     }
 }
