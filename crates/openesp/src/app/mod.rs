@@ -45,6 +45,8 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     terrain_stream: Option<terrain::Stream>,
+    terrain_mesh: Option<Arc<esp_terrain::mesh::Mesh>>,
+    autogen_stream: Option<autogen::Stream>,
     aircraft: Option<Aircraft>,
     flight: Option<Flight>,
     audio: Option<audio::Runtime>,
@@ -450,8 +452,11 @@ impl App {
                         self.terrain_stream = Some(stream);
                         mesh
                     });
+                    self.terrain_mesh = terrain.clone();
                     let photos = terrain::photos(&self.arguments, terrain.as_deref())?;
-                    let autogen = autogen::load(&self.arguments, terrain.as_deref());
+                    let (autogen, autogen_stream) =
+                        autogen::load(&self.arguments, terrain.as_deref());
+                    self.autogen_stream = Some(autogen_stream);
                     let render_terrain = terrain
                         .as_deref()
                         .zip(self.terrain_stream.as_ref())
@@ -736,7 +741,7 @@ impl App {
         {
             eprintln!("audio control: {error:#}");
         }
-        if let (Some(stream), Some(renderer)) = (&mut self.terrain_stream, &mut self.renderer) {
+        if let Some(renderer) = &self.renderer {
             let position = self
                 .flight
                 .as_ref()
@@ -747,13 +752,27 @@ impl App {
                         flight.current.position.x,
                     )
                 });
-            if let Some((mesh, render)) =
-                stream.update(position.x, position.z, self.sim_time.utc_month())
+            if let Some(stream) = &mut self.terrain_stream
+                && let Some((mesh, render)) =
+                    stream.update(position.x, position.z, self.sim_time.utc_month())
             {
-                renderer.update_terrain(&render)?;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.update_terrain(&render)?;
+                }
+                self.terrain_mesh = Some(Arc::clone(&mesh));
+                if let Some(stream) = &mut self.autogen_stream {
+                    stream.terrain_replaced();
+                }
                 if let Some(flight) = &mut self.flight {
                     flight.set_terrain(mesh);
                 }
+            }
+            if let Some(stream) = &mut self.autogen_stream
+                && let Some(autogen) =
+                    stream.update(position.x, position.z, self.terrain_mesh.as_ref())
+                && let Some(renderer) = &mut self.renderer
+            {
+                renderer.update_autogen(&autogen);
             }
         }
         if let Some(aircraft) = &mut self.aircraft {
@@ -1578,6 +1597,8 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         window,
         renderer: None,
         terrain_stream: None,
+        terrain_mesh: None,
+        autogen_stream: None,
         aircraft: None,
         flight: None,
         audio: None,
@@ -1996,6 +2017,8 @@ mod tests {
             window: None,
             renderer: None,
             terrain_stream: None,
+            terrain_mesh: None,
+            autogen_stream: None,
             aircraft: Some(Aircraft {
                 title: "test".into(),
                 flaps: vec![],

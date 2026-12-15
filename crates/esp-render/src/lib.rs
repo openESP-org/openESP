@@ -1226,6 +1226,12 @@ impl Renderer {
         Ok(())
     }
 
+    /// Replace the autogen instances, for tiles streamed in as
+    /// the aircraft moves.
+    pub fn update_autogen(&mut self, autogen: &Autogen) {
+        self.autogen.replace(&self.device, autogen);
+    }
+
     pub fn update_model(
         &mut self,
         cockpit: bool,
