@@ -126,9 +126,10 @@ Useful options:
 Controls: arrow keys pitch and roll, `Z`/`X` rudder, `F1` to `F4`
 throttle, `F5` to `F8` flaps, `G` gear, `B` brakes, `Tab` toggles the
 cockpit view, `Esc` quits. Mouse drag looks around; clicking works on
-panel mouse areas and model click spots. A connected gamepad or flight
-stick also works: left stick aileron and elevator, right stick rudder
-and throttle, south button brakes, east gear, north and west flaps.
+panel mouse areas and model click spots. Joysticks, yokes, rudder
+pedals, throttle quadrants and gamepads all work at the same time,
+with axis and button assignment, calibration, deadzones, expo and
+per-aircraft profiles in a `controls.cfg` file. See `CONTROLS.md`.
 
 ## Layout
 
