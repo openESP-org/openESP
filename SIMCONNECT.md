@@ -44,21 +44,28 @@ naming the send id, never silence or a faked success.
   zero until published), so a bad name fails there, not later.
   `L:` local variables are accepted, read as zero until a gauge or
   client sets them, and can be written.
-- `SimConnect_RequestDataOnSimObject` for the user object with
-  never, once, visual frame, sim frame and second periods, the
-  changed and tagged flags, origin, interval and limit
-- `SimConnect_RequestDataOnSimObjectType`: the user aircraft is
-  the only object in the world, so user, all and aircraft types
-  return it once (object id 0) and helicopter, boat and ground
-  types return no packets. The radius is ignored.
+- `SimConnect_RequestDataOnSimObject` for the user object and
+  AI objects with never, once, visual frame, sim frame and
+  second periods, the changed and tagged flags, origin,
+  interval and limit
+- `SimConnect_RequestDataOnSimObjectType`: user returns the
+  user aircraft (object id 0), all returns it and every AI
+  object, aircraft returns it and AI aircraft, and helicopter
+  returns AI rotorcraft. Boat and ground types return no
+  packets; simulated objects appear under all only, as their
+  category is not tracked. A nonzero radius in meters filters
+  AI objects by distance from the user aircraft.
 - `SimConnect_SetDataOnSimObject` for numeric and fixed-string
-  datums, including `L:` variables. Struct datums are read-only.
+  datums, including `L:` variables, on the user object and on
+  AI objects the caller owns and controls (below). Struct
+  datums are read-only.
 - `SimConnect_SubscribeToSystemEvent` for Frame, Sim, Pause,
   SimStart, SimStop, AircraftLoaded, 1sec, 4sec, 6hz,
   FlightLoaded, FlightSaved, FlightPlanActivated, ObjectAdded,
-  ObjectRemoved, Crash, CrashReset, Sound and View. Events that
-  cannot happen here (crash, flight load, object add/remove with
-  no AI traffic) are accepted and never fire.
+  ObjectRemoved, Crash, CrashReset, Sound and View.
+  ObjectAdded and ObjectRemoved fire with the AI object id.
+  Events that cannot happen here (crash, flight load) are
+  accepted and never fire.
 - `SimConnect_UnsubscribeFromSystemEvent`
 - Client data areas: `MapClientDataNameToID`, `CreateClientData`
   (including the read-only flag), `AddToClientDataDefinition`
@@ -133,6 +140,53 @@ naming the send id, never silence or a faked success.
   until the client sends it again, as head-tracking clients do
   every frame
 
+- AI traffic: `SimConnect_AICreateNonATCAircraft`,
+  `SimConnect_AICreateParkedATCAircraft` and
+  `SimConnect_AICreateSimulatedObject` resolve the container
+  title across the discovered SimObjects in the install roots
+  (the `--fsx-root` root, discovered installs, the install the
+  user aircraft came from, and the user container itself),
+  load the exterior MDL model and its textures at runtime, and
+  draw it as a dynamic model instance. Success sends the
+  assigned object id for the call's request id; a title that
+  resolves nowhere, a model that fails to load, a parked
+  airport that is not in the facilities list, or more than
+  512 live and pending objects returns CREATE_OBJECT_FAILED
+  and assigns no id. There are no state-only objects: an
+  object exists only once its model is in the renderer.
+  Loading happens on the frame thread, so a create can hitch
+  one frame. Container titles are scanned on the first
+  create and loaded models are cached by title, so repeat
+  creates of the same title are cheap; containers installed
+  after the first create need a restart. NonATC and simulated objects start under the
+  caller's control at the init position (altitude in feet,
+  pitch nose-down positive, bank left positive, as the
+  PLANE PITCH/BANK variables read). Parked aircraft sit on
+  the ground at the airport reference point from the
+  facilities list, heading north; there is no parking spot
+  data. They stay put under ATC until the owner calls
+  `SimConnect_AIReleaseControl`, after which the owner drives
+  them like NonATC objects. `SimConnect_AIRemoveObject`
+  removes an owned object; removing or releasing the user
+  aircraft is ILLEGAL_OPERATION, and another client's object
+  is UNRECOGNIZED_ID. A client's objects and pending creates
+  are removed when it closes or disconnects. Data definitions
+  on an AI object read its title, ATC ID (the tail number,
+  settable with the other ATC strings), latitude, longitude,
+  altitude, pitch, bank, heading (magnetic and gyro read as
+  true), airspeed, ground and total velocity, vertical speed,
+  world and body velocity (body axes from heading only),
+  on-ground and the LatLonAlt and XYZ structs. Ground speed
+  and vertical speed follow position sets over time, so an
+  owner driving by position alone gets sane velocities.
+  Position, attitude, airspeed, on-ground and velocity datums
+  are settable on a controlled object; other numeric datums
+  store and read back what the owner set and read zero until
+  then, as an AI object has no systems model. The first model
+  LOD is drawn with no animation state, so gear, flaps and
+  props stay as modelled, and there is no AI sound, wake or
+  collision with the user aircraft.
+
 Radio state is seeded and shared with gauges: COM active and
 standby frequencies (118.0 and 121.5 MHz), COM transmit and
 receive, ADF frequencies and the transponder code (1200) and
@@ -165,16 +219,13 @@ add-on test has to check.
 ## Not supported
 
 - FSUIPC offsets and its shared-memory IPC.
-- AI object creation, control and data requests on objects other
-  than the user aircraft. The renderer builds its draw list once
-  at load (user aircraft, scenery placements, terrain) and
-  cannot add a model at runtime, and there is no lookup from a
-  container title to a model in the install, so a created
-  object could not be rendered or simulated; state-only objects
-  would be faked traffic. The four create calls return
-  CREATE_OBJECT_FAILED and no assigned object id is ever sent;
-  release, remove and set-flight-plan return UNRECOGNIZED_ID, or
-  ILLEGAL_OPERATION for the user aircraft.
+- AI flight plans and ATC: `SimConnect_AICreateEnrouteATCAircraft`
+  returns CREATE_OBJECT_FAILED and
+  `SimConnect_AISetAircraftFlightPlan` on a live object returns
+  ILLEGAL_OPERATION, as there is no flight plan, ATC, taxi or
+  AI flight model to place or fly an enroute aircraft. Parked
+  aircraft do not taxi or depart on their own. Transmitting a
+  client event to an AI object returns ILLEGAL_OPERATION.
 - Mission calls, flight load/save and flight plan load, input
   mapping, `SetSystemState`, weather thermals and weather mode
   calls, the EX1 event calls, and reserved keys. These are

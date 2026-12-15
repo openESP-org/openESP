@@ -16,6 +16,29 @@ mod pbr;
 pub mod sound;
 pub mod texture;
 
+/// One `[fltsim.N]` variant found by container title, as AI
+/// traffic creation names it. The category is the SimObjects
+/// folder the container sits in (`Airplanes`, `Rotorcraft`, ...),
+/// or the parent folder name for a container passed directly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerTitle {
+    pub title: String,
+    pub path: PathBuf,
+    pub variant: u32,
+    pub category: String,
+}
+
+/// An exterior model loaded on its own, for a dynamic object
+/// that needs no panel, flight model or sound.
+pub struct Exterior {
+    pub title: String,
+    pub model: Model,
+    pub texture_directories: Vec<PathBuf>,
+    /// Height of the model origin above its lowest geometry, so
+    /// an object placed on the ground sits on its gear.
+    pub ground_offset_m: f32,
+}
+
 pub struct Aircraft {
     pub title: String,
     pub flaps: Vec<cfg::aircraft::FlapSet>,
@@ -285,6 +308,104 @@ fn resolve_container_alias(
     }
 }
 
+fn container_titles(path: &Path, category: &str) -> Vec<ContainerTitle> {
+    let Ok(config_path) = aircraft_config_path(path) else {
+        return Vec::new();
+    };
+    let Ok(bytes) = std::fs::read(&config_path) else {
+        return Vec::new();
+    };
+    let Ok(config) = cfg::Config::from_bytes(&bytes, encoding_rs::WINDOWS_1252) else {
+        return Vec::new();
+    };
+    let Ok(variants) = cfg::aircraft::configurations(&config) else {
+        return Vec::new();
+    };
+    variants
+        .into_iter()
+        .filter_map(|variant| {
+            let title = variant.title.map(str::trim).filter(|t| !t.is_empty())?;
+            Some(ContainerTitle {
+                title: title.to_owned(),
+                path: path.to_path_buf(),
+                variant: variant.index,
+                category: category.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn sorted_dirs(path: &Path) -> Vec<PathBuf> {
+    let Ok(children) = std::fs::read_dir(path) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = children
+        .filter_map(|child| child.ok().map(|child| child.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Every container title under `SimObjects` in an install root,
+/// in category and folder order. Containers without a readable
+/// config or a titled variant are skipped, as in the simulator's
+/// own list. A root that is itself a container (it holds an
+/// aircraft.cfg or sim.cfg) yields just its own titles.
+pub fn discover_titles(root: &Path) -> Vec<ContainerTitle> {
+    if aircraft_config_path(root).is_ok() {
+        let category = root
+            .parent()
+            .and_then(Path::file_name)
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        return container_titles(root, &category);
+    }
+    let Ok(simobjects) = resolve_path(root, "SimObjects") else {
+        return Vec::new();
+    };
+    let mut titles = Vec::new();
+    for category_path in sorted_dirs(&simobjects) {
+        let category = category_path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        for container in sorted_dirs(&category_path) {
+            titles.extend(container_titles(&container, &category));
+        }
+    }
+    titles
+}
+
+/// Resolve a container title across install roots, first match
+/// wins. Matching is exact apart from case and surrounding
+/// whitespace, as the simulator matches titles.
+pub fn find_title(roots: &[PathBuf], title: &str) -> Option<ContainerTitle> {
+    let title = title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    roots.iter().find_map(|root| {
+        discover_titles(root)
+            .into_iter()
+            .find(|found| found.title.eq_ignore_ascii_case(title))
+    })
+}
+
+fn texture_directories(root: &Path, suffix: Option<&str>) -> Result<Vec<PathBuf>> {
+    let texture_directory = variant_directory(root, "texture", suffix)?;
+    let mut directories = vec![texture_directory.clone()];
+    if let Ok(path) = resolve_path(&texture_directory, "texture.cfg") {
+        for fallback in cfg::texture::fallbacks(&config(&path)?)? {
+            // Missing installed-simulator resources stay unresolved until requested.
+            if let Ok(path) = resolve_path(&texture_directory, fallback.path)
+                && !directories.contains(&path)
+            {
+                directories.push(path);
+            }
+        }
+    }
+    Ok(directories)
+}
+
 impl Aircraft {
     pub fn load(root: &Path, variant: u32) -> Result<Self> {
         Self::load_with_root(root, variant, None)
@@ -324,18 +445,7 @@ impl Aircraft {
                 }
             }
         }
-        let texture_directory = variant_directory(root, "texture", variant.texture)?;
-        let mut texture_directories = vec![texture_directory.clone()];
-        if let Ok(path) = resolve_path(&texture_directory, "texture.cfg") {
-            for fallback in cfg::texture::fallbacks(&config(&path)?)? {
-                // Missing installed-simulator resources stay unresolved until requested.
-                if let Ok(path) = resolve_path(&texture_directory, fallback.path)
-                    && !texture_directories.contains(&path)
-                {
-                    texture_directories.push(path);
-                }
-            }
-        }
+        let texture_directories = texture_directories(root, variant.texture)?;
         let datum = cfg::aircraft::ReferencePoints::from_config(&aircraft)?
             .datum_feet
             .unwrap_or([0.0; 3]);
@@ -358,6 +468,47 @@ impl Aircraft {
             panel_images,
             eyepoint,
             texture_directories,
+        })
+    }
+
+    /// Load only the exterior model and its textures. Fails when
+    /// the variant, model file or geometry is missing, so a
+    /// caller creating a dynamic object can fail honestly
+    /// instead of placing an invisible one. A missing texture
+    /// folder is not fatal: the model still renders, untextured
+    /// where its materials name textures.
+    pub fn load_exterior(root: &Path, variant: u32, fsx_root: Option<&Path>) -> Result<Exterior> {
+        let aircraft = config(&aircraft_config_path(root)?)?;
+        let variants = cfg::aircraft::configurations(&aircraft)?;
+        let variant = variants
+            .iter()
+            .find(|v| v.index == variant)
+            .with_context(|| format!("aircraft variant {variant} is absent"))?;
+        let directory = variant_directory(root, "model", variant.model)?;
+        let (directory, models) = resolve_container_alias(&directory, "model.cfg", fsx_root)?;
+        let models = cfg::model::Models::from_config(&models)?;
+        let name = models.normal.context("model.cfg has no exterior model")?;
+        let model = Model::load(&resolve_path(&directory, &format!("{name}.mdl"))?)?;
+        let transforms = model.transforms()?;
+        let lod = model.lods.first().context("model has no LODs")?;
+        anyhow::ensure!(
+            lod.meshes.iter().any(|mesh| !mesh.indices.is_empty()),
+            "model has no geometry"
+        );
+        let mut lowest = f32::INFINITY;
+        for mesh in &lod.meshes {
+            for vertex in &mesh.vertices {
+                let point =
+                    transforms[mesh.node].transform_point3(Vec3::from_array(vertex.position));
+                lowest = lowest.min(point.y);
+            }
+        }
+        anyhow::ensure!(lowest.is_finite(), "model has no finite geometry bounds");
+        Ok(Exterior {
+            title: variant.title.unwrap_or("Aircraft").into(),
+            model,
+            texture_directories: texture_directories(root, variant.texture).unwrap_or_default(),
+            ground_offset_m: -lowest,
         })
     }
 
@@ -752,5 +903,118 @@ mod tests {
         assert!(model.transforms().is_err());
         model.nodes[1].parent = Some(2);
         assert!(model.transforms().is_err());
+    }
+
+    fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut bytes = id.to_vec();
+        bytes.extend((data.len() as u32).to_le_bytes());
+        bytes.extend(data);
+        bytes
+    }
+
+    /// One triangle, lowest point 1.5 m below the origin, one
+    /// untextured opaque material.
+    fn synthetic_mdl() -> Vec<u8> {
+        let mut vertices = Vec::new();
+        for position in [[-5.0f32, -1.5, 0.0], [5.0, -1.5, 0.0], [0.0, 1.0, 4.0]] {
+            for value in position
+                .into_iter()
+                .chain([0.0, 1.0, 0.0])
+                .chain([0.0, 0.0])
+            {
+                vertices.extend(value.to_le_bytes());
+            }
+        }
+        let mut material = vec![0u8; 120];
+        for (offset, value) in [(36, 1.0f32), (40, 1.0), (44, 1.0), (48, 1.0)] {
+            material[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        material[100..104].copy_from_slice(&2u32.to_le_bytes());
+        material[104..108].copy_from_slice(&1u32.to_le_bytes());
+        let mut body = chunk(b"VERB", &chunk(b"VERT", &vertices));
+        body.extend(chunk(b"INDE", &[0, 0, 1, 0, 2, 0]));
+        body.extend(chunk(b"MATE", &material));
+        body.extend(chunk(b"SCEN", &[255, 255, 255, 255, 0, 0, 0, 0]));
+        body.extend(chunk(b"AMAP", &[0; 8]));
+        let identity: Vec<u8> = Mat4::IDENTITY
+            .to_cols_array()
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        body.extend(chunk(b"TRAN", &identity));
+        let mut lod = 100i32.to_le_bytes().to_vec();
+        let part: Vec<u8> = [1i32, 0, 0, 0, 0, 3, 0, 3, -1]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        lod.extend(chunk(b"PART", &part));
+        body.extend(chunk(b"LODT", &chunk(b"LODE", &lod)));
+        let mut payload = b"MDLX".to_vec();
+        payload.extend(chunk(b"MDLD", &body));
+        chunk(b"RIFF", &payload)
+    }
+
+    fn synthetic_install() -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        let cessna = temp.path().join("SimObjects/Airplanes/Cessna");
+        std::fs::create_dir_all(cessna.join("model")).unwrap();
+        std::fs::create_dir_all(cessna.join("texture.blue")).unwrap();
+        std::fs::write(
+            cessna.join("aircraft.cfg"),
+            "[fltsim.0]\ntitle=Cessna Skyhawk\ntexture=blue\n[fltsim.1]\ntitle=Cessna Skyhawk IFR\n[General]\ncategory=airplane\n",
+        )
+        .unwrap();
+        std::fs::write(cessna.join("model/model.cfg"), "[models]\nnormal=cessna\n").unwrap();
+        std::fs::write(cessna.join("model/cessna.mdl"), synthetic_mdl()).unwrap();
+        let heli = temp.path().join("SimObjects/Rotorcraft/R22");
+        std::fs::create_dir_all(heli.join("model")).unwrap();
+        std::fs::write(heli.join("sim.cfg"), "[fltsim.0]\ntitle=Robinson R22\n").unwrap();
+        std::fs::write(heli.join("model/model.cfg"), "[models]\nnormal=r22\n").unwrap();
+        std::fs::write(heli.join("model/r22.mdl"), b"not a model").unwrap();
+        std::fs::create_dir_all(temp.path().join("SimObjects/Airplanes/Broken")).unwrap();
+        temp
+    }
+
+    #[test]
+    fn finds_container_titles_across_simobjects() {
+        let temp = synthetic_install();
+        let titles = discover_titles(temp.path());
+        let names: Vec<_> = titles.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Cessna Skyhawk", "Cessna Skyhawk IFR", "Robinson R22"]
+        );
+        let found = find_title(&[temp.path().to_path_buf()], " cessna skyhawk ifr ").unwrap();
+        assert_eq!(found.variant, 1);
+        assert_eq!(found.category, "Airplanes");
+        let heli = find_title(&[temp.path().to_path_buf()], "Robinson R22").unwrap();
+        assert_eq!(heli.category, "Rotorcraft");
+        assert!(find_title(&[temp.path().to_path_buf()], "Boeing 737").is_none());
+        assert!(find_title(&[temp.path().to_path_buf()], "  ").is_none());
+        // A container passed directly yields its own titles.
+        let direct = discover_titles(&temp.path().join("SimObjects/Airplanes/Cessna"));
+        assert_eq!(direct.len(), 2);
+        assert_eq!(direct[0].category, "Airplanes");
+        assert!(discover_titles(&temp.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn loads_exterior_model_by_title_and_fails_on_bad_model() {
+        let temp = synthetic_install();
+        let found = find_title(&[temp.path().to_path_buf()], "Cessna Skyhawk").unwrap();
+        let exterior =
+            Aircraft::load_exterior(&found.path, found.variant, Some(temp.path())).unwrap();
+        assert_eq!(exterior.title, "Cessna Skyhawk");
+        assert_eq!(exterior.model.lods[0].meshes.len(), 1);
+        assert_eq!(exterior.ground_offset_m, 1.5);
+        assert_eq!(exterior.texture_directories.len(), 1);
+        // The IFR variant has no texture folder; the model still loads.
+        let ifr = Aircraft::load_exterior(&found.path, 1, Some(temp.path())).unwrap();
+        assert!(ifr.texture_directories.is_empty());
+        // A corrupt MDL and an absent variant fail, never a
+        // geometry-less exterior.
+        let heli = find_title(&[temp.path().to_path_buf()], "Robinson R22").unwrap();
+        assert!(Aircraft::load_exterior(&heli.path, heli.variant, Some(temp.path())).is_err());
+        assert!(Aircraft::load_exterior(&found.path, 9, Some(temp.path())).is_err());
     }
 }

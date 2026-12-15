@@ -2,18 +2,9 @@
 //! input mapping, menus, text and the relative camera. Menu items
 //! and text are stored for the app to draw as an in-sim overlay,
 //! and selections come back as events. The camera call is stored
-//! for the app to apply.
-//!
-//! AI creation honestly fails. The renderer builds its draw list
-//! once at load (user exterior and interior, scenery placements,
-//! terrain) and has no path to add a model at runtime, and there
-//! is no container-title lookup to resolve an AI aircraft title to
-//! a model in the install, so a created object could not be
-//! rendered or simulated. State-only objects a client can query
-//! but never see would be faked traffic, so the create calls
-//! return CREATE_OBJECT_FAILED until the renderer can add models
-//! dynamically. Missions, flight files and input mapping have no
-//! simulator counterpart either and return exceptions.
+//! for the app to apply. AI creation and control live in
+//! [`super::ai`]; missions, flight files and input mapping have
+//! no simulator counterpart and return exceptions.
 //!
 //! Packet ids follow the FSX SP2 function order after the
 //! facilities calls, as with client data, facilities and weather;
@@ -47,9 +38,7 @@ pub(super) const MENU_DELETE_SUB_ITEM: u32 = 0x3a;
 pub(super) const TEXT: u32 = 0x3b;
 pub(super) const CAMERA_SET_RELATIVE_6DOF: u32 = 0x3c;
 
-const EXCEPTION_CREATE_OBJECT_FAILED: u32 = 22;
 const EXCEPTION_LOAD_FLIGHTPLAN_FAILED: u32 = 23;
-const EXCEPTION_ILLEGAL_OPERATION: u32 = 25;
 
 // SIMCONNECT_TEXT_RESULT values delivered as event data.
 const TEXT_DISPLAYED: u32 = 0x0001_0000;
@@ -240,17 +229,9 @@ impl Hub {
             MENU_ADD_SUB_ITEM => self.menu_add_sub_item(client, send_id, body),
             MENU_DELETE_SUB_ITEM => self.menu_delete_sub_item(client, send_id, body),
             TEXT => self.set_text(client, send_id, body, frame),
-            AI_CREATE_PARKED | AI_CREATE_ENROUTE | AI_CREATE_NON_ATC | AI_CREATE_SIMULATED => {
-                self.exception(client, EXCEPTION_CREATE_OBJECT_FAILED, send_id, 0)
-            }
-            AI_RELEASE_CONTROL | AI_REMOVE_OBJECT | AI_SET_FLIGHT_PLAN => {
-                let object = body_u32(body, 0).unwrap_or(u32::MAX);
-                let exception = if object == OBJECT_USER {
-                    EXCEPTION_ILLEGAL_OPERATION
-                } else {
-                    EXCEPTION_UNRECOGNIZED_ID
-                };
-                self.exception(client, exception, send_id, 0)
+            AI_CREATE_PARKED | AI_CREATE_ENROUTE | AI_CREATE_NON_ATC | AI_CREATE_SIMULATED
+            | AI_RELEASE_CONTROL | AI_REMOVE_OBJECT | AI_SET_FLIGHT_PLAN => {
+                self.handle_ai_call(client, kind, send_id, body, frame)
             }
             FLIGHT_PLAN_LOAD => {
                 self.exception(client, EXCEPTION_LOAD_FLIGHTPLAN_FAILED, send_id, 0)

@@ -10,6 +10,7 @@ use winit::window::Window;
 mod autogen;
 pub mod camera;
 mod draw;
+mod dynamic;
 mod effects;
 mod grass;
 mod ground;
@@ -97,13 +98,14 @@ pub struct Renderer {
     depth: wgpu::TextureView,
     multisampled_color: Option<wgpu::TextureView>,
     sample_count: u32,
-    pipelines: Vec<wgpu::RenderPipeline>,
+    uploader: dynamic::Uploader,
+    dynamic: Vec<dynamic::DynamicModel>,
+    next_dynamic: u64,
     sky: sky::Sky,
     camera_buffer: wgpu::Buffer,
     camera_bind: wgpu::BindGroup,
     exterior: Vec<Draw>,
     interior: Vec<Draw>,
-    panels: HashMap<String, wgpu::Texture>,
     ground: Draw,
     terrain_draws: Vec<Draw>,
     draw_layout: wgpu::BindGroupLayout,
@@ -535,37 +537,21 @@ impl Renderer {
             label: Some("aircraft"),
             source: wgpu::ShaderSource::Wgsl(AIRCRAFT_SHADER.into()),
         });
-        let pipeline = |key: PipelineKey| -> Result<wgpu::RenderPipeline> {
-            Ok(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("aircraft material"), layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4] })],
-            },
-            primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Cw, cull_mode: if key.double_sided {None}else{Some(wgpu::Face::Back)}, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(key.depth_write),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(), bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader, entry_point: Some("fs_main"), compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: config.format,
-                    blend: key.blend()?, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None, cache: None,
-        }))
-        };
         let ground_key = PipelineKey {
             source: 2,
             destination: 1,
             depth_write: true,
             double_sided: true,
         };
-        let mut pipelines = vec![pipeline(ground_key)?];
-        let mut pipeline_indices = HashMap::from([(ground_key, 0)]);
+        let mut uploader = dynamic::Uploader::new(
+            &device,
+            layout,
+            shader,
+            config.format,
+            sample_count,
+            compressed,
+            ground_key,
+        )?;
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera"),
             contents: bytemuck::bytes_of(&sky::CameraUniform {
@@ -601,238 +587,40 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let mut textures: HashMap<String, (wgpu::TextureView, bool, bool, bool)> = HashMap::new();
-        let mut panels = HashMap::new();
-        let mut upload = |model: &Model,
-                          texture_root: Option<&std::path::Path>|
-         -> Result<Vec<Draw>> {
-            let transforms = model.transforms()?;
-            let lod = model.lods.first().context("model has no LODs")?;
-            let mut draws = Vec::new();
-            for mesh in &lod.meshes {
-                let material = &model.materials[mesh.material];
-                if material.source.flags & 0x00400000 != 0 {
-                    anyhow::ensure!(
-                        (1..=8).contains(&material.source.alpha_test_function),
-                        "unsupported FSX alpha test function {}",
-                        material.source.alpha_test_function
-                    );
-                }
-                let key = PipelineKey::new(
-                    material.source.source_blend,
-                    material.source.destination_blend,
-                    material.source.flags,
-                    material.source.flags2,
-                );
-                let pipeline_index = if let Some(&index) = pipeline_indices.get(&key) {
-                    index
-                } else {
-                    let index = pipelines.len();
-                    pipelines.push(pipeline(key)?);
-                    pipeline_indices.insert(key, index);
-                    index
-                };
-                let mut flip_v = false;
-                let view = if let Some(name) = &material.diffuse_texture {
-                    let cache_key = format!(
-                        "{}|{name}",
-                        texture_root.map_or_else(String::new, |p| p.to_string_lossy().into_owned())
-                    );
-                    if let Some((view, flip, _, _)) = textures.get(&cache_key) {
-                        flip_v = *flip;
-                        view.clone()
-                    } else {
-                        let mut is_panel = false;
-                        let resolved = if let Some(root) = texture_root {
-                            esp_assets::resolve_texture(root, name).map(Some)
-                        } else {
-                            aircraft.texture_path(name)
-                        };
-                        let texture = match resolved {
-                            Ok(Some(path)) => texture::Texture::load(&path, compressed)?,
-                            Ok(None) => {
-                                if let Some(panel) =
-                                    aircraft.panel_images.get(&name.to_ascii_uppercase())
-                                {
-                                    is_panel = true;
-                                    eprintln!(
-                                        "{name}: partial gauge rendering ({} missing gauges, {} omitted elements)",
-                                        panel.omitted_gauges, panel.omitted_elements
-                                    );
-                                    texture::Texture::rgba(
-                                        panel.image.width(),
-                                        panel.image.height(),
-                                        panel.image.as_raw().clone(),
-                                        false,
-                                    )
-                                } else {
-                                    eprintln!("missing cockpit panel texture {name}");
-                                    texture::Texture::rgba(1, 1, vec![0, 0, 0, 255], false)
-                                }
-                            }
-                            Err(error) => {
-                                eprintln!("{error}");
-                                texture::Texture::rgba(1, 1, vec![255, 0, 255, 255], false)
-                            }
-                        };
-                        flip_v = texture.flip_v;
-                        let uploaded = upload_texture(&device, &queue, &texture)?;
-                        let view = uploaded.create_view(&Default::default());
-                        if is_panel {
-                            panels.insert(name.to_ascii_uppercase(), uploaded);
-                        }
-                        textures.insert(cache_key, (view.clone(), flip_v, false, false));
-                        view
-                    }
-                } else {
-                    upload_texture(
-                        &device,
-                        &queue,
-                        &texture::Texture::rgba(1, 1, vec![255; 4], false),
-                    )?
-                    .create_view(&Default::default())
-                };
-                let metallic = material::linear_texture(
-                    &device,
-                    &queue,
-                    aircraft,
-                    texture_root,
-                    compressed,
-                    &mut textures,
-                    material.metallic_texture.as_deref(),
-                )?;
-                let normal_map = material::linear_texture(
-                    &device,
-                    &queue,
-                    aircraft,
-                    texture_root,
-                    compressed,
-                    &mut textures,
-                    material.normal_texture.as_deref(),
-                )?;
-                let emissive = material::texture(
-                    &device,
-                    &queue,
-                    aircraft,
-                    texture_root,
-                    compressed,
-                    &mut textures,
-                    material.emissive_texture.as_deref(),
-                    true,
-                )?;
-                let frames = normal_map.as_ref().map(|_| tangent::frames(mesh));
-                let vertices: Vec<_> = mesh
-                    .vertices
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| Vertex {
-                        position: v.position,
-                        normal: v.normal,
-                        uv: v.uv,
-                        tangent: frames.as_ref().map_or([0.0; 4], |values| values[i]),
-                    })
-                    .collect();
-                let uniform = DrawUniform {
-                    model: Mat4::IDENTITY.to_cols_array_2d(),
-                    normal: Mat4::IDENTITY.to_cols_array_2d(),
-                    diffuse: if material.diffuse_texture.is_some() && material.pbr.is_none() {
-                        [1.0, 1.0, 1.0, material.source.diffuse[3]]
-                    } else {
-                        material.source.diffuse
-                    },
-                    settings: [
-                        if flip_v { 1.0 } else { 0.0 },
-                        0.0,
-                        if material.source.flags & 0x00400000 != 0 {
-                            material.source.alpha_test_threshold / 255.0
-                        } else {
-                            0.0
-                        },
-                        if material.source.flags & 0x00400000 != 0 {
-                            material.source.alpha_test_function as f32
-                        } else {
-                            8.0
-                        },
-                    ],
-                    pbr: material.pbr.as_ref().map_or([0.0; 4], |pbr| {
-                        [
-                            pbr.metallic.clamp(0.0, 1.0),
-                            1.0 - pbr.smoothness.clamp(0.0, 1.0),
-                            1.0,
-                            if let Some((_, metallic_flip, _, _)) = &metallic {
-                                if *metallic_flip == flip_v { 1.0 } else { 2.0 }
-                            } else {
-                                0.0
-                            },
-                        ]
-                    }),
-                    normal_settings: {
-                        let mut settings = normal_map.as_ref().map_or(
-                            [0.0; 4],
-                            |(_, normal_flip, alpha, signed)| {
-                                let scale = if material.pbr.is_none()
-                                    && material.source.bump_scale.is_finite()
-                                    && material.source.bump_scale > 0.0
-                                {
-                                    material.source.bump_scale
-                                } else {
-                                    1.0
-                                };
-                                [
-                                    1.0,
-                                    if *normal_flip == flip_v {
-                                        -scale
-                                    } else {
-                                        scale
-                                    },
-                                    material::normal_encoding(*alpha, *signed),
-                                    0.0,
-                                ]
-                            },
-                        );
-                        settings[3] = emissive.as_ref().map_or(0.0, |(_, emissive_flip, _, _)| {
-                            material::emissive_mode(
-                                material.source.flags,
-                                material.source.flags2,
-                                material.pbr.is_some(),
-                                *emissive_flip != flip_v,
-                            )
-                        });
-                        settings
-                    },
-                };
-                draws.push(make_draw(
-                    &device,
-                    &draw_layout,
-                    &sampler,
-                    &view,
-                    DrawData {
-                        vertices: &vertices,
-                        indices: &mesh.indices,
-                        transform: transforms[mesh.node],
-                        uniform,
-                        blended: material.source.source_blend != 2
-                            || material.source.destination_blend != 1,
-                        node: Some(mesh.node),
-                        pipeline: pipeline_index,
-                        metallic_map: metallic.as_ref().map(|(view, _, _, _)| view),
-                        normal_map: normal_map.as_ref().map(|(view, _, _, _)| view),
-                        emissive_map: emissive.as_ref().map(|(view, _, _, _)| view),
-                    },
-                ));
-            }
-            Ok(draws)
-        };
-        let exterior = upload(&aircraft.exterior, None)?;
+        let exterior = uploader.upload(
+            &device,
+            &queue,
+            &draw_layout,
+            &sampler,
+            &aircraft.exterior,
+            &aircraft.texture_directories,
+            Some(aircraft),
+        )?;
         let interior = if let Some(interior) = &aircraft.interior {
-            upload(interior, None)?
+            uploader.upload(
+                &device,
+                &queue,
+                &draw_layout,
+                &sampler,
+                interior,
+                &aircraft.texture_directories,
+                Some(aircraft),
+            )?
         } else {
             Vec::new()
         };
         let mut scenery_draws = Vec::new();
         for object in objects {
             anyhow::ensure!(object.transform.is_finite(), "invalid scenery transform");
-            for mut draw in upload(&object.model, Some(&object.textures))? {
+            for mut draw in uploader.upload(
+                &device,
+                &queue,
+                &draw_layout,
+                &sampler,
+                &object.model,
+                std::slice::from_ref(&object.textures),
+                None,
+            )? {
                 draw.transform = object.transform * draw.transform;
                 draw.uniform.settings[1] = 2.0;
                 draw.node = None;
@@ -894,28 +682,14 @@ impl Renderer {
             depth_write: false,
             double_sided: true,
         };
-        let photo_pipeline = if let Some(&index) = pipeline_indices.get(&photo_key) {
-            index
-        } else {
-            let index = pipelines.len();
-            pipelines.push(pipeline(photo_key)?);
-            pipeline_indices.insert(photo_key, index);
-            index
-        };
+        let photo_pipeline = uploader.pipeline(&device, photo_key)?;
         let additive_key = PipelineKey {
             source: 5,
             destination: 2,
             depth_write: false,
             double_sided: true,
         };
-        let additive_pipeline = if let Some(&index) = pipeline_indices.get(&additive_key) {
-            index
-        } else {
-            let index = pipelines.len();
-            pipelines.push(pipeline(additive_key)?);
-            pipeline_indices.insert(additive_key, index);
-            index
-        };
+        let additive_pipeline = uploader.pipeline(&device, additive_key)?;
         let (placement_statics, placement_dynamics) = placements::build(
             &device,
             &draw_layout,
@@ -1150,13 +924,14 @@ impl Renderer {
             depth,
             multisampled_color,
             sample_count,
-            pipelines,
+            uploader,
+            dynamic: Vec::new(),
+            next_dynamic: 1,
             sky,
             camera_buffer,
             camera_bind,
             exterior,
             interior,
-            panels,
             ground,
             terrain_draws,
             draw_layout,
@@ -1198,7 +973,7 @@ impl Renderer {
     }
 
     pub fn update_panel(&self, name: &str, width: u32, height: u32, pixels: &[u8]) -> Result<()> {
-        let Some(texture) = self.panels.get(name) else {
+        let Some(texture) = self.uploader.panels.get(name) else {
             return Ok(());
         };
         anyhow::ensure!(
@@ -1372,6 +1147,20 @@ impl Renderer {
             self.queue
                 .write_buffer(&draw.buffer, 0, bytemuck::bytes_of(&draw.uniform));
         }
+        for dynamic in &mut self.dynamic {
+            for (draw, node) in dynamic.draws.iter_mut().zip(&dynamic.nodes) {
+                let (transform, normal) = dynamic::dynamic_uniform(
+                    dynamic.origin,
+                    dynamic.rotation,
+                    *node,
+                    camera.position,
+                );
+                draw.uniform.model = transform.to_cols_array_2d();
+                draw.uniform.normal = normal.to_cols_array_2d();
+                self.queue
+                    .write_buffer(&draw.buffer, 0, bytemuck::bytes_of(&draw.uniform));
+            }
+        }
         let mut transparent: Vec<_> = draws.iter().filter(|d| d.visible && d.blended).collect();
         transparent.sort_by(|a, b| {
             let distance = |d: &Draw| {
@@ -1421,7 +1210,7 @@ impl Renderer {
             self.sky.draw(&mut pass, has_clouds);
             pass.set_bind_group(2, self.sky.cloud_bind(), &[]);
             let draw_one = |pass: &mut wgpu::RenderPass<'_>, draw: &Draw| {
-                pass.set_pipeline(&self.pipelines[draw.pipeline]);
+                pass.set_pipeline(&self.uploader.pipelines[draw.pipeline]);
                 pass.set_bind_group(1, &draw.bind, &[]);
                 pass.set_vertex_buffer(0, draw.vertices.slice(..));
                 pass.set_index_buffer(draw.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -1464,7 +1253,31 @@ impl Renderer {
             for draw in draws.iter().filter(|d| d.visible && !d.blended) {
                 draw_one(&mut pass, draw);
             }
+            for dynamic in &self.dynamic {
+                for draw in dynamic.draws.iter().filter(|d| d.visible && !d.blended) {
+                    draw_one(&mut pass, draw);
+                }
+            }
             for draw in transparent {
+                draw_one(&mut pass, draw);
+            }
+            let mut dynamic_transparent: Vec<_> = self
+                .dynamic
+                .iter()
+                .flat_map(|dynamic| {
+                    dynamic
+                        .draws
+                        .iter()
+                        .filter(|d| d.visible && d.blended)
+                        .map(move |draw| (dynamic.origin, draw))
+                })
+                .collect();
+            dynamic_transparent.sort_by(|a, b| {
+                (b.0 - camera.position)
+                    .length_squared()
+                    .total_cmp(&(a.0 - camera.position).length_squared())
+            });
+            for (_, draw) in dynamic_transparent {
                 draw_one(&mut pass, draw);
             }
             for dynamic in &self.placement_dynamics {

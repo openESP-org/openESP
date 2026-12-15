@@ -11,12 +11,14 @@
 //! The hub owns no simulator state. The app polls it once per frame
 //! with its variables, and client reader threads only move packets.
 
+mod ai;
 mod calls;
 mod client_data;
 mod facilities;
 mod pipe;
 mod weather;
 
+pub use ai::{AiCreate, AiKind, AiObject, AiPosition};
 pub use calls::{CameraOffset, MenuItem, Overlay, OverlayText};
 use esp_script::{Host, Reference, Value};
 use esp_sim::variables::Variables;
@@ -40,9 +42,12 @@ pub const SUPPORTED: &[&str] = &[
     "SimConnect_CameraSetRelative6DOF (offset applied by the app; bank rolls the view)",
     "SimConnect_AddToDataDefinition",
     "SimConnect_ClearDataDefinition",
-    "SimConnect_RequestDataOnSimObject (user object, all periods, changed and tagged flags)",
-    "SimConnect_RequestDataOnSimObjectType (user aircraft only; other types return no packets)",
-    "SimConnect_SetDataOnSimObject (numeric and fixed string datums, L: variables)",
+    "SimConnect_RequestDataOnSimObject (user and AI objects, all periods, changed and tagged flags)",
+    "SimConnect_RequestDataOnSimObjectType (user and AI aircraft; radius filters AI objects)",
+    "SimConnect_SetDataOnSimObject (user and released AI objects; numeric and fixed string datums, L: variables)",
+    "SimConnect_AICreateNonATCAircraft / AICreateParkedATCAircraft / AICreateSimulatedObject (model loaded by title; assigned object id, CREATE_OBJECT_FAILED when the title or model cannot load)",
+    "SimConnect_AIReleaseControl / AIRemoveObject (owner only)",
+    "SimConnect_AICreateEnrouteATCAircraft and AISetAircraftFlightPlan return exceptions (no flight plan or ATC model)",
     "SimConnect_SubscribeToSystemEvent",
     "SimConnect_UnsubscribeFromSystemEvent",
     "SimConnect_MapClientDataNameToID",
@@ -103,6 +108,7 @@ const RECV_EVENT_FILENAME: u32 = 6;
 
 // SIMCONNECT_EXCEPTION values used here.
 const EXCEPTION_ERROR: u32 = 1;
+const EXCEPTION_ILLEGAL_OPERATION: u32 = 25;
 const EXCEPTION_UNRECOGNIZED_ID: u32 = 3;
 const EXCEPTION_UNOPENED: u32 = 4;
 const EXCEPTION_VERSION_MISMATCH: u32 = 5;
@@ -198,6 +204,7 @@ pub struct Frame<'a> {
     pub weather_stations: &'a [WeatherStation],
 }
 
+#[derive(Clone)]
 struct Datum {
     name: String,
     unit: Option<String>,
@@ -208,6 +215,7 @@ struct Datum {
 
 struct Request {
     define_id: u32,
+    object: u32,
     period: u32,
     flags: u32,
     origin: u32,
@@ -260,6 +268,11 @@ pub struct Hub {
     camera: Option<(u64, CameraOffset)>,
     menu_items: Vec<(u64, MenuItem)>,
     text: Option<calls::TextState>,
+    ai_objects: Vec<ai::ObjectState>,
+    ai_pending: HashMap<u64, ai::PendingCreate>,
+    ai_queue: Vec<AiCreate>,
+    next_ai_token: u64,
+    next_object_id: u32,
 }
 
 impl Default for Hub {
@@ -284,6 +297,11 @@ impl Hub {
             camera: None,
             menu_items: Vec::new(),
             text: None,
+            ai_objects: Vec::new(),
+            ai_pending: HashMap::new(),
+            ai_queue: Vec::new(),
+            next_ai_token: 1,
+            next_object_id: 1,
         }
     }
 
@@ -343,6 +361,7 @@ impl Hub {
                     self.sessions.insert(id, Session::default());
                 }
                 Message::Closed(id) => {
+                    self.clear_ai(id);
                     self.writers.remove(&id);
                     self.sessions.remove(&id);
                     if self.camera.is_some_and(|(owner, _)| owner == id) {
@@ -504,6 +523,7 @@ impl Hub {
                     self.camera = None;
                 }
                 self.clear_overlay(client);
+                self.clear_ai(client);
             }
             REQUEST_NOTIFICATION_GROUP => {
                 // Events are requested for dialog mode, which never
@@ -530,7 +550,12 @@ impl Hub {
                     return self.exception(client, EXCEPTION_ERROR, send_id, 0);
                 };
                 if object != OBJECT_USER {
-                    return self.exception(client, EXCEPTION_UNRECOGNIZED_ID, send_id, 0);
+                    let exception = if self.ai_state(object).is_some() {
+                        EXCEPTION_ILLEGAL_OPERATION
+                    } else {
+                        EXCEPTION_UNRECOGNIZED_ID
+                    };
+                    return self.exception(client, exception, send_id, 0);
                 }
                 let name = self
                     .sessions
@@ -668,7 +693,7 @@ impl Hub {
                     fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6],
                     fields[7],
                 );
-                if object != OBJECT_USER {
+                if object != OBJECT_USER && self.ai_state(object).is_none() {
                     return self.exception(client, EXCEPTION_UNRECOGNIZED_ID, send_id, 0);
                 }
                 if period > 4 {
@@ -692,6 +717,7 @@ impl Hub {
                         request_id,
                         Request {
                             define_id,
+                            object,
                             period,
                             flags,
                             origin,
@@ -717,7 +743,7 @@ impl Hub {
                 let Some(fields) = fields else {
                     return self.exception(client, EXCEPTION_ERROR, send_id, 0);
                 };
-                let (request_id, define_id, _radius, object_type) =
+                let (request_id, define_id, radius, object_type) =
                     (fields[0], fields[1], fields[2], fields[3]);
                 let known = self
                     .sessions
@@ -726,22 +752,29 @@ impl Hub {
                 if !known {
                     return self.exception(client, EXCEPTION_DEFINITION_ERROR, send_id, 0);
                 }
-                // The user aircraft is the only object in the world.
-                // Other types honestly return no packets.
-                if matches!(object_type, 0..=2) {
-                    self.send_by_type(client, request_id, define_id, variables, frame);
-                } else if object_type > 5 {
+                if object_type <= 5 {
+                    self.send_by_type(
+                        client,
+                        request_id,
+                        define_id,
+                        radius,
+                        object_type,
+                        variables,
+                        frame,
+                    );
+                } else {
                     self.exception(client, EXCEPTION_INVALID_ENUM, send_id, 0);
                 }
             }
-            SET_DATA => self.set_data(client, send_id, body, variables),
+            SET_DATA => self.set_data(client, send_id, body, variables, frame),
             SUBSCRIBE_SYSTEM_EVENT => {
                 let (Some(event_id), Some(name)) = (body_u32(body, 0), body_string(body, 4)) else {
                     return self.exception(client, EXCEPTION_ERROR, send_id, 0);
                 };
-                // Events that cannot happen here (crash, flight load,
-                // object add/remove with no AI traffic) are accepted
-                // and simply never fire, as on a quiet real server.
+                // Events that cannot happen here (crash, flight
+                // load) are accepted and simply never fire, as on
+                // a quiet real server. ObjectAdded and
+                // ObjectRemoved fire for AI objects.
                 if !matches!(
                     name.to_ascii_lowercase().as_str(),
                     "frame"
@@ -863,7 +896,14 @@ impl Hub {
         let _ = frame;
     }
 
-    fn set_data(&mut self, client: u64, send_id: u32, body: &[u8], variables: &mut Variables) {
+    fn set_data(
+        &mut self,
+        client: u64,
+        send_id: u32,
+        body: &[u8],
+        variables: &mut Variables,
+        frame: Frame<'_>,
+    ) {
         // DefineID, ObjectID, Flags, Reserved, cbUnitSize, data.
         let fields: Option<Vec<u32>> = (0..5).map(|index| body_u32(body, index * 4)).collect();
         let Some(fields) = fields else {
@@ -871,7 +911,7 @@ impl Hub {
         };
         let (define_id, object) = (fields[0], fields[1]);
         if object != OBJECT_USER {
-            return self.exception(client, EXCEPTION_UNRECOGNIZED_ID, send_id, 0);
+            return self.set_ai_data(client, send_id, define_id, object, body, frame);
         }
         let definition: Vec<(String, Option<String>, u32)> = self
             .sessions
@@ -920,11 +960,106 @@ impl Hub {
         }
     }
 
+    fn set_ai_data(
+        &mut self,
+        client: u64,
+        send_id: u32,
+        define_id: u32,
+        object: u32,
+        body: &[u8],
+        frame: Frame<'_>,
+    ) {
+        let Some(state) = self.ai_state(object) else {
+            return self.exception(client, EXCEPTION_UNRECOGNIZED_ID, send_id, 0);
+        };
+        if state.owner != client || !state.object.released {
+            return self.exception(client, EXCEPTION_ILLEGAL_OPERATION, send_id, 0);
+        }
+        let definition: Vec<Datum> = self
+            .sessions
+            .get(&client)
+            .and_then(|session| session.definitions.get(&define_id))
+            .cloned()
+            .unwrap_or_default();
+        if definition.is_empty() {
+            return self.exception(client, EXCEPTION_DEFINITION_ERROR, send_id, 0);
+        }
+        // Parse and check the whole definition before applying
+        // any of it, so a bad datum cannot half-move an object.
+        enum SetValue {
+            Number(f64),
+            Text(String),
+        }
+        let mut values = Vec::with_capacity(definition.len());
+        let mut offset = 20usize;
+        for datum in &definition {
+            let size = data_size(datum.data_type);
+            let Some(bytes) = body.get(offset..offset + size) else {
+                return self.exception(client, EXCEPTION_ERROR, send_id, 0);
+            };
+            offset += size;
+            if matches!(datum.data_type, 15 | 16) {
+                return self.exception(client, EXCEPTION_INVALID_DATA_TYPE, send_id, 0);
+            }
+            if is_string_type(datum.data_type) {
+                if datum_category(&datum.name).1.eq_ignore_ascii_case("TITLE") {
+                    return self.exception(client, EXCEPTION_ILLEGAL_OPERATION, send_id, 0);
+                }
+                values.push(SetValue::Text(c_string(bytes)));
+            } else {
+                let value = match datum.data_type {
+                    1 => f64::from(i32::from_le_bytes(bytes.try_into().expect("4 bytes"))),
+                    2 => i64::from_le_bytes(bytes.try_into().expect("8 bytes")) as f64,
+                    3 => f64::from(f32::from_le_bytes(bytes.try_into().expect("4 bytes"))),
+                    _ => f64::from_le_bytes(bytes.try_into().expect("8 bytes")),
+                };
+                if !value.is_finite() {
+                    return self.exception(client, EXCEPTION_ERROR, send_id, 0);
+                }
+                values.push(SetValue::Number(value));
+            }
+        }
+        let before = self.ai_state(object).expect("checked").object.position;
+        let mut trial = before;
+        for (datum, value) in definition.iter().zip(&values) {
+            if let SetValue::Number(value) = value {
+                let name = datum_category(&datum.name).1.to_ascii_uppercase();
+                match name.as_str() {
+                    "PLANE LATITUDE" | "GPS POSITION LAT" => trial.latitude_deg = *value,
+                    "PLANE LONGITUDE" | "GPS POSITION LON" => trial.longitude_deg = *value,
+                    _ => {}
+                }
+            }
+        }
+        if !(-90.0..=90.0).contains(&trial.latitude_deg)
+            || !(-540.0..=540.0).contains(&trial.longitude_deg)
+        {
+            return self.exception(client, EXCEPTION_ERROR, send_id, 0);
+        }
+        let Some(state) = self
+            .ai_objects
+            .iter_mut()
+            .find(|state| state.object.id == object)
+        else {
+            return;
+        };
+        for (datum, value) in definition.iter().zip(values) {
+            match value {
+                SetValue::Number(value) => state.set(datum, value),
+                SetValue::Text(text) => state.set_string(datum, text),
+            }
+        }
+        state.moved(before, frame.simulation_seconds);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn send_by_type(
         &mut self,
         client: u64,
         request_id: u32,
         define_id: u32,
+        radius: u32,
+        object_type: u32,
         variables: &mut Variables,
         frame: Frame<'_>,
     ) {
@@ -932,21 +1067,72 @@ impl Hub {
             .sessions
             .get(&client)
             .and_then(|session| session.definitions.get(&define_id))
+            .cloned()
         else {
             return;
         };
-        let mut payload = Vec::new();
-        for datum in definition {
-            let value = read_datum(variables, &datum.name, datum.unit.as_deref(), frame);
-            payload.extend(encode_datum(datum, value, frame, variables));
+        // SIMCONNECT_SIMOBJECT_TYPE: user, all, aircraft,
+        // helicopter, boat, ground. Simulated objects carry no
+        // category here, so they appear under all only; boat
+        // and ground return no packets.
+        let user_position = (
+            read_datum(variables, "PLANE LATITUDE", Some("degrees"), frame),
+            read_datum(variables, "PLANE LONGITUDE", Some("degrees"), frame),
+        );
+        let mut targets: Vec<u32> = Vec::new();
+        if matches!(object_type, 0..=2) {
+            targets.push(OBJECT_USER);
         }
-        let count = definition.len() as u32;
-        let mut packet = recv_header(RECV_SIMOBJECT_DATA_BYTYPE);
-        for value in [request_id, OBJECT_USER, define_id, 0, 1, 1, count] {
-            packet.extend(value.to_le_bytes());
+        for state in &self.ai_objects {
+            let included = match object_type {
+                1 => true,
+                2 => state.object.kind != AiKind::Simulated && !state.helicopter,
+                3 => state.helicopter,
+                _ => false,
+            };
+            if !included {
+                continue;
+            }
+            if radius > 0
+                && let (Some(latitude), Some(longitude)) = user_position
+            {
+                let position = state.object.position;
+                let north = (position.latitude_deg - latitude).to_radians() * 6_371_000.0;
+                let east = (position.longitude_deg - longitude).to_radians()
+                    * 6_371_000.0
+                    * latitude.to_radians().cos();
+                if north.hypot(east) > f64::from(radius) {
+                    continue;
+                }
+            }
+            targets.push(state.object.id);
         }
-        packet.extend(payload);
-        self.send(client, finish(packet));
+        let out_of = targets.len() as u32;
+        for (index, object) in targets.into_iter().enumerate() {
+            let mut payload = Vec::new();
+            for datum in &definition {
+                if object == OBJECT_USER {
+                    let value = read_datum(variables, &datum.name, datum.unit.as_deref(), frame);
+                    payload.extend(encode_datum(datum, value, frame, variables));
+                } else if let Some(state) = self.ai_state(object) {
+                    payload.extend(state.encode(datum, frame));
+                }
+            }
+            let mut packet = recv_header(RECV_SIMOBJECT_DATA_BYTYPE);
+            for value in [
+                request_id,
+                object,
+                define_id,
+                0,
+                index as u32 + 1,
+                out_of,
+                definition.len() as u32,
+            ] {
+                packet.extend(value.to_le_bytes());
+            }
+            packet.extend(payload);
+            self.send(client, finish(packet));
+        }
     }
 
     fn periodic(&mut self, client: u64, variables: &mut Variables, frame: Frame<'_>) {
@@ -1004,8 +1190,11 @@ impl Hub {
             }
         }
         let define_id = request.define_id;
+        let object = request.object;
         let flags = request.flags;
-        let Some(definition) = session.definitions.get(&define_id) else {
+        let sent = request.sent;
+        let last_values = request.last_values.clone();
+        let Some(definition) = session.definitions.get(&define_id).cloned() else {
             return;
         };
         let changed_only = flags & 1 != 0;
@@ -1014,29 +1203,46 @@ impl Hub {
         let mut count = 0u32;
         let mut values = Vec::with_capacity(definition.len());
         for (index, datum) in definition.iter().enumerate() {
-            let value = read_datum(variables, &datum.name, datum.unit.as_deref(), frame);
+            let value = if object == OBJECT_USER {
+                read_datum(variables, &datum.name, datum.unit.as_deref(), frame)
+            } else {
+                self.ai_state(object)
+                    .and_then(|state| state.read(datum, frame))
+            };
             values.push(value);
-            let changed = match (value, request.last_values.get(index).copied().flatten()) {
+            let changed = match (value, last_values.get(index).copied().flatten()) {
                 (Some(now), Some(before)) => (now - before).abs() > f64::from(datum.epsilon.abs()),
                 _ => true,
             };
-            if changed_only && !changed && request.sent > 0 {
+            if changed_only && !changed && sent > 0 {
                 continue;
             }
             if tagged {
                 payload.extend(datum.datum_id.to_le_bytes());
             }
-            payload.extend(encode_datum(datum, value, frame, variables));
+            if object == OBJECT_USER {
+                payload.extend(encode_datum(datum, value, frame, variables));
+            } else if let Some(state) = self.ai_state(object) {
+                payload.extend(state.encode(datum, frame));
+            }
             count += 1;
         }
-        request.last_values = values;
-        request.last_second = frame.simulation_seconds.floor() as i64;
+        if let Some(request) = self
+            .sessions
+            .get_mut(&client)
+            .and_then(|session| session.requests.get_mut(&request_id))
+        {
+            request.last_values = values;
+            request.last_second = frame.simulation_seconds.floor() as i64;
+            if count > 0 {
+                request.sent += 1;
+            }
+        }
         if count == 0 {
             return;
         }
-        request.sent += 1;
         let mut packet = recv_header(RECV_SIMOBJECT_DATA);
-        for value in [request_id, OBJECT_USER, define_id, flags, 1, 1, count] {
+        for value in [request_id, object, define_id, flags, 1, 1, count] {
             packet.extend(value.to_le_bytes());
         }
         packet.extend(payload);
