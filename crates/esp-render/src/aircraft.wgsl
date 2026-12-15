@@ -230,6 +230,78 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
             * max(dot(n, normalize(camera.moon.xyz)), 0.0)
             * camera.moon.w * night * 0.10;
     }
+    // Wet ground and water. Terrain vertex colour marks water by
+    // its blue land class; pavement and terrain darken as they soak
+    // and pick up a sun and sky reflection, so a wet runway shines
+    // toward a low sun instead of staying matte grey.
+    let mode = draw.settings.y;
+    let ground_surface = select(0.0, 1.0, mode > 0.5 && mode < 5.5);
+    let water = select(0.0, 1.0, mode > 2.5 && mode < 5.5)
+        * smoothstep(0.04, 0.12, input.tangent.b - input.tangent.r);
+    let wet = camera.rain.w * ground_surface * (1.0 - water);
+    if ground_surface > 0.0 && (wet > 0.01 || water > 0.01) {
+        lit *= 1.0 - 0.38 * wet;
+        let world_xz = input.camera_relative_position.xz + camera.ground.xy;
+        var surface_n = n;
+        if water > 0.01 {
+            // Two scrolling wave trains, faster and rougher as the
+            // wind rises; the gradient perturbs the normal so the
+            // glint breaks into sparkle instead of a smooth blob.
+            let chop = 0.35 + clamp(camera.ground.w / 10.0, 0.0, 1.2);
+            let t = camera.world.z;
+            let phase_a = world_xz.x * 0.55 + world_xz.y * 0.21 + t * (1.1 + chop);
+            let phase_b = world_xz.x * -0.34 + world_xz.y * 0.83 - t * (0.8 + chop * 0.7);
+            let phase_c = (world_xz.x + world_xz.y) * 1.7 + t * 2.3;
+            let gradient = vec2(
+                cos(phase_a) * 0.55 + cos(phase_b) * -0.34 + cos(phase_c) * 0.6,
+                cos(phase_a) * 0.21 + cos(phase_b) * 0.83 + cos(phase_c) * 0.6,
+            ) * 0.055 * chop;
+            surface_n = normalize(mix(n, normalize(vec3(gradient.x, 1.0, gradient.y)), water));
+        }
+        let view = normalize(-input.camera_relative_position);
+        let fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(surface_n, view), 0.0), 5.0);
+        let reflectivity = water + wet * 0.8;
+        let sun_half = normalize(normalize(camera.sun.xyz) + view);
+        let shininess = mix(48.0, 260.0, water);
+        let glint = pow(max(dot(surface_n, sun_half), 0.0), shininess);
+        lit += sun_transmittance * glint * fresnel * reflectivity
+            * daylight * cloud_light * mix(1.4, 3.2, water);
+        if camera.moon.w > 0.01 {
+            let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
+            let moon_half = normalize(normalize(camera.moon.xyz) + view);
+            let moon_glint = pow(max(dot(surface_n, moon_half), 0.0), shininess);
+            lit += vec3(0.55, 0.65, 0.85) * moon_glint * fresnel * reflectivity
+                * camera.moon.w * night * 0.9;
+        }
+        // Sky reflection at grazing angles, the wet sheen that
+        // makes pavement read as soaked even away from the sun.
+        let reflected = reflect(-view, surface_n);
+        lit += haze_colour(reflected) * fresnel * reflectivity * 0.55;
+    }
+    // Rain splashes: expanding rings on flat ground near the
+    // camera, anchored to world cells so they stay put.
+    if camera.lighting.z > 0.0 && ground_surface > 0.0 && n.y > 0.6 {
+        let distance = length(input.camera_relative_position);
+        if distance < 80.0 {
+            let world_xz = input.camera_relative_position.xz + camera.ground.xy;
+            let cell_size = 0.45;
+            let cell = floor(world_xz / cell_size);
+            let seed = precipitation_hash(cell + vec2(9.0, 4.0));
+            if seed < camera.lighting.z {
+                let centre = vec2(
+                    precipitation_hash(cell + vec2(1.0, 8.0)),
+                    precipitation_hash(cell + vec2(6.0, 2.0)),
+                );
+                let phase = fract(camera.world.z * (1.4 + seed) + seed * 11.0);
+                let radius = phase * 0.17;
+                let d = length(fract(world_xz / cell_size) - centre) * cell_size;
+                let ring = (1.0 - smoothstep(0.0, 0.035, abs(d - radius))) * (1.0 - phase);
+                let fade = 1.0 - smoothstep(25.0, 80.0, distance);
+                lit += vec3(ring * camera.lighting.z * fade
+                    * mix(0.05, 0.30, daylight));
+            }
+        }
+    }
     for (var i = 0; i < 8; i += 1) {
         let light = camera.spotlights[i];
         if light[2].w <= 0.0 { continue; }
