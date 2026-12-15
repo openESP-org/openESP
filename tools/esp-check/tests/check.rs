@@ -216,6 +216,7 @@ fn good_bgl() -> Vec<u8> {
         (3, 1, 1, airport_payload()),
         (0x25, 1, 1, placed_payload(guid)),
         (0x2b, 5, 1, library_payload(guid)),
+        (0x2e, 1, 1, vec![0u8; 20]),
     ])
 }
 
@@ -231,6 +232,7 @@ fn clean_scenery_folder_and_bgl_file_exit_zero() {
         "1 BGL file(s)",
         "airports: 1 (1 runway(s), 1 parking stand(s), 0 helipad(s))",
         "TEST: 1 runway(s), 1 parking stand(s)",
+        "exclusion rectangles: 1",
         "placed objects: 1 (1 library,",
         "model library: 1 model(s)",
         "result: ok",
