@@ -51,6 +51,17 @@ pub(crate) fn indexed_name(name: &str, prefix: &str) -> Result<Option<u32>, Valu
         .map_err(|_| ValueError::Index(name.into()))
 }
 
+/// Comma-separated fields with trailing empty fields dropped, so a
+/// list written as `18,` or `1, 2, 3,` reads as its real entries.
+/// Interior empty fields stay and fail numeric parsing as before.
+pub(crate) fn fields(value: &str) -> Vec<&str> {
+    let mut fields: Vec<&str> = value.split(',').collect();
+    while fields.last().is_some_and(|field| field.trim().is_empty()) {
+        fields.pop();
+    }
+    fields
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid {0} text")]
@@ -108,8 +119,46 @@ impl Config {
                     break;
                 }
             }
-            normalized.push_str(&line[..end]);
-            normalized.push('\n');
+            let line = line[..end].trim();
+            // Real packages carry separator and comment lines FSX
+            // ignores: dashed rules, ==== banners, # notes and bare
+            // words with no key. Dropping them here keeps the keys
+            // after them visible instead of letting the ini parser
+            // swallow or choke on the line.
+            let separator = line.len() >= 3
+                && line
+                    .chars()
+                    .all(|c| matches!(c, '-' | '_' | '=' | '*' | '~' | '+' | '#' | ' '));
+            if line.is_empty() || separator || line.starts_with('#') {
+                normalized.push('\n');
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('[') {
+                // Tolerate spaces inside the brackets and trailing
+                // junk after them. A missing closing bracket stays
+                // malformed and the ini parser reports it.
+                match rest.split_once(']') {
+                    Some((name, _)) => {
+                        normalized.push('[');
+                        normalized.push_str(name.trim());
+                        normalized.push_str("]\n");
+                    }
+                    None => {
+                        normalized.push_str(line);
+                        normalized.push('\n');
+                    }
+                }
+                continue;
+            }
+            match line.split_once('=') {
+                Some((key, value)) => {
+                    normalized.push_str(key.trim());
+                    normalized.push('=');
+                    normalized.push_str(value);
+                    normalized.push('\n');
+                }
+                None => normalized.push('\n'),
+            }
         }
         let sections = Ini::load_from_str_opt(
             &normalized,
@@ -173,6 +222,30 @@ mod tests {
             ["..\\Shared\\texture"]
         );
         assert_eq!(config.values("fltsim.0", "model").collect::<Vec<_>>(), [""]);
+    }
+
+    #[test]
+    fn tolerates_separators_spaces_and_case() {
+        let config = Config::parse(
+            "[ WEIGHT_AND_BALANCE ]\n// weights\nstation_load.0 = 100, 2, 0, -1\n----------------------------------------------------------- \n//Dry Operating Weight\n-----------------------------------------------------------\nempty_weight=90927\\t\\t\\t\\t// CFM version\nreference_datum_position = 0.0000, 0, 0,\nempty_weight_CG_position=0.63,0,0\n====\n# note\nbare words\n[Flaps.0]\ntype=1,\nflaps-position.0=0\nflaps-position.1=18,\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.number("weight_and_balance", "EMPTY_WEIGHT").unwrap(),
+            Some(90927.0)
+        );
+        assert_eq!(
+            config
+                .value("Weight_And_Balance", "reference_datum_position")
+                .unwrap(),
+            Some("0.0000, 0, 0,")
+        );
+        let points = super::aircraft::ReferencePoints::from_config(&config).unwrap();
+        assert_eq!(points.datum_feet, Some([0.0, 0.0, 0.0]));
+        assert_eq!(points.empty_cg_feet, Some([0.63, 0.0, 0.0]));
+        let flaps = super::aircraft::flaps(&config).unwrap();
+        assert_eq!(flaps[0].positions[1].angle, 18.0);
+        assert_eq!(super::loading::stations(&config).unwrap()[0].pounds, 100.0);
     }
 
     #[test]

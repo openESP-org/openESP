@@ -1,4 +1,4 @@
-use super::{Config, ValueError, indexed_name};
+use super::{Config, ValueError, fields, indexed_name};
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -92,9 +92,23 @@ fn invalid(section: &str, key: &str, value: &str) -> ValueError {
 }
 
 pub(super) fn parse_number(section: &str, key: &str, value: &str) -> Result<f64, ValueError> {
-    value
-        .trim()
-        .parse::<f64>()
+    // Tolerate a trailing comma and literal \t escapes authors leave
+    // after a number for alignment, as in `empty_weight=90927\t\t`.
+    let mut text = value.trim();
+    loop {
+        let stripped = text
+            .trim_end()
+            .trim_end_matches(',')
+            .trim_end()
+            .strip_suffix("\\t")
+            .or_else(|| text.trim_end().strip_suffix("\\r"))
+            .unwrap_or_else(|| text.trim_end().trim_end_matches(',').trim_end());
+        if stripped == text {
+            break;
+        }
+        text = stripped;
+    }
+    text.parse::<f64>()
         .ok()
         .filter(|value| value.is_finite())
         .ok_or_else(|| invalid(section, key, value))
@@ -115,17 +129,15 @@ pub(super) fn vector(
     let Some(value) = config.value(section, key)? else {
         return Ok(None);
     };
-    let mut fields = value.split(',');
-    let mut next = || {
-        fields
-            .next()
-            .ok_or_else(|| invalid(section, key, value))
-            .and_then(|value| parse_number(section, key, value))
-    };
-    let result = [next()?, next()?, next()?];
-    if fields.next().is_some() {
+    let fields = fields(value);
+    if fields.len() != 3 {
         return Err(invalid(section, key, value));
     }
+    let result = [
+        parse_number(section, key, fields[0])?,
+        parse_number(section, key, fields[1])?,
+        parse_number(section, key, fields[2])?,
+    ];
     Ok(Some(result))
 }
 
@@ -212,9 +224,7 @@ mod tests {
                     .is_err()
             );
         }
-        for value in [
-            "", "1,2", "1,2,3,", "1,2,3,4", "NaN,2,3", "1,inf,3", "1,2,no",
-        ] {
+        for value in ["", "1,2", "1,2,3,4", "NaN,2,3", "1,inf,3", "1,2,no"] {
             let config = Config::parse(&format!("[views]\neyepoint={value}")).unwrap();
             assert!(matches!(
                 Views::from_config(&config),

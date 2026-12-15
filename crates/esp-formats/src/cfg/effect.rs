@@ -1,5 +1,5 @@
 //! Decode the emitter and particle fields in FSX and Prepar3D effect files.
-use super::{Config, ValueError, indexed_name};
+use super::{Config, ValueError, fields, indexed_name};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Particle {
@@ -43,7 +43,7 @@ fn values<const N: usize>(
     let Some(value) = config.value(section, key)? else {
         return Ok(default);
     };
-    let fields = value.split(',').map(str::trim).collect::<Vec<_>>();
+    let fields = fields(value).into_iter().map(str::trim).collect::<Vec<_>>();
     if fields.len() != N {
         return Err(invalid(section, key, value));
     }

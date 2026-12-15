@@ -1,5 +1,5 @@
 //! Helicopter-specific aircraft.cfg fields, in their authored units.
-use super::{Config, ValueError, camera};
+use super::{Config, ValueError, camera, fields};
 
 #[derive(Debug, PartialEq)]
 pub struct MainRotor {
@@ -73,8 +73,8 @@ fn governor_pid(config: &Config) -> Result<Option<[f64; 5]>, ValueError> {
     let Some(value) = config.value("helicopter", "governor_pid")? else {
         return Ok(None);
     };
-    let values = value
-        .split(',')
+    let values = fields(value)
+        .into_iter()
         .map(|item| camera::parse_number("helicopter", "governor_pid", item))
         .collect::<Result<Vec<_>, _>>()?;
     values

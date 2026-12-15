@@ -1,4 +1,4 @@
-use super::{Config, ValueError, camera::parse_number, indexed_name};
+use super::{Config, ValueError, camera::parse_number, fields, indexed_name};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Station {
@@ -85,14 +85,13 @@ fn numbers<const N: usize>(
     value: &str,
     description: bool,
 ) -> Result<[f64; N], ValueError> {
-    let mut fields = value.split(',');
-    let mut result = [0.0; N];
-    for number in &mut result {
-        let field = fields.next().ok_or_else(|| invalid(section, key, value))?;
-        *number = parse_number(section, key, field)?;
-    }
-    if !description && fields.next().is_some() {
+    let fields = fields(value);
+    if fields.len() < N || (!description && fields.len() != N) {
         return Err(invalid(section, key, value));
+    }
+    let mut result = [0.0; N];
+    for (number, field) in result.iter_mut().zip(&fields) {
+        *number = parse_number(section, key, field)?;
     }
     Ok(result)
 }
