@@ -37,10 +37,21 @@ impl Curve {
                 && points
                     .iter()
                     .all(|p| p.input.is_finite() && p.output.is_finite())
-                && points.windows(2).all(|p| p[0].input < p[1].input),
+                && points.windows(2).all(|p| p[0].input <= p[1].input),
             "invalid AIR curve"
         );
-        Ok(Self(points))
+        // Real AIR files repeat an input (the A320 lift-Mach curve
+        // lists Mach 1.6 four times). Keep the last output for a
+        // repeated input so interpolation stays well defined.
+        let mut deduped: Vec<Point> = Vec::with_capacity(points.len());
+        for point in points {
+            match deduped.last_mut() {
+                Some(last) if last.input == point.input => last.output = point.output,
+                _ => deduped.push(point),
+            }
+        }
+        ensure!(deduped.len() >= 2, "invalid AIR curve");
+        Ok(Self(deduped))
     }
 
     pub fn sample(&self, value: f64) -> f64 {
@@ -89,15 +100,33 @@ impl Grid {
         ensure!(
             [&row_inputs, &column_inputs]
                 .iter()
-                .all(|axis| axis.windows(2).all(|p| p[0] < p[1])),
+                .all(|axis| axis.windows(2).all(|p| p[0] <= p[1])),
+            "invalid AIR surface axes"
+        );
+        // Repeated axis inputs keep the last row or column, matching
+        // curve handling.
+        let keep = |axis: &[f64]| {
+            (0..axis.len())
+                .filter(|&i| i + 1 == axis.len() || axis[i] != axis[i + 1])
+                .collect::<Vec<_>>()
+        };
+        let kept_rows = keep(&row_inputs);
+        let kept_columns = keep(&column_inputs);
+        ensure!(
+            kept_rows.len() >= 2 && kept_columns.len() >= 2,
             "invalid AIR surface axes"
         );
         Ok(Self {
             corner: values[0],
-            rows: row_inputs,
-            columns: column_inputs,
-            values: (1..rows)
-                .flat_map(|r| values[r * columns + 1..(r + 1) * columns].iter().copied())
+            rows: kept_rows.iter().map(|&r| row_inputs[r]).collect(),
+            columns: kept_columns.iter().map(|&c| column_inputs[c]).collect(),
+            values: kept_rows
+                .iter()
+                .flat_map(|&r| {
+                    kept_columns
+                        .iter()
+                        .map(move |&c| values[(r + 1) * columns + c + 1])
+                })
                 .collect(),
         })
     }
@@ -125,14 +154,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_nonfinite_surfaces_and_duplicate_axes() {
+    fn rejects_nonfinite_surfaces_and_decreasing_axes() {
         let mut values = [0.0f64, 0.0, 1.0, 0.0, 1.0, 2.0, 1.0, 3.0, 4.0];
-        for (index, value) in [(0, f64::NAN), (4, f64::INFINITY), (2, 0.0), (6, 0.0)] {
+        for (index, value) in [(0, f64::NAN), (4, f64::INFINITY), (2, -1.0), (6, -1.0)] {
             let old = values[index];
             values[index] = value;
             assert!(Grid::from_values(3, 3, &values).is_err());
             values[index] = old;
         }
+    }
+
+    #[test]
+    fn duplicate_curve_and_surface_inputs_keep_last() {
+        let curve = Curve::from_values(&[
+            (0.0, 1.0),
+            (1.6, 0.9),
+            (1.6, 0.8),
+            (1.6, 0.7),
+            (1.6, 0.6),
+            (2.0, 0.5),
+        ])
+        .unwrap();
+        assert!((curve.sample(1.6) - 0.6).abs() < 1e-12);
+        assert!((curve.sample(1.8) - 0.55).abs() < 1e-12);
+        assert!(Curve::from_values(&[(1.0, 0.0), (1.0, 1.0)]).is_err());
+        assert!(Curve::from_values(&[(2.0, 0.0), (1.0, 1.0)]).is_err());
+        // Duplicate column input 1 and row input 10: last wins.
+        let grid = Grid::from_values(
+            4,
+            4,
+            &[
+                0.0, 0.0, 1.0, 1.0, //
+                0.0, 0.0, 10.0, 20.0, //
+                10.0, 0.0, 100.0, 200.0, //
+                10.0, 0.0, 110.0, 220.0,
+            ],
+        )
+        .unwrap();
+        assert_eq!(grid.sample(10.0, 1.0), 220.0);
+        assert_eq!(grid.sample(5.0, 0.5), 60.0);
     }
 
     #[test]
