@@ -1,15 +1,11 @@
 //! Persistent index of scanned scenery BGL files, so startup does not
-//! re-probe every folder and re-parse every airport file. An entry is
-//! reused only while the file size and modification time are unchanged.
-//! A missing, corrupt or outdated index is ignored and rebuilt; the
-//! index is a cache, never a source of truth.
-use esp_formats::bgl::{
-    airport::{
-        Airport, Apron, DeleteAirport, DeletedRunway, Helipad, Runway, TaxiParking, TaxiPath,
-        TaxiPoint,
-    },
-    qmid::Bounds,
-};
+//! re-probe every folder and re-parse every airport file. Entries hold
+//! file metadata, header bounds and airport summaries; full airport
+//! records are parsed only for the selected airport. An entry is reused
+//! only while the file size and modification time are unchanged. A
+//! missing, corrupt or outdated index is ignored and rebuilt; the index
+//! is a cache, never a source of truth.
+use esp_formats::bgl::{airport::Airport, qmid::Bounds};
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
@@ -27,8 +23,7 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
-    pub(super) fn of(path: &Path) -> Option<Self> {
-        let metadata = std::fs::metadata(path).ok()?;
+    pub(super) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
         let modified = metadata.modified().ok()?;
         let (mtime_secs, mtime_nanos) = match modified.duration_since(std::time::UNIX_EPOCH) {
             Ok(duration) => (
@@ -59,10 +54,67 @@ pub(super) struct ObjectEntry {
     pub(super) library: bool,
 }
 
+/// What airport selection needs to know about one airport record
+/// without parsing its geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct AirportSummary {
+    ident: [u8; 16],
+    ident_len: u8,
+    pub(super) latitude: f64,
+    pub(super) longitude: f64,
+    pub(super) elevation_m: f64,
+    pub(super) runways: u32,
+    pub(super) helipads: u32,
+}
+
+impl AirportSummary {
+    pub(super) fn from_airport(airport: &Airport) -> Self {
+        Self::from_parts(
+            &airport.ident,
+            airport.latitude,
+            airport.longitude,
+            airport.elevation_m,
+            airport.runways.len() as u32,
+            airport.helipads.len() as u32,
+        )
+        .expect("BGL airport idents are at most five characters")
+    }
+
+    fn from_parts(
+        ident: &str,
+        latitude: f64,
+        longitude: f64,
+        elevation_m: f64,
+        runways: u32,
+        helipads: u32,
+    ) -> Option<Self> {
+        let bytes = ident.as_bytes();
+        if bytes.len() > 16 {
+            return None;
+        }
+        let mut stored = [0u8; 16];
+        stored[..bytes.len()].copy_from_slice(bytes);
+        Some(Self {
+            ident: stored,
+            ident_len: bytes.len() as u8,
+            latitude,
+            longitude,
+            elevation_m,
+            runways,
+            helipads,
+        })
+    }
+
+    pub(super) fn ident(&self) -> &str {
+        std::str::from_utf8(&self.ident[..usize::from(self.ident_len)])
+            .expect("ident was stored from text")
+    }
+}
+
 #[derive(Clone)]
 struct Entry {
     stamp: Stamp,
-    airports: Vec<Airport>,
+    airports: Vec<AirportSummary>,
     object: Option<ObjectEntry>,
 }
 
@@ -135,11 +187,19 @@ impl Index {
         self.path.is_some()
     }
 
+    /// Index key for a path: absolute, but not canonicalized, so a scan
+    /// does not pay a syscall per file. The same folder reached through
+    /// a symlink simply gets its own entries.
     pub(super) fn key(path: &Path) -> String {
-        std::fs::canonicalize(path)
-            .unwrap_or_else(|_| path.to_path_buf())
-            .to_string_lossy()
-            .into_owned()
+        if path.is_absolute() {
+            path.to_string_lossy().into_owned()
+        } else {
+            std::env::current_dir()
+                .map(|dir| dir.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        }
     }
 
     /// Cached scan result for a file whose stamp still matches.
@@ -147,7 +207,7 @@ impl Index {
         &mut self,
         key: &str,
         stamp: Option<Stamp>,
-    ) -> Option<(Vec<Airport>, Option<ObjectEntry>)> {
+    ) -> Option<(Vec<AirportSummary>, Option<ObjectEntry>)> {
         let entry =
             stamp.and_then(|stamp| self.entries.get(key).filter(|entry| entry.stamp == stamp));
         match entry {
@@ -166,7 +226,7 @@ impl Index {
         &mut self,
         key: String,
         stamp: Option<Stamp>,
-        airports: Vec<Airport>,
+        airports: Vec<AirportSummary>,
         object: Option<ObjectEntry>,
     ) {
         let Some(stamp) = stamp else {
@@ -186,14 +246,13 @@ impl Index {
     /// Drop entries for files that vanished from a scanned directory.
     /// Entries for other directories stay: they may be scanned later.
     pub(super) fn retain_directory(&mut self, directory: &Path, seen: &HashSet<String>) {
-        let directory = Self::key(directory);
+        let prefix = format!("{}{}", Self::key(directory), std::path::MAIN_SEPARATOR);
         let before = self.entries.len();
-        self.entries.retain(|key, _| {
-            seen.contains(key)
-                || Path::new(key)
-                    .parent()
-                    .is_none_or(|parent| parent.to_string_lossy() != directory.as_str())
-        });
+        self.entries
+            .retain(|key, _| match key.strip_prefix(&prefix) {
+                Some(rest) if !rest.contains(std::path::MAIN_SEPARATOR) => seen.contains(key),
+                _ => true,
+            });
         self.dirty |= self.entries.len() != before;
     }
 
@@ -277,9 +336,6 @@ impl Writer {
     fn bool(&mut self, value: bool) {
         self.u8(u8::from(value));
     }
-    fn u16(&mut self, value: u16) {
-        self.0.extend(value.to_le_bytes());
-    }
     fn u32(&mut self, value: u32) {
         self.0.extend(value.to_le_bytes());
     }
@@ -288,9 +344,6 @@ impl Writer {
     }
     fn i64(&mut self, value: i64) {
         self.0.extend(value.to_le_bytes());
-    }
-    fn f32(&mut self, value: f32) {
-        self.u32(value.to_bits());
     }
     fn f64(&mut self, value: f64) {
         self.u64(value.to_bits());
@@ -339,97 +392,17 @@ fn encode(entries: &HashMap<String, Entry>) -> Vec<u8> {
         }
         writer.count(&entry.airports);
         for airport in &entry.airports {
-            encode_airport(&mut writer, airport);
+            writer.text(airport.ident());
+            writer.f64(airport.latitude);
+            writer.f64(airport.longitude);
+            writer.f64(airport.elevation_m);
+            writer.u32(airport.runways);
+            writer.u32(airport.helipads);
         }
     }
     let sum = checksum(&writer.0);
     writer.u64(sum);
     writer.0
-}
-
-fn encode_airport(writer: &mut Writer, airport: &Airport) {
-    writer.text(&airport.ident);
-    writer.f64(airport.latitude);
-    writer.f64(airport.longitude);
-    writer.f64(airport.elevation_m);
-    writer.count(&airport.runways);
-    for runway in &airport.runways {
-        writer.u8(runway.primary_number);
-        writer.u8(runway.primary_designator);
-        writer.u8(runway.secondary_number);
-        writer.u8(runway.secondary_designator);
-        writer.u16(runway.surface);
-        writer.f64(runway.latitude);
-        writer.f64(runway.longitude);
-        writer.f64(runway.elevation_m);
-        writer.f32(runway.length_m);
-        writer.f32(runway.width_m);
-        writer.f32(runway.heading_deg);
-    }
-    writer.count(&airport.helipads);
-    for pad in &airport.helipads {
-        writer.u8(pad.surface);
-        writer.u8(pad.kind);
-        writer.bool(pad.transparent);
-        writer.bool(pad.closed);
-        writer.f64(pad.latitude);
-        writer.f64(pad.longitude);
-        writer.f64(pad.elevation_m);
-        writer.f32(pad.length_m);
-        writer.f32(pad.width_m);
-        writer.f32(pad.heading_deg);
-    }
-    writer.count(&airport.taxi_points);
-    for point in &airport.taxi_points {
-        writer.f64(point.latitude);
-        writer.f64(point.longitude);
-        writer.u8(point.kind);
-    }
-    writer.count(&airport.taxi_parkings);
-    for parking in &airport.taxi_parkings {
-        writer.f64(parking.latitude);
-        writer.f64(parking.longitude);
-        writer.f32(parking.heading_deg);
-    }
-    writer.count(&airport.taxi_paths);
-    for path in &airport.taxi_paths {
-        writer.u16(path.start);
-        writer.u16(path.end);
-        writer.u8(path.kind);
-        writer.u8(path.surface);
-        writer.f32(path.width_m);
-        writer.bool(path.draw_surface);
-        writer.bool(path.centerline);
-    }
-    writer.count(&airport.aprons);
-    for apron in &airport.aprons {
-        writer.u8(apron.surface);
-        writer.bool(apron.draw_surface);
-        writer.count(&apron.vertices);
-        for (latitude, longitude) in &apron.vertices {
-            writer.f64(*latitude);
-            writer.f64(*longitude);
-        }
-        writer.count(&apron.indices);
-        for index in &apron.indices {
-            writer.u16(*index);
-        }
-    }
-    match &airport.delete {
-        None => writer.bool(false),
-        Some(delete) => {
-            writer.bool(true);
-            writer.u16(delete.flags);
-            writer.count(&delete.runways);
-            for runway in &delete.runways {
-                writer.u8(runway.surface);
-                writer.u8(runway.primary_number);
-                writer.u8(runway.secondary_number);
-                writer.u8(runway.primary_designator);
-                writer.u8(runway.secondary_designator);
-            }
-        }
-    }
 }
 
 struct Reader<'a> {
@@ -458,9 +431,6 @@ impl<'a> Reader<'a> {
             _ => Err("index holds an invalid flag".into()),
         }
     }
-    fn u16(&mut self) -> Result<u16, String> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
-    }
     fn u32(&mut self) -> Result<u32, String> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
@@ -469,9 +439,6 @@ impl<'a> Reader<'a> {
     }
     fn i64(&mut self) -> Result<i64, String> {
         Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-    fn f32(&mut self) -> Result<f32, String> {
-        Ok(f32::from_bits(self.u32()?))
     }
     fn f64(&mut self) -> Result<f64, String> {
         Ok(f64::from_bits(self.u64()?))
@@ -545,7 +512,17 @@ fn decode(bytes: &[u8]) -> Result<HashMap<String, Entry>, String> {
         } else {
             None
         };
-        let airports = reader.list(100_000, decode_airport)?;
+        let airports = reader.list(100_000, |reader| {
+            AirportSummary::from_parts(
+                &reader.text()?,
+                reader.f64()?,
+                reader.f64()?,
+                reader.f64()?,
+                reader.u32()?,
+                reader.u32()?,
+            )
+            .ok_or_else(|| "index holds an implausible airport ident".to_string())
+        })?;
         entries.insert(
             key,
             Entry {
@@ -561,164 +538,12 @@ fn decode(bytes: &[u8]) -> Result<HashMap<String, Entry>, String> {
     Ok(entries)
 }
 
-fn decode_airport(reader: &mut Reader<'_>) -> Result<Airport, String> {
-    Ok(Airport {
-        ident: reader.text()?,
-        latitude: reader.f64()?,
-        longitude: reader.f64()?,
-        elevation_m: reader.f64()?,
-        runways: reader.list(10_000, |reader| {
-            Ok(Runway {
-                primary_number: reader.u8()?,
-                primary_designator: reader.u8()?,
-                secondary_number: reader.u8()?,
-                secondary_designator: reader.u8()?,
-                surface: reader.u16()?,
-                latitude: reader.f64()?,
-                longitude: reader.f64()?,
-                elevation_m: reader.f64()?,
-                length_m: reader.f32()?,
-                width_m: reader.f32()?,
-                heading_deg: reader.f32()?,
-            })
-        })?,
-        helipads: reader.list(10_000, |reader| {
-            Ok(Helipad {
-                surface: reader.u8()?,
-                kind: reader.u8()?,
-                transparent: reader.bool()?,
-                closed: reader.bool()?,
-                latitude: reader.f64()?,
-                longitude: reader.f64()?,
-                elevation_m: reader.f64()?,
-                length_m: reader.f32()?,
-                width_m: reader.f32()?,
-                heading_deg: reader.f32()?,
-            })
-        })?,
-        taxi_points: reader.list(1_000_000, |reader| {
-            Ok(TaxiPoint {
-                latitude: reader.f64()?,
-                longitude: reader.f64()?,
-                kind: reader.u8()?,
-            })
-        })?,
-        taxi_parkings: reader.list(1_000_000, |reader| {
-            Ok(TaxiParking {
-                latitude: reader.f64()?,
-                longitude: reader.f64()?,
-                heading_deg: reader.f32()?,
-            })
-        })?,
-        taxi_paths: reader.list(1_000_000, |reader| {
-            Ok(TaxiPath {
-                start: reader.u16()?,
-                end: reader.u16()?,
-                kind: reader.u8()?,
-                surface: reader.u8()?,
-                width_m: reader.f32()?,
-                draw_surface: reader.bool()?,
-                centerline: reader.bool()?,
-            })
-        })?,
-        aprons: reader.list(100_000, |reader| {
-            Ok(Apron {
-                surface: reader.u8()?,
-                draw_surface: reader.bool()?,
-                vertices: reader.list(1_000_000, |reader| Ok((reader.f64()?, reader.f64()?)))?,
-                indices: reader.list(1_000_000, |reader| reader.u16())?,
-            })
-        })?,
-        delete: if reader.bool()? {
-            Some(DeleteAirport {
-                flags: reader.u16()?,
-                runways: reader.list(10_000, |reader| {
-                    Ok(DeletedRunway {
-                        surface: reader.u8()?,
-                        primary_number: reader.u8()?,
-                        secondary_number: reader.u8()?,
-                        primary_designator: reader.u8()?,
-                        secondary_designator: reader.u8()?,
-                    })
-                })?,
-            })
-        } else {
-            None
-        },
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn airport() -> Airport {
-        Airport {
-            ident: "LTFO".into(),
-            latitude: 41.168,
-            longitude: 40.835,
-            elevation_m: 12.5,
-            runways: vec![Runway {
-                primary_number: 6,
-                primary_designator: 0,
-                secondary_number: 24,
-                secondary_designator: 0,
-                surface: 1,
-                latitude: 41.168,
-                longitude: 40.835,
-                elevation_m: 12.5,
-                length_m: 3000.0,
-                width_m: 45.0,
-                heading_deg: 60.0,
-            }],
-            helipads: vec![Helipad {
-                surface: 1,
-                kind: 1,
-                transparent: true,
-                closed: false,
-                latitude: 41.17,
-                longitude: 40.84,
-                elevation_m: 12.5,
-                length_m: 30.0,
-                width_m: 20.0,
-                heading_deg: 0.0,
-            }],
-            taxi_points: vec![TaxiPoint {
-                latitude: 41.168,
-                longitude: 40.835,
-                kind: 1,
-            }],
-            taxi_parkings: vec![TaxiParking {
-                latitude: 41.169,
-                longitude: 40.836,
-                heading_deg: 90.0,
-            }],
-            taxi_paths: vec![TaxiPath {
-                start: 0,
-                end: 0,
-                kind: 3,
-                surface: 1,
-                width_m: 20.0,
-                draw_surface: true,
-                centerline: true,
-            }],
-            aprons: vec![Apron {
-                surface: 1,
-                draw_surface: true,
-                vertices: vec![(41.168, 40.835), (41.169, 40.836)],
-                indices: vec![0, 1, 0],
-            }],
-            delete: Some(DeleteAirport {
-                flags: 1 << 2,
-                runways: vec![DeletedRunway {
-                    surface: 1,
-                    primary_number: 18,
-                    secondary_number: 36,
-                    primary_designator: 0,
-                    secondary_designator: 0,
-                }],
-            }),
-        }
+    fn airport() -> AirportSummary {
+        AirportSummary::from_parts("LTFO", 41.168, 40.835, 12.5, 1, 1).unwrap()
     }
 
     #[test]

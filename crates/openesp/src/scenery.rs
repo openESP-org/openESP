@@ -205,7 +205,8 @@ struct Placed {
 /// Files within one layer share its priority: exclusion rectangles remove
 /// placements from lower layers only, and a model GUID in a higher layer
 /// replaces the same GUID below it.
-#[allow(clippy::too_many_arguments)]
+/// Default-radius entry kept for callers that do not set a radius.
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn objects(
     layers: &[Vec<PathBuf>],
     texture_directory: Option<&Path>,
