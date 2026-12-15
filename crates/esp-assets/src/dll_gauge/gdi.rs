@@ -300,6 +300,7 @@ extern "win64" fn delete_object(handle: usize) -> i32 {
     with_state(|state| state.gdi.objects.remove(&handle).is_some() as i32).unwrap_or(0)
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors the GDI blit calls
 fn blit(
     dest: usize,
     x: i32,
@@ -438,8 +439,20 @@ extern "win64" fn rectangle(dc: usize, left: i32, top: i32, right: i32, bottom: 
             let mut image = dc.image.lock().unwrap();
             fill_rect(&mut image, left, top, right - left, bottom - top, brush);
             line(&mut image, (left, top), (right - 1, top), pen, width);
-            line(&mut image, (right - 1, top), (right - 1, bottom - 1), pen, width);
-            line(&mut image, (right - 1, bottom - 1), (left, bottom - 1), pen, width);
+            line(
+                &mut image,
+                (right - 1, top),
+                (right - 1, bottom - 1),
+                pen,
+                width,
+            );
+            line(
+                &mut image,
+                (right - 1, bottom - 1),
+                (left, bottom - 1),
+                pen,
+                width,
+            );
             line(&mut image, (left, bottom - 1), (left, top), pen, width);
         }
     });
@@ -530,8 +543,12 @@ fn draw_text(dc: usize, x: i32, y: i32, text: &str) -> i32 {
         let Some(dc) = state.gdi.dc(dc) else {
             return 0;
         };
-        let (color, bk, transparent, height) =
-            (dc.text_color, dc.bk_color, dc.bk_transparent, dc.font_height.abs().max(8));
+        let (color, bk, transparent, height) = (
+            dc.text_color,
+            dc.bk_color,
+            dc.bk_transparent,
+            dc.font_height.abs().max(8),
+        );
         let mut image = dc.image.lock().unwrap();
         if let Some(font) = font {
             use ab_glyph::{Font, PxScale, ScaleFont};
@@ -618,12 +635,7 @@ fn text_extent(text: &str, size: *mut i32) -> i32 {
     1
 }
 
-extern "win64" fn text_extent_a(
-    _dc: usize,
-    text: *const u8,
-    count: i32,
-    size: *mut i32,
-) -> i32 {
+extern "win64" fn text_extent_a(_dc: usize, text: *const u8, count: i32, size: *mut i32) -> i32 {
     let mut text = unsafe { shim_string(text) }.unwrap_or_default();
     if count >= 0 {
         text.truncate(count as usize);
@@ -631,12 +643,7 @@ extern "win64" fn text_extent_a(
     text_extent(&text, size)
 }
 
-extern "win64" fn text_extent_w(
-    _dc: usize,
-    text: *const u16,
-    count: i32,
-    size: *mut i32,
-) -> i32 {
+extern "win64" fn text_extent_w(_dc: usize, text: *const u16, count: i32, size: *mut i32) -> i32 {
     let mut text = unsafe { shim_wide_string(text) }.unwrap_or_default();
     if count >= 0 {
         text = text.chars().take(count as usize).collect();
@@ -686,7 +693,11 @@ fn dib_pixels(info: *const u8, bits: *const u8) -> Option<RgbaImage> {
             for col in 0..width as u32 {
                 let at = bits.add(source_row as usize * stride + col as usize * bytes_per_pixel);
                 let (b, g, r) = (*at, *at.add(1), *at.add(2));
-                let a = if bytes_per_pixel == 4 { *at.add(3) } else { 255 };
+                let a = if bytes_per_pixel == 4 {
+                    *at.add(3)
+                } else {
+                    255
+                };
                 image.put_pixel(col, row, Rgba([r, g, b, a]));
             }
         }
@@ -749,7 +760,8 @@ extern "win64" fn stretch_dibits(
         let mut image = dc.image.lock().unwrap();
         for row in 0..h {
             for col in 0..w {
-                let sx = (col * source.width() as i32 / w.max(1)).clamp(0, source.width() as i32 - 1);
+                let sx =
+                    (col * source.width() as i32 / w.max(1)).clamp(0, source.width() as i32 - 1);
                 let sy =
                     (row * source.height() as i32 / h.max(1)).clamp(0, source.height() as i32 - 1);
                 let pixel = source.get_pixel(sx as u32, sy as u32).0;
@@ -867,14 +879,24 @@ extern "win64" fn load_image_w(
     load_bitmap_w(instance, name)
 }
 
-extern "win64" fn message_box_a(_window: usize, text: *const u8, caption: *const u8, _kind: u32) -> i32 {
+extern "win64" fn message_box_a(
+    _window: usize,
+    text: *const u8,
+    caption: *const u8,
+    _kind: u32,
+) -> i32 {
     let text = unsafe { shim_string(text) }.unwrap_or_default();
     let caption = unsafe { shim_string(caption) }.unwrap_or_default();
     with_state(|state| state.note(format!("MessageBox {caption}: {text}")));
     1 // IDOK
 }
 
-extern "win64" fn message_box_w(_window: usize, text: *const u16, caption: *const u16, _kind: u32) -> i32 {
+extern "win64" fn message_box_w(
+    _window: usize,
+    text: *const u16,
+    caption: *const u16,
+    _kind: u32,
+) -> i32 {
     let text = unsafe { shim_wide_string(text) }.unwrap_or_default();
     let caption = unsafe { shim_wide_string(caption) }.unwrap_or_default();
     with_state(|state| state.note(format!("MessageBox {caption}: {text}")));

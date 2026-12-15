@@ -70,7 +70,7 @@ pub fn synthetic_gauge() -> Vec<u8> {
     let str_synth = rva_of(&mut rdata, b"SYNTH\0");
     let str_gauge_name = rva_of(&mut rdata, b"synthetic\0");
     let one = {
-        while rdata.len() % 8 != 0 {
+        while !rdata.len().is_multiple_of(8) {
             rdata.push(0);
         }
         rva_of(&mut rdata, &1.0f64.to_le_bytes())
@@ -78,7 +78,10 @@ pub fn synthetic_gauge() -> Vec<u8> {
 
     // Imports: (dll, functions). IAT slots get RVAs in .rdata.
     let imports: [(&str, &[&str]); 4] = [
-        ("KERNEL32.dll", &["GetTickCount", "DefinitelyMissingFunction"]),
+        (
+            "KERNEL32.dll",
+            &["GetTickCount", "DefinitelyMissingFunction"],
+        ),
         ("USER32.dll", &["GetDC", "ReleaseDC"]),
         (
             "GDI32.dll",
@@ -100,7 +103,7 @@ pub fn synthetic_gauge() -> Vec<u8> {
     rdata.resize(rdata.len() + descriptor_bytes, 0);
     let mut descriptors = Vec::new();
     for (dll, functions) in &imports {
-        while rdata.len() % 8 != 0 {
+        while !rdata.len().is_multiple_of(8) {
             rdata.push(0);
         }
         let ilt_rva = RDATA + rdata.len() as u32;
@@ -110,7 +113,7 @@ pub fn synthetic_gauge() -> Vec<u8> {
         let dll_name_rva = rva_of(&mut rdata, format!("{dll}\0").as_bytes());
         let mut name_rvas = Vec::new();
         for function in *functions {
-            while rdata.len() % 2 != 0 {
+            while !rdata.len().is_multiple_of(2) {
                 rdata.push(0);
             }
             let mut entry = vec![0u8, 0];
@@ -259,7 +262,7 @@ pub fn synthetic_gauge() -> Vec<u8> {
     patch_jump(&mut code, je_draw, draw_at);
 
     // Exports in .rdata: ImportTable, Linkage (alphabetical).
-    while rdata.len() % 4 != 0 {
+    while !rdata.len().is_multiple_of(4) {
         rdata.push(0);
     }
     let export_dir_rva = RDATA + rdata.len() as u32;
@@ -288,7 +291,7 @@ pub fn synthetic_gauge() -> Vec<u8> {
     rdata[names_at + 4..names_at + 8].copy_from_slice(&export_name_linkage.to_le_bytes());
 
     // Relocations for .data pointers.
-    while rdata.len() % 4 != 0 {
+    while !rdata.len().is_multiple_of(4) {
         rdata.push(0);
     }
     let reloc_rva = RDATA + rdata.len() as u32;
@@ -324,11 +327,28 @@ pub fn synthetic_gauge() -> Vec<u8> {
     put32(&mut data, linkage + 28, 0x0000_0900); // FS9LINK_VERSION
     put64(&mut data, linkage + 32, BASE + u64::from(gauge_header));
     put32(&mut data, gauge_header, 700);
-    put64(&mut data, gauge_header + 4, BASE + u64::from(str_gauge_name));
+    put64(
+        &mut data,
+        gauge_header + 4,
+        BASE + u64::from(str_gauge_name),
+    );
     put32(&mut data, gauge_header + 80, 80);
-    put64(&mut data, gauge_header + 132, BASE + u64::from(callback_rva));
+    put64(
+        &mut data,
+        gauge_header + 132,
+        BASE + u64::from(callback_rva),
+    );
 
-    assemble(code, rdata, data, entry_rva, import_dir_rva, export_dir_rva, reloc_rva, reloc_size)
+    assemble(
+        code,
+        rdata,
+        data,
+        entry_rva,
+        import_dir_rva,
+        export_dir_rva,
+        reloc_rva,
+        reloc_size,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

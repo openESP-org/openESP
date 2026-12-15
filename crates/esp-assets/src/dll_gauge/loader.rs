@@ -95,18 +95,15 @@ impl Drop for TrapPage {
     }
 }
 
-pub fn load(
-    state: &Arc<Mutex<ModuleState>>,
-    pe: &Pe<'_>,
-    bytes: &[u8],
-) -> Result<Image> {
+pub fn load(state: &Arc<Mutex<ModuleState>>, pe: &Pe<'_>, bytes: &[u8]) -> Result<Image> {
     if pe.architecture != Architecture::X64 {
         bail!("only 64-bit gauge modules can execute in this process");
     }
     #[cfg(windows)]
     {
+        let _ = bytes;
         let path = state.lock().unwrap().path.clone();
-        return windows::load(state, pe, &path);
+        windows::load(state, pe, &path)
     }
     #[cfg(not(windows))]
     {
@@ -191,26 +188,23 @@ fn manual(state: &Arc<Mutex<ModuleState>>, pe: &Pe<'_>, bytes: &[u8]) -> Result<
         let mut missing: Vec<String> = Vec::new();
         for import in pe.imports() {
             for (index, function) in import.functions.iter().enumerate() {
-                let address = match shim::lookup(
-                    &import.dll,
-                    function.name.as_deref(),
-                    function.ordinal,
-                ) {
-                    Some(address) => address,
-                    None => {
-                        let label = format!(
-                            "{}!{}",
-                            import.dll,
-                            function
-                                .name
-                                .clone()
-                                .unwrap_or_else(|| format!("#{}", function.ordinal.unwrap_or(0)))
-                        );
-                        let id = missing.len();
-                        missing.push(label);
-                        id
-                    }
-                };
+                let address =
+                    match shim::lookup(&import.dll, function.name.as_deref(), function.ordinal) {
+                        Some(address) => address,
+                        None => {
+                            let label = format!(
+                                "{}!{}",
+                                import.dll,
+                                function.name.clone().unwrap_or_else(|| format!(
+                                    "#{}",
+                                    function.ordinal.unwrap_or(0)
+                                ))
+                            );
+                            let id = missing.len();
+                            missing.push(label);
+                            id
+                        }
+                    };
                 let slot = base + import.first_thunk_rva as usize + index * 8;
                 if slot + 8 > base + size {
                     bail!("import address table is outside the image");
@@ -238,10 +232,9 @@ fn manual(state: &Arc<Mutex<ModuleState>>, pe: &Pe<'_>, bytes: &[u8]) -> Result<
             }
             let mut state = state.lock().unwrap();
             state.missing_imports = missing.clone();
-            state.log.push(format!(
-                "{} imports trap if called",
-                missing.len()
-            ));
+            state
+                .log
+                .push(format!("{} imports trap if called", missing.len()));
             // Keep the trap page alive with the module; names are
             // in missing_imports on the LoadedModule.
             state.import_traps = Some(traps);
@@ -263,9 +256,8 @@ fn manual(state: &Arc<Mutex<ModuleState>>, pe: &Pe<'_>, bytes: &[u8]) -> Result<
         // Page protections from section flags.
         for section in &pe.sections {
             let start = base + section.virtual_address as usize;
-            let length = (section.virtual_size.max(section.raw_size) as usize)
-                .div_ceil(4096)
-                * 4096;
+            let length =
+                (section.virtual_size.max(section.raw_size) as usize).div_ceil(4096) * 4096;
             if length > 0 {
                 unsafe {
                     protect(
@@ -287,7 +279,9 @@ fn manual(state: &Arc<Mutex<ModuleState>>, pe: &Pe<'_>, bytes: &[u8]) -> Result<
                     }
                 }
                 for callback in tls.callbacks {
-                    let rva = pe.va_to_rva(callback).context("tls callback outside image")?;
+                    let rva = pe
+                        .va_to_rva(callback)
+                        .context("tls callback outside image")?;
                     unsafe {
                         let callback: unsafe extern "win64" fn(usize, u32, usize) =
                             std::mem::transmute(base + rva as usize);
@@ -356,6 +350,37 @@ unsafe fn unmap(base: usize, size: usize) {
         fn munmap(addr: *mut u8, length: usize) -> i32;
     }
     unsafe { munmap(base as *mut u8, size) };
+}
+
+#[cfg(windows)]
+unsafe fn map(size: usize, write: bool, execute: bool) -> Option<usize> {
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize;
+    }
+    // MEM_COMMIT | MEM_RESERVE; PAGE_EXECUTE_READWRITE or
+    // PAGE_READWRITE for trap stub pages.
+    let protect = if execute {
+        0x40
+    } else if write {
+        0x04
+    } else {
+        0x02
+    };
+    let ptr = unsafe { VirtualAlloc(0, size, 0x3000, protect) };
+    (ptr != 0).then_some(ptr)
+}
+
+#[cfg(windows)]
+unsafe fn protect(_base: usize, _size: usize, _read: bool, _write: bool, _execute: bool) {}
+
+#[cfg(windows)]
+unsafe fn unmap(base: usize, _size: usize) {
+    unsafe extern "system" {
+        fn VirtualFree(addr: usize, size: usize, kind: u32) -> i32;
+    }
+    // MEM_RELEASE; the size must be zero with it. Native images
+    // never reach here, FreeLibrary handles those.
+    unsafe { VirtualFree(base, 0, 0x8000) };
 }
 
 #[cfg(not(any(unix, windows)))]

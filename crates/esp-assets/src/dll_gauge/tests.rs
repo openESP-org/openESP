@@ -79,10 +79,25 @@ fn synthetic_gauge_loads_updates_and_draws() {
     module.update_gauge("synthetic", &mut host);
 
     // module_init named variable and calculator code.
-    assert_eq!(host.vars.get("SYNTHETIC INIT"), Some(&1.0), "{:?}", host.vars);
-    assert_eq!(host.vars.get("SYNTHETIC CALC"), Some(&1.0), "{:?}", host.vars);
+    assert_eq!(
+        host.vars.get("SYNTHETIC INIT"),
+        Some(&1.0),
+        "{:?}",
+        host.vars
+    );
+    assert_eq!(
+        host.vars.get("SYNTHETIC CALC"),
+        Some(&1.0),
+        "{:?}",
+        host.vars
+    );
     // PRE_UPDATE counted twice and read airspeed via calculator.
-    assert_eq!(host.vars.get("SYNTHETIC COUNT"), Some(&2.0), "{:?}", host.vars);
+    assert_eq!(
+        host.vars.get("SYNTHETIC COUNT"),
+        Some(&2.0),
+        "{:?}",
+        host.vars
+    );
     assert_eq!(
         host.vars.get("SYNTHETIC AIRSPEED"),
         Some(&120.0),

@@ -43,10 +43,10 @@ use esp_formats::{
 use esp_script::Host;
 use image::RgbaImage;
 use std::{
-    sync::{Arc, Mutex},
     cell::RefCell,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 pub use host::service;
@@ -109,7 +109,9 @@ pub fn analyze(bytes: &[u8]) -> Result<Loadability> {
         Architecture::X64 => (false, "64-bit gauge on a non x86-64 host".into()),
         Architecture::Other(machine) => (false, format!("unknown machine type {machine:#x}")),
     };
-    let loader_error = module.as_ref().and_then(|module| module.loader_error.clone());
+    let loader_error = module
+        .as_ref()
+        .and_then(|module| module.loader_error.clone());
     let executable = executable && loader_error.is_none();
     let reason = match &loader_error {
         Some(error) => format!("loader data unreadable: {error}"),
@@ -580,5 +582,8 @@ pub(crate) unsafe fn shim_wide_string(ptr: *const u16) -> Option<String> {
 
 pub(crate) fn now_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
 }

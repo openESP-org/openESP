@@ -372,7 +372,14 @@ pub(crate) fn build(is_64: bool, gauges: &[GaugeSpec], resources: bool) -> Fixtu
     let section_table = optional + optional_size as usize;
     // IMAGE_SCN flags: .text code+execute+read, the rest data+read.
     let sections = [
-        (".text", 0x100u32, TEXT_VA, 0x200u32, 0x200u32, 0x6000_0020u32),
+        (
+            ".text",
+            0x100u32,
+            TEXT_VA,
+            0x200u32,
+            0x200u32,
+            0x6000_0020u32,
+        ),
         (
             ".rdata",
             rdata.bytes.len() as u32,

@@ -102,6 +102,12 @@ pub enum DllGaugeOutcome {
     },
 }
 
+type DllGaugeLoad = (
+    Option<Canvas>,
+    Option<DllGaugeReport>,
+    Option<(crate::dll_gauge::LoadedModule, String)>,
+);
+
 fn dll_gauge(
     panel: &Panel,
     gauge: &PanelGauge<'_>,
@@ -110,11 +116,7 @@ fn dll_gauge(
     layout_width: f64,
     layout_height: f64,
     execute: bool,
-) -> Result<(
-    Option<Canvas>,
-    Option<DllGaugeReport>,
-    Option<(crate::dll_gauge::LoadedModule, String)>,
-)> {
+) -> Result<DllGaugeLoad> {
     let reference = gauge.reference;
     match panel.inspect_dll_gauge(reference) {
         Ok(None) => Ok((None, None, None)),
@@ -137,23 +139,19 @@ fn dll_gauge(
                         width: background.image.width(),
                         height: background.image.height(),
                     });
-                    if execute
-                        && loadability
-                            .as_ref()
-                            .is_some_and(|report| report.executable)
-                    {
+                    if execute && loadability.as_ref().is_some_and(|report| report.executable) {
                         match crate::dll_gauge::LoadedModule::load(&dll.path) {
                             Ok(mut module) => {
-                                let native = dll.background.as_ref().map_or((256, 256), |bg| {
-                                    (bg.image.width(), bg.image.height())
-                                });
+                                let native = dll
+                                    .background
+                                    .as_ref()
+                                    .map_or((256, 256), |bg| (bg.image.width(), bg.image.height()));
                                 module.set_canvas_size(&header.name, native.0, native.1);
                                 let aspect = f64::from(native.1) / f64::from(native.0);
                                 let width_mm = gauge
                                     .width
                                     .or_else(|| {
-                                        (header.size_x_mm > 0)
-                                            .then(|| f64::from(header.size_x_mm))
+                                        (header.size_x_mm > 0).then(|| f64::from(header.size_x_mm))
                                     })
                                     .unwrap_or_else(|| {
                                         gauge.height.map_or(f64::from(native.0), |h| h / aspect)
@@ -166,8 +164,7 @@ fn dll_gauge(
                                         dimension(height_mm * f64::from(height) / layout_height)?,
                                     ),
                                     position: (
-                                        (gauge.x * f64::from(width) / layout_width).round()
-                                            as i64,
+                                        (gauge.x * f64::from(width) / layout_width).round() as i64,
                                         (gauge.y * f64::from(height) / layout_height).round()
                                             as i64,
                                     ),
@@ -203,55 +200,57 @@ fn dll_gauge(
                                 .unwrap_or_default(),
                         }
                     } else {
-                    eprintln!(
-                        "dll gauge {reference}: present in {module_file} ({:?}), not executed{}",
-                        dll.module.architecture,
-                        if background.is_some() {
-                            ", static bitmap background drawn"
-                        } else {
-                            ""
-                        }
-                    );
-                    if let Some(background) = &dll.background {
-                        let image = &background.image;
-                        let aspect = f64::from(image.height()) / f64::from(image.width());
-                        let width_mm = gauge
-                            .width
-                            .or_else(|| (header.size_x_mm > 0).then(|| f64::from(header.size_x_mm)))
-                            .unwrap_or_else(|| {
-                                gauge
-                                    .height
-                                    .map_or(f64::from(image.width()), |height| height / aspect)
+                        eprintln!(
+                            "dll gauge {reference}: present in {module_file} ({:?}), not executed{}",
+                            dll.module.architecture,
+                            if background.is_some() {
+                                ", static bitmap background drawn"
+                            } else {
+                                ""
+                            }
+                        );
+                        if let Some(background) = &dll.background {
+                            let image = &background.image;
+                            let aspect = f64::from(image.height()) / f64::from(image.width());
+                            let width_mm = gauge
+                                .width
+                                .or_else(|| {
+                                    (header.size_x_mm > 0).then(|| f64::from(header.size_x_mm))
+                                })
+                                .unwrap_or_else(|| {
+                                    gauge
+                                        .height
+                                        .map_or(f64::from(image.width()), |height| height / aspect)
+                                });
+                            let height_mm = gauge.height.unwrap_or(width_mm * aspect);
+                            canvas = Some(Canvas {
+                                size: (image.width(), image.height()),
+                                target: (
+                                    dimension(width_mm * f64::from(width) / layout_width)?,
+                                    dimension(height_mm * f64::from(height) / layout_height)?,
+                                ),
+                                position: (
+                                    (gauge.x * f64::from(width) / layout_width).round() as i64,
+                                    (gauge.y * f64::from(height) / layout_height).round() as i64,
+                                ),
+                                layers: vec![Layer {
+                                    image: (**image).clone(),
+                                    text: None,
+                                    masks: Vec::new(),
+                                    motion: Vec::new(),
+                                    transform: DAffine2::IDENTITY,
+                                    visible: true,
+                                    conditions: Vec::new(),
+                                }],
+                                cached: None,
+                                fallback: None,
                             });
-                        let height_mm = gauge.height.unwrap_or(width_mm * aspect);
-                        canvas = Some(Canvas {
-                            size: (image.width(), image.height()),
-                            target: (
-                                dimension(width_mm * f64::from(width) / layout_width)?,
-                                dimension(height_mm * f64::from(height) / layout_height)?,
-                            ),
-                            position: (
-                                (gauge.x * f64::from(width) / layout_width).round() as i64,
-                                (gauge.y * f64::from(height) / layout_height).round() as i64,
-                            ),
-                            layers: vec![Layer {
-                                image: (**image).clone(),
-                                text: None,
-                                masks: Vec::new(),
-                                motion: Vec::new(),
-                                transform: DAffine2::IDENTITY,
-                                visible: true,
-                                conditions: Vec::new(),
-                            }],
-                            cached: None,
-                            fallback: None,
-                        });
-                    }
-                    DllGaugeOutcome::PresentNotExecuted {
-                        header,
-                        bitmap_count: dll.bitmap_count,
-                        background,
-                    }
+                        }
+                        DllGaugeOutcome::PresentNotExecuted {
+                            header,
+                            bitmap_count: dll.bitmap_count,
+                            background,
+                        }
                     }
                 }
                 None => {
@@ -565,13 +564,7 @@ impl PanelImage {
     /// Forward a click in panel pixels to executing DLL gauges.
     /// Returns true when a gauge mouse rect handled it; rects are
     /// not walked yet, so this currently logs and returns false.
-    pub fn dll_mouse(
-        &mut self,
-        x: f64,
-        y: f64,
-        flags: u32,
-        host: &mut impl Host,
-    ) -> bool {
+    pub fn dll_mouse(&mut self, x: f64, y: f64, flags: u32, host: &mut impl Host) -> bool {
         let mut handled = false;
         for slot in &self.dll_slots {
             let canvas = &self.gauges[slot.canvas];

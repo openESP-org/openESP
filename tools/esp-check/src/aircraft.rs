@@ -466,6 +466,13 @@ fn dll_gauge_line(dll: &gauge::DllGaugeReport) -> String {
         }
         None => {}
     }
+    match dll.tls_callback_count {
+        Some(count) => line.push_str(&format!(", {count} TLS callback(s)")),
+        None if dll.architecture.is_some() && dll.loader_error.is_none() => {
+            line.push_str(", no TLS")
+        }
+        None => {}
+    }
     if let Some(loadability) = &dll.loadability {
         if loadability.executable {
             line.push_str(&format!(
@@ -494,13 +501,6 @@ fn dll_gauge_line(dll: &gauge::DllGaugeReport) -> String {
             line.push_str(&format!("; not loadable: {}", loadability.reason));
         }
     }
-    match dll.tls_callback_count {
-        Some(count) => line.push_str(&format!(", {count} TLS callback(s)")),
-        None if dll.architecture.is_some() && dll.loader_error.is_none() => {
-            line.push_str(", no TLS")
-        }
-        None => {}
-    }
     line
 }
 
@@ -518,6 +518,7 @@ mod tests {
             imports: vec![
                 Import {
                     dll: "GDI32.dll".into(),
+                    first_thunk_rva: 0,
                     functions: vec![
                         ImportedFunction {
                             name: Some("BitBlt".into()),
@@ -533,6 +534,7 @@ mod tests {
                 },
                 Import {
                     dll: "KERNEL32.dll".into(),
+                    first_thunk_rva: 0,
                     functions: (0..10)
                         .map(|index| ImportedFunction {
                             name: Some(format!("Fn{index}")),

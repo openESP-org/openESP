@@ -586,7 +586,10 @@ extern "win64" fn wide_to_multi(
 ) -> i32 {
     let mut text = unsafe { shim_wide_string(source) }.unwrap_or_default();
     if source_len >= 0 {
-        text = text.chars().take(source_len as *const () as usize).collect();
+        text = text
+            .chars()
+            .take(source_len as *const () as usize)
+            .collect();
     }
     if dest.is_null() || dest_len == 0 {
         return text.len() as i32 + 1;
@@ -698,12 +701,7 @@ extern "win64" fn virtual_free(ptr: usize, _size: usize, _kind: u32) -> i32 {
     free_block(ptr);
     1
 }
-extern "win64" fn virtual_protect(
-    _addr: usize,
-    _size: usize,
-    _protect: u32,
-    old: *mut u32,
-) -> i32 {
+extern "win64" fn virtual_protect(_addr: usize, _size: usize, _protect: u32, old: *mut u32) -> i32 {
     if !old.is_null() {
         unsafe { *old = 0x04 };
     }
@@ -771,7 +769,9 @@ extern "win64" fn crt_memchr(ptr: usize, value: i32, count: usize) -> usize {
         .unwrap_or(0)
 }
 extern "win64" fn crt_strlen(ptr: *const u8) -> usize {
-    unsafe { shim_string(ptr) }.map(|text| text.len()).unwrap_or(0)
+    unsafe { shim_string(ptr) }
+        .map(|text| text.len())
+        .unwrap_or(0)
 }
 extern "win64" fn crt_strnlen(ptr: *const u8, count: usize) -> usize {
     crt_strlen(ptr).min(count)
@@ -910,9 +910,7 @@ fn format_c(format: &str, args: *const usize) -> String {
             }
             's' => {
                 arg += 1;
-                out.push_str(
-                    &unsafe { shim_string(raw as *const u8) }.unwrap_or_default(),
-                );
+                out.push_str(&unsafe { shim_string(raw as *const u8) }.unwrap_or_default());
             }
             'c' => {
                 arg += 1;
@@ -939,7 +937,12 @@ extern "win64" fn crt_sprintf(buffer: *mut u8, format: *const u8, args: usize) -
     write_c_string(buffer, u32::MAX, &text);
     text.len() as i32
 }
-extern "win64" fn crt_sprintf_s(buffer: *mut u8, size: usize, format: *const u8, args: usize) -> i32 {
+extern "win64" fn crt_sprintf_s(
+    buffer: *mut u8,
+    size: usize,
+    format: *const u8,
+    args: usize,
+) -> i32 {
     let Some(format) = (unsafe { shim_string(format) }) else {
         return -1;
     };
@@ -976,7 +979,12 @@ extern "win64" fn crt_vsnprintf(
 ) -> i32 {
     crt_vsprintf_s(buffer, size, format, args)
 }
-extern "win64" fn crt_snprintf(buffer: *mut u8, size: usize, format: *const u8, args: usize) -> i32 {
+extern "win64" fn crt_snprintf(
+    buffer: *mut u8,
+    size: usize,
+    format: *const u8,
+    args: usize,
+) -> i32 {
     let Some(format) = (unsafe { shim_string(format) }) else {
         return -1;
     };
@@ -1117,11 +1125,24 @@ extern "win64" fn errno_ptr() -> *mut i32 {
         .unwrap_or(std::ptr::null_mut())
 }
 
-extern "win64" fn create_event(_security: usize, _manual: i32, _initial: i32, _name: usize) -> usize {
-    note_once("CreateEvent", "events are fake handles; waits return immediately".into());
+extern "win64" fn create_event(
+    _security: usize,
+    _manual: i32,
+    _initial: i32,
+    _name: usize,
+) -> usize {
+    note_once(
+        "CreateEvent",
+        "events are fake handles; waits return immediately".into(),
+    );
     0x2_0000
 }
-extern "win64" fn private_profile_int(_section: usize, _key: usize, default: i32, _file: usize) -> i32 {
+extern "win64" fn private_profile_int(
+    _section: usize,
+    _key: usize,
+    default: i32,
+    _file: usize,
+) -> i32 {
     default
 }
 extern "win64" fn private_profile_string(
@@ -1156,12 +1177,19 @@ extern "win64" fn private_profile_string_w(
     count as u32
 }
 extern "win64" fn terminate_process(_process: usize, _code: u32) -> i32 {
-    note_once("TerminateProcess", "gauge tried to terminate the process; ignored".into());
+    note_once(
+        "TerminateProcess",
+        "gauge tried to terminate the process; ignored".into(),
+    );
     0
 }
 extern "win64" fn wide_strcmp(a: *const u16, b: *const u16) -> i32 {
-    let a = unsafe { shim_wide_string(a) }.unwrap_or_default().to_ascii_lowercase();
-    let b = unsafe { shim_wide_string(b) }.unwrap_or_default().to_ascii_lowercase();
+    let a = unsafe { shim_wide_string(a) }
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let b = unsafe { shim_wide_string(b) }
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     match a.cmp(&b) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
@@ -1169,7 +1197,10 @@ extern "win64" fn wide_strcmp(a: *const u16, b: *const u16) -> i32 {
     }
 }
 extern "win64" fn reg_denied(_a: usize, _b: usize, _c: usize, _d: usize, _e: usize) -> i32 {
-    note_once("registry", "registry access is denied in the gauge shim".into());
+    note_once(
+        "registry",
+        "registry access is denied in the gauge shim".into(),
+    );
     2 // ERROR_FILE_NOT_FOUND
 }
 extern "win64" fn module_file_name_ex(

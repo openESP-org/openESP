@@ -439,7 +439,10 @@ impl Host for DynHost {
     }
 }
 
-fn evaluate(state: &mut ModuleState, code: &str) -> std::result::Result<Option<Value>, esp_script::Error> {
+fn evaluate(
+    state: &mut ModuleState,
+    code: &str,
+) -> std::result::Result<Option<Value>, esp_script::Error> {
     let program = Program::compile(code)?;
     match state.host {
         Some(host) => program.evaluate(&mut DynHost(host.0)),
@@ -448,7 +451,10 @@ fn evaluate(state: &mut ModuleState, code: &str) -> std::result::Result<Option<V
             // against the module store, key events queue.
             struct Local<'a>(&'a mut ModuleState);
             impl Host for Local<'_> {
-                fn read(&mut self, reference: &Reference) -> std::result::Result<Value, esp_script::Error> {
+                fn read(
+                    &mut self,
+                    reference: &Reference,
+                ) -> std::result::Result<Value, esp_script::Error> {
                     match reference.category {
                         'L' => Ok(Value::Number(read_named(self.0, &reference.name))),
                         _ => Err(esp_script::Error::Variable(reference.name.clone())),
