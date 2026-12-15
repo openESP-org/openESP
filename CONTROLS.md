@@ -125,9 +125,8 @@ Axis functions: `aileron`, `elevator`, `rudder`, `throttle`,
 `prop`, `prop1` to `prop4`, `elevator_trim`, `aileron_trim`,
 `rudder_trim`, `flaps`, `spoilers`, `left_brake`, `right_brake`,
 `reverse_thrust`, `reverse_thrust1` to `reverse_thrust4`, and
-`collective`. Collective currently drives the throttle lever,
-which is what FSX helicopters use; there is no helicopter flight
-model yet. An axis for a system the aircraft does not have, such
+`collective`. Collective drives the helicopter collective
+through AXIS_COLLECTIVE_SET, lever scale like throttle. An axis for a system the aircraft does not have, such
 as mixture on a jet, is reported once and otherwise ignored.
 
 Button functions: `brakes`, `left_brake`, `right_brake`,

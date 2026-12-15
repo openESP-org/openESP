@@ -132,9 +132,9 @@ impl ButtonId {
     }
 }
 
-/// A simulator axis a physical axis can drive. `collective` has no
-/// simulator event yet (no helicopter flight model), so it maps to
-/// the throttle lever, which is what FSX helicopters use.
+/// A simulator axis a physical axis can drive. `collective` drives
+/// the helicopter collective through AXIS_COLLECTIVE_SET; on a
+/// fixed-wing aircraft the sim reports it unavailable once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum AxisFunction {
     Aileron,
@@ -263,7 +263,8 @@ impl AxisFunction {
             Self::Aileron => "AXIS_AILERONS_SET",
             Self::Elevator => "AXIS_ELEVATOR_SET",
             Self::Rudder => "AXIS_RUDDER_SET",
-            Self::Throttle | Self::Collective => "AXIS_THROTTLE_SET",
+            Self::Throttle => "AXIS_THROTTLE_SET",
+            Self::Collective => "AXIS_COLLECTIVE_SET",
             Self::Throttle1 => "AXIS_THROTTLE1_SET",
             Self::Throttle2 => "AXIS_THROTTLE2_SET",
             Self::Throttle3 => "AXIS_THROTTLE3_SET",
@@ -1385,6 +1386,6 @@ button stick east gear_toggle
         assert_eq!(AxisFunction::AileronTrim.event_value(-1.0), 0.0);
         assert_eq!(AxisFunction::ReverseThrust.event_value(1.0), 16383.0);
         assert_eq!(AxisFunction::ReverseThrust.event_value(0.0), -16383.0);
-        assert_eq!(AxisFunction::Collective.event(), "AXIS_THROTTLE_SET");
+        assert_eq!(AxisFunction::Collective.event(), "AXIS_COLLECTIVE_SET");
     }
 }

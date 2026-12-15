@@ -21,9 +21,9 @@ exists today:
   systems, and the simulator variables and key events that XML gauges
   and model animations use. Helicopters (engine_type 3) fly on a
   single-main-rotor model built from the aircraft.cfg [helicopter],
-  [mainrotor] and [secondaryrotor] sections: collective on the
-  throttle axis and F1-F4 keys, cyclic on the elevator and aileron
-  axes, pedals on the rudder axis, governed rotor speed with spool
+  [mainrotor] and [secondaryrotor] sections: collective on an assignable
+  collective axis, the throttle axis, or F1-F4 keys, cyclic on the
+  elevator and aileron axes, pedals on the rudder axis, governed rotor speed with spool
   and droop, tail-rotor torque balance, ground effect, skid and
   wheel ground contact, and fuel burn estimated from shaft power.
   Rotor variables include ROTOR RPM PCT, ROTOR RPM, COLLECTIVE
@@ -57,9 +57,17 @@ exists today:
   Rain, snow, windshield droplets, sun and moon discs, stars, aerial
   perspective haze and instanced grass near the ground are rendered.
 - Navigation: airports, VOR, ILS and DME facilities, magnetic variation.
-- A SimConnect-compatible TCP server (`--simconnect-port`) for existing
-  add-on programs, covering data definitions, periodic requests, events
-  and system state. See `SIMCONNECT.md` for the exact subset.
+- Joystick, yoke, pedals and throttle quadrant support with
+  multi-device axis and button assignment, calibration, deadzones,
+  sensitivity curves and per-aircraft profiles in `controls.cfg`.
+  See `CONTROLS.md`.
+- Autogen buildings and trees from `.agn` annotations, streamed in
+  tiles around the aircraft as it flies.
+- A SimConnect-compatible server over TCP (`--simconnect-port`) and,
+  on Windows, a named pipe (`--simconnect-pipe`), covering data
+  definitions, periodic requests, events, client data, weather,
+  airport and navaid facilities, and client menu and text overlays.
+  See `SIMCONNECT.md` for the exact subset.
 
 What is missing, in roughly the order it hurts:
 
