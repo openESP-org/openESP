@@ -1,4 +1,4 @@
-use crate::report::Report;
+use crate::{aircraft::record_model, compat::Feature, report::Report};
 use esp_formats::bgl::{Bgl, Directory, scenery::Definition};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -58,7 +58,36 @@ pub fn check_folder(report: &mut Report, folder: &Path, fsx_root: Option<&Path>)
         Some(path) => report.line("  ", &format!("texture directory: {}", path.display())),
         None => report.line("  ", "texture directory: none found"),
     }
+    scan_vegetation(report, folder);
+    scan_vegetation(report, &directory);
+    if let Some(path) = texture_directory(folder) {
+        scan_vegetation(report, &path);
+    }
     check_files(report, &files, fsx_root);
+}
+
+/// SpeedTree and autogen files sitting in a scenery package. Neither
+/// is rendered here, and v6 replaced SpeedTree outright.
+fn scan_vegetation(report: &mut Report, directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        match path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("srt") => report.record(Feature::SpeedTree),
+            Some("agn" | "spb") => report.record(Feature::AutogenData),
+            _ => {}
+        }
+    }
 }
 
 /// Check a Prepar3D add-on.xml package: report every component and
@@ -93,6 +122,8 @@ pub fn check_addon(report: &mut Report, package: &Path, fsx_root: Option<&Path>)
             return;
         }
     };
+    report.record(Feature::AddonXml);
+    scan_vegetation(report, root);
     report.line(
         "  ",
         &format!(
@@ -109,6 +140,7 @@ pub fn check_addon(report: &mut Report, package: &Path, fsx_root: Option<&Path>)
             match esp_formats::launch::parse(&text) {
                 Ok(entries) => {
                     for entry in entries {
+                        report.record(Feature::LaunchEntry);
                         report.warning(
                             "  ",
                             &format!(
@@ -138,6 +170,7 @@ pub fn check_addon(report: &mut Report, package: &Path, fsx_root: Option<&Path>)
             ),
         );
         if !esp_formats::addon::AddOn::category_known(&component.category) {
+            report.record(Feature::AddonComponent(component.category.clone()));
             report.warning(
                 "    ",
                 &format!("unknown add-on component category {}", component.category),
@@ -157,9 +190,16 @@ pub fn check_addon(report: &mut Report, package: &Path, fsx_root: Option<&Path>)
             continue;
         }
         match component.category.to_ascii_lowercase().as_str() {
-            "scenery" => check_folder(report, &path, fsx_root),
-            "simobjects" => check_simobjects(report, &path, fsx_root),
+            "scenery" => {
+                report.record(Feature::AddonComponent(component.category.clone()));
+                check_folder(report, &path, fsx_root);
+            }
+            "simobjects" => {
+                report.record(Feature::AddonComponent(component.category.clone()));
+                check_simobjects(report, &path, fsx_root);
+            }
             "effects" => {
+                report.record(Feature::EffectFiles);
                 let count = std::fs::read_dir(&path)
                     .map(|entries| {
                         entries
@@ -181,6 +221,7 @@ pub fn check_addon(report: &mut Report, package: &Path, fsx_root: Option<&Path>)
                 );
             }
             "dll" | "exe" => {
+                report.record(Feature::NativeModule);
                 report.warning(
                     "    ",
                     "native module components are not loaded in-process; external programs can connect over SimConnect TCP when it is enabled (--simconnect-port)",
@@ -193,10 +234,10 @@ pub fn check_addon(report: &mut Report, package: &Path, fsx_root: Option<&Path>)
                     ),
                 );
             }
-            other => report.warning(
-                "    ",
-                &format!("{other} components are not consumed by openESP yet"),
-            ),
+            other => {
+                report.record(Feature::AddonComponent(component.category.clone()));
+                let _ = other;
+            }
         }
     }
 }
@@ -263,6 +304,7 @@ fn check_files(report: &mut Report, files: &[PathBuf], fsx_root: Option<&Path>) 
     }
     let unresolved: Vec<_> = placed.difference(&defined).collect();
     if !unresolved.is_empty() {
+        report.record(Feature::UnresolvedLibraryGuid);
         let shown: Vec<String> = unresolved
             .iter()
             .take(10)
@@ -312,6 +354,7 @@ fn check_bgl(report: &mut Report, path: &Path) -> (BTreeSet<uuid::Uuid>, BTreeSe
     for section in &bgl.sections {
         *kinds.entry(section.kind).or_default() += 1;
     }
+    let section_kinds: Vec<u32> = kinds.keys().copied().collect();
     let kinds: Vec<String> = kinds
         .iter()
         .map(|(kind, count)| format!("0x{kind:02x} x{count}"))
@@ -328,6 +371,17 @@ fn check_bgl(report: &mut Report, path: &Path) -> (BTreeSet<uuid::Uuid>, BTreeSe
             }
         ),
     );
+    for kind in &section_kinds {
+        report.record(match *kind {
+            3 => Feature::BglAirport,
+            0x2b => Feature::BglLibrary,
+            0x2e => Feature::BglExclusion,
+            0x65 | 0x67..=0x6a | 0x6c | 0x6e..=0x6f | 0x78..=0x83 | 0x8c..=0x98 => {
+                Feature::BglTerrain
+            }
+            other => Feature::BglUnknownSection(*other),
+        });
+    }
     check_airports(report, path, &bgl);
     check_exclusions(report, path, &bgl);
     check_placed(report, path, &bgl, &mut placed_guids);
@@ -338,6 +392,9 @@ fn check_bgl(report: &mut Report, path: &Path) -> (BTreeSet<uuid::Uuid>, BTreeSe
 fn check_airports(report: &mut Report, path: &Path, bgl: &Bgl<'_>) {
     match bgl.airports() {
         Ok(airports) => {
+            if airports.iter().any(|airport| airport.uses_v5_records) {
+                report.record(Feature::BglAirportV5);
+            }
             let runways: usize = airports.iter().map(|airport| airport.runways.len()).sum();
             let parking: usize = airports
                 .iter()
@@ -426,6 +483,7 @@ fn check_placed(
                     Ok(Some(object)) => match object.definition {
                         Definition::Library { guid, scale } => {
                             library += 1;
+                            report.record(Feature::BglPlacedLibrary);
                             placed_guids.insert(guid);
                             if !scale.is_finite() || scale <= 0.0 {
                                 report.failure(
@@ -437,11 +495,23 @@ fn check_placed(
                                 );
                             }
                         }
-                        Definition::Windsock(_) => windsock += 1,
-                        Definition::Effect { .. } => effect += 1,
-                        Definition::Beacon { .. } => beacon += 1,
+                        Definition::Windsock(_) => {
+                            windsock += 1;
+                            report.record(Feature::BglPlacedWindsock);
+                        }
+                        Definition::Effect { .. } => {
+                            effect += 1;
+                            report.record(Feature::BglPlacedEffect);
+                        }
+                        Definition::Beacon { .. } => {
+                            beacon += 1;
+                            report.record(Feature::BglPlacedBeacon);
+                        }
                     },
-                    Ok(None) => other += 1,
+                    Ok(None) => {
+                        other += 1;
+                        report.record(Feature::BglPlacedOther);
+                    }
                     Err(error) => report.failure(
                         "    ",
                         &format!(
@@ -500,6 +570,7 @@ fn check_library(
             defined.insert(record.guid);
             match esp_assets::Model::from_bytes(record.data) {
                 Ok(model) => {
+                    record_model(report, &model);
                     models += 1;
                     nodes += model.nodes.len();
                     meshes += model.lods.iter().map(|lod| lod.meshes.len()).sum::<usize>();
