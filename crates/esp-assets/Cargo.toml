@@ -13,7 +13,7 @@ dds-codec = { package = "dds", version = "0.2", default-features = false }
 esp-formats = { path = "../esp-formats" }
 esp-script = { path = "../esp-script" }
 glam = "0.30"
-image = { version = "0.25", default-features = false, features = ["bmp"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 imageproc = { version = "0.27", default-features = false, features = ["text"] }
 rayon = "1"
 roxmltree = "0.21"

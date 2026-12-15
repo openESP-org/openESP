@@ -6,6 +6,9 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Rgba8,
+    /// Decoded PNG pixels; kept distinct so esp-check can name
+    /// the source format instead of reporting uncompressed/BMP.
+    Png,
     Bc1,
     Bc2,
     Bc3,
@@ -61,6 +64,21 @@ impl Texture {
     }
 
     pub fn from_bytes(bytes: &[u8], compressed: bool) -> Result<Self> {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            // PNG material textures use the same top-left origin
+            // as DDS, so no vertical flip. The image crate is
+            // already in the tree for BMP; its default limits cap
+            // decoder allocation at 512 MiB.
+            let image = image::ImageReader::with_format(
+                std::io::Cursor::new(bytes),
+                image::ImageFormat::Png,
+            )
+            .decode()?
+            .into_rgba8();
+            let mut texture = Self::rgba(image.width(), image.height(), image.into_raw(), false);
+            texture.format = Format::Png;
+            return Ok(texture);
+        }
         if bytes.starts_with(b"DDS ") {
             let texture = dds::Texture::parse(bytes)?;
             if texture.layer_count() != 1 || texture.header().depth.unwrap_or(1) != 1 {
@@ -470,5 +488,53 @@ mod tests {
         let bytes = dx10(95, &19u128.to_le_bytes());
         let decoded = Texture::from_bytes(&bytes, false).unwrap();
         assert_eq!(decoded.mips[0].data[..4], [0, 0, 0, 255]);
+    }
+    #[test]
+    fn decodes_png_material_textures() {
+        use image::ImageEncoder;
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                &[255, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 0, 10, 20, 30, 40],
+                2,
+                2,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        for compressed in [true, false] {
+            let texture = Texture::from_bytes(&bytes, compressed).unwrap();
+            assert_eq!(texture.format, Format::Png);
+            assert!(!texture.flip_v);
+            assert!(!texture.signed);
+            assert_eq!(
+                texture.mips[0].data,
+                [255, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 0, 10, 20, 30, 40]
+            );
+        }
+        // Grayscale and 16-bit PNGs convert to RGBA8.
+        let mut gray = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut gray)
+            .write_image(&[200, 90], 1, 1, image::ExtendedColorType::La8)
+            .unwrap();
+        let texture = Texture::from_bytes(&gray, true).unwrap();
+        assert_eq!(texture.mips[0].data, [200, 200, 200, 90]);
+        let mut deep = Vec::new();
+        let pixels: Vec<u8> = [0x1234u16, 0xabcd, 0xff00, 0x8000]
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect();
+        image::codecs::png::PngEncoder::new(&mut deep)
+            .write_image(&pixels, 1, 1, image::ExtendedColorType::Rgba16)
+            .unwrap();
+        let texture = Texture::from_bytes(&deep, true).unwrap();
+        assert_eq!(texture.mips[0].data, [0x12, 0xab, 254, 0x80]);
+
+        // Malformed PNGs error instead of panicking.
+        assert!(Texture::from_bytes(&bytes[..8], true).is_err());
+        assert!(Texture::from_bytes(&bytes[..bytes.len() / 2], true).is_err());
+        let mut corrupt = bytes.clone();
+        let last = corrupt.len() - 20;
+        corrupt[last] ^= 0xff;
+        assert!(Texture::from_bytes(&corrupt, true).is_err());
     }
 }

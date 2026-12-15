@@ -97,7 +97,9 @@ pub(super) fn normal_encoding(x_in_alpha: bool, signed: bool) -> f32 {
 
 pub(super) fn texture_format(format: texture::Format, srgb: bool) -> wgpu::TextureFormat {
     match (format, srgb) {
-        (texture::Format::Rgba8, true) => wgpu::TextureFormat::Rgba8UnormSrgb,
+        (texture::Format::Rgba8 | texture::Format::Png, true) => {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        }
         (texture::Format::Bc1, true) => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
         (texture::Format::Bc2, true) => wgpu::TextureFormat::Bc2RgbaUnormSrgb,
         (texture::Format::Bc3, true) => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
@@ -108,7 +110,7 @@ pub(super) fn texture_format(format: texture::Format, srgb: bool) -> wgpu::Textu
         (texture::Format::Bc6hUf16, _) => wgpu::TextureFormat::Bc6hRgbUfloat,
         (texture::Format::Bc6hSf16, _) => wgpu::TextureFormat::Bc6hRgbFloat,
         (texture::Format::Bc7, true) => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
-        (texture::Format::Rgba8, false) => wgpu::TextureFormat::Rgba8Unorm,
+        (texture::Format::Rgba8 | texture::Format::Png, false) => wgpu::TextureFormat::Rgba8Unorm,
         (texture::Format::Bc1, false) => wgpu::TextureFormat::Bc1RgbaUnorm,
         (texture::Format::Bc2, false) => wgpu::TextureFormat::Bc2RgbaUnorm,
         (texture::Format::Bc3, false) => wgpu::TextureFormat::Bc3RgbaUnorm,

@@ -140,7 +140,12 @@ pub(super) fn textured_draws(
     let mut result = Vec::new();
     for ((overlay, key), (vertices, indices)) in groups {
         let image = &terrain.textures[&key];
-        if !compressed && image.format != esp_assets::texture::Format::Rgba8 {
+        if !compressed
+            && !matches!(
+                image.format,
+                esp_assets::texture::Format::Rgba8 | esp_assets::texture::Format::Png
+            )
+        {
             continue;
         }
         let view = upload_texture(device, queue, image)?.create_view(&Default::default());

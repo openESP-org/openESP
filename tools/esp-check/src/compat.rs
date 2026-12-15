@@ -108,6 +108,10 @@ impl Feature {
             },
             Self::PbrMaterials => [HERE, HERE, OK, OK, OK],
             Self::Texture(_) if self.is_pbr_texture() => [HERE, HERE, OK, OK, OK],
+            // PNG material textures are handled here; native
+            // support in each Prepar3D version is not verified, so
+            // the matrix does not claim it.
+            Self::Texture(format) if format == "PNG" => [HERE; 5],
             Self::PbrExtraData => [PART; 5],
             Self::Material3 | Self::Index32 => [HERE, OK, OK, OK, OK],
             Self::UnknownMdlSection(_) => [PART; 5],

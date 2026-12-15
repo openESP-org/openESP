@@ -206,6 +206,7 @@ fn check_textures(report: &mut Report, aircraft: &Aircraft, cache: &mut PathCach
                     report.record(Feature::Texture(
                         match texture.format {
                             Format::Rgba8 => "uncompressed/BMP",
+                            Format::Png => "PNG",
                             Format::Bc1 => "BC1",
                             Format::Bc2 => "BC2",
                             Format::Bc3 => "BC3",
