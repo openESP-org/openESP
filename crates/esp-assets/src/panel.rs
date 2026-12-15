@@ -32,13 +32,26 @@ pub struct DllGauge {
     pub module: Arc<GaugeModule>,
     pub gauge: Option<GaugeHeader>,
     /// RT_BITMAP resource count, or None when the resource directory
-    /// could not be read. The bitmaps are not drawn.
+    /// could not be read.
     pub bitmap_count: Option<usize>,
+    /// Decoded static bitmap, present only when the module holds exactly
+    /// one gauge and one bitmap, so the bitmap can only belong to that
+    /// gauge. With several gauges or bitmaps nothing maps a resource to
+    /// a gauge background short of the element chain, so no bitmap is
+    /// picked by guessing.
+    pub background: Option<DllBackground>,
+}
+
+#[derive(Clone)]
+pub struct DllBackground {
+    pub image: Arc<image::RgbaImage>,
+    pub resource_id: Option<u32>,
+    pub resource_name: Option<String>,
 }
 
 type DllModuleCache = HashMap<
     (PathBuf, Option<std::time::SystemTime>, u64),
-    std::result::Result<(Arc<GaugeModule>, Option<usize>), String>,
+    std::result::Result<(Arc<GaugeModule>, Option<usize>, Option<DllBackground>), String>,
 >;
 
 #[derive(Default)]
@@ -214,13 +227,14 @@ impl Panel {
                 if let Some(path) = child(root, candidate)?
                     && path.is_file()
                 {
-                    let (module, bitmap_count) = self
+                    let (module, bitmap_count, background) = self
                         .dll_module(&path)
                         .with_context(|| format!("inspecting {}", path.display()))?;
                     let gauge = module.gauge(gauge).cloned();
                     return Ok(Some(DllGauge {
                         path,
                         module,
+                        background: gauge.as_ref().and(background),
                         gauge,
                         bitmap_count,
                     }));
@@ -230,7 +244,10 @@ impl Panel {
         Ok(None)
     }
 
-    fn dll_module(&self, path: &Path) -> Result<(Arc<GaugeModule>, Option<usize>)> {
+    fn dll_module(
+        &self,
+        path: &Path,
+    ) -> Result<(Arc<GaugeModule>, Option<usize>, Option<DllBackground>)> {
         const LIMIT: usize = 128 * 1024 * 1024;
         let metadata = std::fs::metadata(path)?;
         anyhow::ensure!(
@@ -246,7 +263,7 @@ impl Panel {
         {
             return cached.clone().map_err(anyhow::Error::msg);
         }
-        let result = (|| -> Result<(Arc<GaugeModule>, Option<usize>)> {
+        let result = (|| -> Result<(Arc<GaugeModule>, Option<usize>, Option<DllBackground>)> {
             let mut bytes = Vec::new();
             std::fs::File::open(path)?
                 .take((LIMIT as u64).saturating_add(1))
@@ -254,8 +271,15 @@ impl Panel {
             anyhow::ensure!(bytes.len() <= LIMIT, "gauge DLL exceeds size limit");
             let pe = Pe::parse(&bytes)?;
             let module = GaugeModule::from_pe(&pe)?;
-            let bitmap_count = pe.bitmap_resources().ok().map(|bitmaps| bitmaps.len());
-            Ok((Arc::new(module), bitmap_count))
+            let bitmaps = pe.bitmap_resources().ok();
+            let bitmap_count = bitmaps.as_ref().map(|bitmaps| bitmaps.len());
+            let background = match &bitmaps {
+                Some(bitmaps) if module.gauges.len() == 1 && bitmaps.len() == 1 => {
+                    decode_background(&bitmaps[0])
+                }
+                _ => None,
+            };
+            Ok((Arc::new(module), bitmap_count, background))
         })()
         .map_err(|error| format!("{error:#}"));
         self.dll_modules
@@ -347,6 +371,27 @@ impl Panel {
         }
         Ok(())
     }
+}
+
+fn decode_background(resource: &esp_formats::pe::BitmapResource<'_>) -> Option<DllBackground> {
+    let dib = resource.dib().ok()?;
+    let info = dib.info();
+    if info.width > 8192
+        || info.height > 8192
+        || u64::from(info.width) * u64::from(info.height) > 16_777_216
+    {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    let image = dib.decode(limits).ok()?.into_rgba8();
+    Some(DllBackground {
+        image: Arc::new(image),
+        resource_id: resource.id,
+        resource_name: resource.name.clone(),
+    })
 }
 
 fn nested_child(directory: &Path, components: &[&str]) -> Result<Option<PathBuf>> {
@@ -635,6 +680,62 @@ mod tests {
                 .unwrap()
                 .gauge
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn decodes_only_unambiguous_dll_gauge_backgrounds() {
+        let root = tempfile::tempdir().unwrap();
+        let panel_dir = root.path().join("panel");
+        std::fs::create_dir_all(&panel_dir).unwrap();
+        std::fs::write(panel_dir.join("panel.cfg"), "[VCockpit01]\ntexture=$panel").unwrap();
+        let dib = dll_fixture::background_dib();
+        std::fs::write(
+            panel_dir.join("Solo.gau"),
+            dll_fixture::build_with_bitmaps(false, &["Attitude"], &[&dib]),
+        )
+        .unwrap();
+        std::fs::write(
+            panel_dir.join("Pair.gau"),
+            dll_fixture::build_with_bitmaps(false, &["Attitude"], &[&dib, &dib]),
+        )
+        .unwrap();
+        std::fs::write(
+            panel_dir.join("Duo.gau"),
+            dll_fixture::build_with_bitmaps(true, &["Attitude", "Clock"], &[&dib]),
+        )
+        .unwrap();
+        std::fs::write(
+            panel_dir.join("Broken.gau"),
+            dll_fixture::build_with_bitmaps(false, &["Attitude"], &[&[0u8; 48]]),
+        )
+        .unwrap();
+        let panel = Panel::load(root.path(), None).unwrap().unwrap();
+        let solo = panel.inspect_dll_gauge("Solo!Attitude").unwrap().unwrap();
+        assert_eq!(solo.bitmap_count, Some(1));
+        let background = solo.background.unwrap();
+        assert_eq!(background.resource_id, Some(101));
+        assert_eq!(background.image.dimensions(), (2, 2));
+        assert_eq!(background.image.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(background.image.get_pixel(1, 1).0, [255, 255, 255, 255]);
+        // A second bitmap or a second gauge makes ownership ambiguous.
+        let pair = panel.inspect_dll_gauge("Pair!Attitude").unwrap().unwrap();
+        assert_eq!(pair.bitmap_count, Some(2));
+        assert!(pair.background.is_none());
+        let duo = panel.inspect_dll_gauge("Duo!Clock").unwrap().unwrap();
+        assert_eq!(duo.bitmap_count, Some(1));
+        assert!(duo.background.is_none());
+        // The sole bitmap of the sole gauge still has to decode.
+        let broken = panel.inspect_dll_gauge("Broken!Attitude").unwrap().unwrap();
+        assert_eq!(broken.bitmap_count, Some(1));
+        assert!(broken.background.is_none());
+        assert!(
+            panel
+                .inspect_dll_gauge("Solo!Missing")
+                .unwrap()
+                .unwrap()
+                .background
+                .is_none()
         );
     }
 

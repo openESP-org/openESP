@@ -20,7 +20,9 @@ exists today:
   variables and key events that XML gauges and model animations use.
 - XML gauges from panel folders and `.cab` cabinets, rendered live with
   mouse areas, plus fallback instruments for some missing stock gauges.
-  DLL gauges (`.gau` / `.dll`) are inspected and reported, but do not execute yet.
+  DLL gauges (`.gau` / `.dll`) are inspected and reported; a module with a
+  single gauge and a single bitmap draws that bitmap as a static background,
+  but DLL code does not execute yet.
 - Add-on scenery BGL loading: airports, runways, parking, placed library
   objects and textures, discovered through `scenery.cfg` areas and
   Prepar3D `add-on.xml` packages or passed as a folder. See `SCENERY.md`.
