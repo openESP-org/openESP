@@ -103,8 +103,7 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         * exp(-0.12 * air_mass) * (1.0 + 2.0 * exp(-max(sun.y, 0.0) * 8.0));
     radiance += (vec3(sun_disc * 6.0) + glare * vec3(1.0, 0.58, 0.32)) * sun_visible;
     // Night sky: hashed star points and the moon disc, both faded
-    // out by twilight. The moon brightness follows its illuminated
-    // fraction; the terminator shape is not resolved at this size.
+    // out by twilight.
     let night = 1.0 - smoothstep(-0.12, 0.02, sun.y);
     if night > 0.001 {
         let cell = floor(ray * 220.0);
@@ -113,11 +112,34 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
             * smoothstep(0.45, 0.05, length(fract(ray * 220.0) - 0.5));
         radiance += vec3(star * 0.55) * night * smoothstep(-0.05, 0.25, ray.y);
         if camera.moon.w > 0.001 {
-            let moon_mu = dot(ray, normalize(camera.moon.xyz));
-            let moon_disc = smoothstep(0.999984, 0.999992, moon_mu)
+            // Terminator phase: local disc coordinates with x
+            // toward the sun's projection, so the lit limb faces
+            // the sun and a half moon is half dark, not dimmer.
+            let moon_dir = normalize(camera.moon.xyz);
+            let moon_mu = dot(ray, moon_dir);
+            let disc = smoothstep(0.999984, 0.999992, moon_mu)
                 * smoothstep(-0.02, 0.01, camera.moon.y);
+            var lit = camera.moon.w;
+            if disc > 0.001 {
+                let sun_dir = normalize(sun);
+                var toward_sun = sun_dir - moon_dir * dot(sun_dir, moon_dir);
+                let toward_length = length(toward_sun);
+                if toward_length > 0.001 {
+                    toward_sun /= toward_length;
+                    let across = cross(moon_dir, toward_sun);
+                    // Offset from disc centre in units of the
+                    // angular radius the disc threshold implies.
+                    let offset = (ray - moon_dir * moon_mu) / 0.00566;
+                    let x = dot(offset, toward_sun);
+                    let y = dot(offset, across);
+                    let chord = sqrt(max(1.0 - y * y, 0.0));
+                    let terminator = -(2.0 * camera.moon.w - 1.0) * chord;
+                    lit = smoothstep(terminator - 0.06, terminator + 0.06, x);
+                }
+            }
             let moon_glare = pow(max(moon_mu, 0.0), 600.0) * 0.10;
-            radiance += vec3(moon_disc * (0.12 + 1.5 * camera.moon.w) + moon_glare * camera.moon.w)
+            // Earthshine keeps the dark limb barely visible.
+            radiance += vec3(disc * (0.03 + 1.55 * lit) + moon_glare * camera.moon.w)
                 * night;
         }
     }

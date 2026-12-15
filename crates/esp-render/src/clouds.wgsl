@@ -216,8 +216,14 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
     let air_mass = 1.0 / max(sun.y + 0.08, 0.08);
     let sun_colour = exp(-vec3(0.0512, 0.1128, 0.2696) * air_mass)
         * smoothstep(-0.08, 0.02, sun.y) * 0.62;
-    let sky_ambient = mix(vec3(0.012, 0.016, 0.028), vec3(0.17, 0.22, 0.31), daylight);
-    let ground_ambient = mix(vec3(0.008, 0.009, 0.013), vec3(0.10, 0.10, 0.11), daylight);
+    // Moonlight lifts the night ambient and, below, lights cloud
+    // tops toward the moon the way the sun term lights them by day.
+    let moonlight = camera.moon.w * smoothstep(-0.02, 0.15, camera.moon.y)
+        * (1.0 - daylight);
+    let sky_ambient = mix(vec3(0.012, 0.016, 0.028), vec3(0.17, 0.22, 0.31), daylight)
+        + vec3(0.030, 0.040, 0.060) * moonlight;
+    let ground_ambient = mix(vec3(0.008, 0.009, 0.013), vec3(0.10, 0.10, 0.11), daylight)
+        + vec3(0.012, 0.015, 0.022) * moonlight;
     // Per-direction jitter breaks up step banding without a noise texture.
     let jitter = fract(sin(dot(ray, vec3(12.9898, 78.233, 37.719)) + layer.x * 0.01) * 43758.5453);
     // On long grazing spans the jitter itself decorrelates neighbouring
@@ -246,14 +252,27 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
         var light = mix(ground_ambient, sky_ambient, 0.10 + 0.90 * local);
         // Samples that contribute under a percent of the pixel keep the
         // ambient term only; the sun march is the expensive part.
-        if daylight > 0.001 && transmittance * alpha > 0.01 {
-            let depth = cloud_light_depth(position, sun, layer, index);
+        if transmittance * alpha > 0.01 && (daylight > 0.001 || moonlight > 0.01) {
+            // One light march per sample: the sun by day, the moon
+            // on a moonlit night, never both.
+            let light_dir = select(normalize(camera.moon.xyz), sun, daylight > 0.001);
+            let depth = cloud_light_depth(position, light_dir, layer, index);
             // Softened Beer term stands in for multiple scattering.
-            let sun_transmittance = exp(-depth * 0.9) + 0.15 * exp(-depth * 0.2);
-            // Powder: thin edges facing the sun darken, so rims stay bright
+            let light_transmittance = exp(-depth * 0.9) + 0.15 * exp(-depth * 0.2);
+            // Powder: thin edges facing the light darken, so rims stay bright
             // against a darker core instead of the whole puff glowing.
             let powder = mix(1.0, 1.0 - exp(-density * 2.2), smoothstep(0.1, 0.85, mu));
-            light += sun_colour * phase * sun_transmittance * powder;
+            if daylight > 0.001 {
+                light += sun_colour * phase * light_transmittance * powder;
+            } else {
+                let moon_mu = dot(ray, light_dir);
+                let moon_phase = min(
+                    mix(cloud_phase(moon_mu, -0.25), cloud_phase(moon_mu, 0.65), 0.7),
+                    4.0,
+                );
+                light += vec3(0.55, 0.65, 0.85) * 0.16 * moonlight
+                    * moon_phase * light_transmittance * powder;
+            }
         }
         colour += transmittance * alpha * light;
         weighted_distance += transmittance * alpha * distance;
