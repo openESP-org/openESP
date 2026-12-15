@@ -114,6 +114,9 @@ pub struct Renderer {
     placement_dynamics: Vec<placements::Dynamic>,
     effects: Option<effects::Effects>,
     grass: grass::Grass,
+    previous_camera: Option<(DVec3, f64)>,
+    camera_velocity: DVec3,
+    wetness: f32,
     pub centre: Vec3,
     pub radius: f32,
     pub aircraft_origin: DVec3,
@@ -275,6 +278,45 @@ fn runway_mesh(markings: bool, length: f32, width: f32) -> (Vec<Vertex>, Vec<u32
         rectangle(-width * 0.5, width * 0.5, 0.0, length, 0.03);
     }
     (vertices, indices)
+}
+
+/// Camera velocity from the last frame, smoothed. Teleports and
+/// paused or rewound simulation time read as no motion, so rain
+/// does not lurch when the aircraft is repositioned.
+fn camera_velocity(
+    previous: Option<(DVec3, f64)>,
+    position: DVec3,
+    seconds: f64,
+    smoothed: DVec3,
+) -> DVec3 {
+    let Some((before, then)) = previous else {
+        return DVec3::ZERO;
+    };
+    let dt = seconds - then;
+    if !(dt > 0.0 && dt <= 1.0) || !position.is_finite() {
+        return DVec3::ZERO;
+    }
+    let step = position - before;
+    if step.length() > 100.0 + 350.0 * dt {
+        return DVec3::ZERO;
+    }
+    let raw = (step / dt).clamp_length_max(320.0);
+    smoothed.lerp(raw, 0.45)
+}
+
+/// Ground wetness: soaks in about twenty seconds of heavy rain and
+/// dries over roughly four minutes after it stops.
+fn update_wetness(wetness: f32, rain: f64, dt: f64) -> f32 {
+    if !(dt > 0.0 && dt <= 1.0) {
+        return wetness;
+    }
+    let rain = rain.clamp(0.0, 1.0) as f32;
+    let rate = if rain > 0.02 {
+        rain / 20.0
+    } else {
+        -1.0 / 240.0
+    };
+    (wetness + rate * dt as f32).clamp(0.0, 1.0)
 }
 
 impl Renderer {
@@ -511,6 +553,8 @@ impl Renderer {
                 previous_world: [0.0; 4],
                 temporal: [0.0; 4],
                 moon: [0.0; 4],
+                rain: [0.0, -9.0, 0.0, 0.0],
+                ground: [0.0; 4],
                 spotlights: [[[0.0; 4]; 4]; 8],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -1099,6 +1143,9 @@ impl Renderer {
             placement_dynamics,
             effects: None,
             grass,
+            previous_camera: None,
+            camera_velocity: DVec3::ZERO,
+            wetness: 0.0,
             centre,
             radius,
             aircraft_origin,
@@ -1202,6 +1249,24 @@ impl Renderer {
         );
         let sun = sun.normalize();
         let mut camera_uniform = sky::uniform(camera, matrix, sun, panel_lights, weather, cockpit);
+        let dt = self
+            .previous_camera
+            .map_or(0.0, |(_, then)| weather.simulation_seconds - then);
+        self.camera_velocity = camera_velocity(
+            self.previous_camera,
+            camera.position,
+            weather.simulation_seconds,
+            self.camera_velocity,
+        );
+        self.previous_camera = Some((camera.position, weather.simulation_seconds));
+        self.wetness = update_wetness(self.wetness, weather.precipitation[0], dt);
+        // Drops move with the wind and fall; relative to the camera
+        // they also carry the aircraft's own motion, which is what
+        // slants rain across the windshield on the takeoff roll.
+        camera_uniform.rain[0] -= self.camera_velocity.x as f32;
+        camera_uniform.rain[1] -= self.camera_velocity.y as f32;
+        camera_uniform.rain[2] -= self.camera_velocity.z as f32;
+        camera_uniform.rain[3] = self.wetness;
         if let Some(effects) = &self.effects {
             camera_uniform.spotlights = effects.spotlight_uniforms(
                 camera,
@@ -1615,5 +1680,30 @@ mod runway_tests {
                     .all(|v| v.position.iter().all(|x| x.is_finite()))
             );
         }
+    }
+
+    #[test]
+    fn camera_velocity_and_wetness_follow_motion_and_rain() {
+        let start = Some((DVec3::ZERO, 10.0));
+        let moving = camera_velocity(start, DVec3::new(0.0, 0.0, 30.0), 10.5, DVec3::ZERO);
+        assert!((moving.z - 27.0).abs() < 0.01, "{moving:?}");
+        // Teleport and paused time read as no motion.
+        assert_eq!(
+            camera_velocity(start, DVec3::new(5000.0, 0.0, 0.0), 10.5, moving),
+            DVec3::ZERO
+        );
+        assert_eq!(
+            camera_velocity(start, DVec3::ZERO, 10.0, moving),
+            DVec3::ZERO
+        );
+        assert_eq!(
+            camera_velocity(None, DVec3::ZERO, 10.0, moving),
+            DVec3::ZERO
+        );
+        // Soaks in heavy rain, dries slowly, ignores bad dt.
+        assert!((update_wetness(0.0, 1.0, 1.0) - 0.05).abs() < 0.001);
+        assert_eq!(update_wetness(0.99, 1.0, 1.0), 1.0);
+        assert!((update_wetness(1.0, 0.0, 1.0) - (1.0 - 1.0 / 240.0)).abs() < 0.001);
+        assert_eq!(update_wetness(0.5, 1.0, 0.0), 0.5);
     }
 }
