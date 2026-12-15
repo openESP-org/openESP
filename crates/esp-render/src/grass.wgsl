@@ -9,6 +9,8 @@ struct Camera {
     previous_world: vec4<f32>,
     temporal: vec4<f32>,
     moon: vec4<f32>,
+    rain: vec4<f32>,
+    ground: vec4<f32>,
     spotlights: array<mat4x4<f32>, 8>,
 }
 struct Grass {
@@ -77,9 +79,11 @@ fn grass_hash(p: vec2<f32>) -> f32 {
         + f32(quad) * 1.5707963;
     let direction = vec2(cos(angle), sin(angle));
     let width = 0.055 * scale * (1.0 - height * 0.75);
-    // Wind sway grows toward the tip and travels in patches.
-    let sway = sin(camera.world.z * 1.7 + base.x * 0.08 + base.y * 0.05)
-        * 0.05 * height * height;
+    // Wind sway grows toward the tip and travels in patches;
+    // stronger wind bends blades further and gusts faster.
+    let wind = clamp(camera.ground.w / 12.0, 0.0, 1.5);
+    let sway = sin(camera.world.z * (1.7 + wind) + base.x * 0.08 + base.y * 0.05)
+        * (0.03 + 0.07 * wind) * height * height;
     // World placement, rendered camera-relative like all geometry.
     let local = vec3(
         base.x - grass.camera_position.x + direction.x * side * width + sway,

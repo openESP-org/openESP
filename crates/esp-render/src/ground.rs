@@ -426,6 +426,8 @@ mod tests {
                 previous_world: [0.0; 4],
                 temporal: [0.0; 4],
                 moon: [0.0; 4],
+                rain: [0.0, -9.0, 0.0, 0.0],
+                ground: [0.0; 4],
                 spotlights: [[[0.0; 4]; 4]; 8],
             };
             if let Some(mode) = &cloud_test {

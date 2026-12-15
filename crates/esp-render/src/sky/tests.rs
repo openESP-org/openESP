@@ -272,6 +272,8 @@ fn sky_uniform(
         previous_world: [0.0; 4],
         temporal: [0.0; 4],
         moon: [0.0; 4],
+        rain: [0.0, -9.0, 0.0, 0.0],
+        ground: [0.0; 4],
         spotlights: [[[0.0; 4]; 4]; 8],
     }
 }
@@ -1668,4 +1670,79 @@ fn precipitation_day_night_and_windshield_offscreen() {
         cockpit_changed > 100 && cockpit_changed < day_changed,
         "windshield drops wrong density: {cockpit_changed} vs exterior {day_changed}"
     );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn rain_slants_with_apparent_wind_offscreen() {
+    let offscreen = Offscreen::new(512, 256);
+    // Rain mask isolated against the same scene without rain.
+    let mask = |wind_east: f32, seconds: f32| {
+        let scene = |rain: f32| {
+            let mut uniform = sky_uniform(
+                glam::DVec3::new(0.0, 50.0, 0.0),
+                glam::DVec3::new(0.0, 50.0, 1000.0),
+                [0.2, 0.85, 0.48, 50.0],
+                [[660.0, 1400.0, 0.75, 0.0], [0.0; 4], [0.0; 4]],
+            );
+            uniform.lighting[2] = rain;
+            uniform.world[2] = seconds;
+            uniform.rain = [wind_east, -9.0, 0.0, 1.0];
+            uniform
+        };
+        let clear = offscreen.render(&scene(0.0));
+        let wet = offscreen.render(&scene(1.0));
+        clear
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(wet.as_chunks::<4>().0.iter())
+            .map(|(a, b)| {
+                i32::from(b[0]) + i32::from(b[1]) + i32::from(b[2])
+                    - i32::from(a[0])
+                    - i32::from(a[1])
+                    - i32::from(a[2])
+                    > 24
+            })
+            .collect::<Vec<_>>()
+    };
+    // Streak orientation by projection sharpness: projecting mask
+    // pixels onto u = x + slant * y piles each streak into one bin
+    // only at its true slant.
+    let slant = |wind_east: f32| {
+        let mask = mask(wind_east, 3.70);
+        let points: Vec<(f64, f64)> = mask
+            .iter()
+            .enumerate()
+            .filter(|(_, on)| **on)
+            .map(|(i, _)| ((i % 512) as f64, (i / 512) as f64))
+            .collect();
+        let mut best = (0.0f64, 0.0f64);
+        for step in -40..=40 {
+            let candidate = f64::from(step) * 0.05;
+            let mut bins = std::collections::HashMap::new();
+            for (x, y) in &points {
+                *bins
+                    .entry((x + candidate * y).round() as i64)
+                    .or_insert(0u64) += 1;
+            }
+            let sharpness: u64 = bins.values().map(|count| count * count).sum();
+            if sharpness as f64 > best.1 {
+                best = (candidate, sharpness as f64);
+            }
+        }
+        (best.0, points.len())
+    };
+    let calm = slant(0.0);
+    let east = slant(12.0);
+    let west = slant(-12.0);
+    eprintln!(
+        "rain streak slant (dx per dy, mask px): calm {calm:?}, wind east 12 m/s {east:?}, west {west:?}"
+    );
+    assert!(calm.0.abs() <= 0.2, "calm rain not vertical: {calm:?}");
+    assert!(
+        east.0 < -0.7,
+        "east wind did not slant rain right: {east:?}"
+    );
+    assert!(west.0 > 0.7, "west wind did not slant rain left: {west:?}");
 }

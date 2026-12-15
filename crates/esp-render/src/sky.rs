@@ -16,6 +16,10 @@ pub(super) struct CameraUniform {
     pub previous_world: [f32; 4],
     pub temporal: [f32; 4],
     pub moon: [f32; 4],
+    /// Apparent drop velocity (east, up, north) m/s and wetness 0..1.
+    pub rain: [f32; 4],
+    /// Camera ground position (east, north, height) and wind speed.
+    pub ground: [f32; 4],
     pub spotlights: [[[f32; 4]; 4]; 8],
 }
 
@@ -52,6 +56,9 @@ fn layer_thickness(base_msl: f64, coverage: f64) -> f32 {
     let towering = towering * towering * (3.0 - 2.0 * towering);
     (650.0 + 750.0 * towering) as f32
 }
+
+/// Terminal fall speed of a raindrop, m/s.
+pub(super) const DROP_FALL_SPEED: f32 = 9.0;
 
 pub(super) fn uniform(
     camera: &crate::Camera,
@@ -102,6 +109,18 @@ pub(super) fn uniform(
         previous_world: [0.0; 4],
         temporal: [0.0; 4],
         moon: weather.moon,
+        rain: [
+            weather.wind[0] as f32,
+            -DROP_FALL_SPEED,
+            weather.wind[1] as f32,
+            weather.precipitation[0].clamp(0.0, 1.0) as f32,
+        ],
+        ground: [
+            camera.position.x as f32,
+            camera.position.z as f32,
+            camera.position.y as f32,
+            (weather.wind[0].powi(2) + weather.wind[1].powi(2)).sqrt() as f32,
+        ],
         spotlights: [[[0.0; 4]; 4]; 8],
     }
 }
