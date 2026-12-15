@@ -1501,6 +1501,9 @@ impl Renderer {
                 height_above_ground,
                 &self.field,
             );
+            // Trees and grass bind the ground field at group 2; the
+            // aircraft material expects the cloud target there.
+            pass.set_bind_group(2, self.sky.cloud_bind(), &[]);
             for draw in draws.iter().filter(|d| d.visible && !d.blended) {
                 draw_one(&mut pass, draw);
             }
