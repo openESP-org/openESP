@@ -9,12 +9,19 @@ use esp_assets::Exterior;
 use esp_render::Renderer;
 use esp_simconnect::{AiCreate, AiPosition, Hub};
 use glam::{DVec3, Mat4};
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use crate::navigation;
 
 pub(super) struct AiTraffic {
     roots: Vec<PathBuf>,
+    /// Titles scanned on the first create, so a traffic
+    /// injector creating many objects does not rescan every
+    /// container config per object. Containers installed
+    /// after that need a restart, as in the simulator.
+    titles: Option<Vec<esp_assets::ContainerTitle>>,
+    /// Loaded exteriors by title, shared between objects.
+    models: HashMap<String, (Arc<Exterior>, bool)>,
     /// Object id to renderer instance and ground offset.
     draws: HashMap<u32, (u64, f32)>,
 }
@@ -23,6 +30,8 @@ impl AiTraffic {
     pub(super) fn new(roots: Vec<PathBuf>) -> Self {
         Self {
             roots,
+            titles: None,
+            models: HashMap::new(),
             draws: HashMap::new(),
         }
     }
@@ -39,7 +48,6 @@ impl AiTraffic {
         origin_longitude: f64,
         origin_altitude_m: f64,
     ) {
-        let roots = self.roots.clone();
         let mut add = |exterior: &Exterior, create: &AiCreate| {
             let (origin, rotation) = placement(
                 create.position,
@@ -55,7 +63,7 @@ impl AiTraffic {
                 rotation,
             )
         };
-        for renderer_id in self.service_creates(hub, &roots, &mut add) {
+        for renderer_id in self.service_creates(hub, &mut add) {
             renderer.remove_dynamic_model(renderer_id);
         }
         let objects = hub.ai_objects();
@@ -86,12 +94,11 @@ impl AiTraffic {
     fn service_creates(
         &mut self,
         hub: &mut Hub,
-        roots: &[PathBuf],
         add: &mut dyn FnMut(&Exterior, &AiCreate) -> Result<u64>,
     ) -> Vec<u64> {
         let mut orphans = Vec::new();
         for create in hub.take_ai_creates() {
-            let loaded = load_create(&create, roots).and_then(|(exterior, helicopter)| {
+            let loaded = self.load(&create).and_then(|(exterior, helicopter)| {
                 let renderer_id = add(&exterior, &create)?;
                 Ok((renderer_id, exterior.ground_offset_m, helicopter))
             });
@@ -118,9 +125,35 @@ impl AiTraffic {
     }
 }
 
+impl AiTraffic {
+    fn load(&mut self, create: &AiCreate) -> Result<(Arc<Exterior>, bool)> {
+        let key = create.title.to_ascii_lowercase();
+        if let Some((exterior, helicopter)) = self.models.get(&key) {
+            return Ok((Arc::clone(exterior), *helicopter));
+        }
+        if self.titles.is_none() {
+            self.titles = Some(
+                self.roots
+                    .iter()
+                    .flat_map(|root| esp_assets::discover_titles(root))
+                    .collect(),
+            );
+        }
+        let (exterior, helicopter) = load_create(create, self.titles.as_deref().unwrap_or(&[]))?;
+        let exterior = Arc::new(exterior);
+        self.models.insert(key, (Arc::clone(&exterior), helicopter));
+        Ok((exterior, helicopter))
+    }
+}
+
 /// Resolve a create title and load its exterior model.
-fn load_create(create: &AiCreate, roots: &[PathBuf]) -> Result<(Exterior, bool)> {
-    let found = esp_assets::find_title(roots, &create.title)
+fn load_create(
+    create: &AiCreate,
+    titles: &[esp_assets::ContainerTitle],
+) -> Result<(Exterior, bool)> {
+    let found = titles
+        .iter()
+        .find(|found| found.title.eq_ignore_ascii_case(create.title.trim()))
         .with_context(|| format!("no container titled {:?}", create.title))?;
     let simulator_root = found
         .path
@@ -440,7 +473,7 @@ mod tests {
                             weather_stations: &[],
                         },
                     );
-                    traffic.service_creates(hub, &roots, &mut |exterior, _| {
+                    traffic.service_creates(hub, &mut |exterior, _| {
                         assert!(!exterior.model.lods[0].meshes.is_empty());
                         let mut added = added_in_pump.borrow_mut();
                         added.push(exterior.title.clone());
