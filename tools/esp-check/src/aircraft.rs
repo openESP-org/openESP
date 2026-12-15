@@ -425,6 +425,7 @@ fn dll_gauge_line(dll: &gauge::DllGaugeReport) -> String {
                 "present, not executed"
             }
         }
+        gauge::DllGaugeOutcome::Executing { .. } => "executing",
         gauge::DllGaugeOutcome::GaugeMissing { .. } => "gauge missing from module",
         gauge::DllGaugeOutcome::Unreadable { .. } => "module unreadable",
     };
@@ -464,6 +465,34 @@ fn dll_gauge_line(dll: &gauge::DllGaugeReport) -> String {
             line.push_str("; no relocations, fixed base only")
         }
         None => {}
+    }
+    if let Some(loadability) = &dll.loadability {
+        if loadability.executable {
+            line.push_str(&format!(
+                "; loadable with --dll-gauges ({} imports resolved",
+                loadability.resolved_imports
+            ));
+            if loadability.missing_imports.is_empty() {
+                line.push(')');
+            } else {
+                let shown: Vec<&str> = loadability
+                    .missing_imports
+                    .iter()
+                    .take(8)
+                    .map(String::as_str)
+                    .collect();
+                line.push_str(&format!("; traps if called: {}", shown.join(", ")));
+                if loadability.missing_imports.len() > shown.len() {
+                    line.push_str(&format!(
+                        ", +{} more",
+                        loadability.missing_imports.len() - shown.len()
+                    ));
+                }
+                line.push(')');
+            }
+        } else {
+            line.push_str(&format!("; not loadable: {}", loadability.reason));
+        }
     }
     match dll.tls_callback_count {
         Some(count) => line.push_str(&format!(", {count} TLS callback(s)")),
@@ -516,6 +545,14 @@ mod tests {
             relocation_count: Some(3),
             tls_callback_count: Some(2),
             loader_error: None,
+            loadability: Some(esp_assets::dll_gauge::Loadability {
+                architecture: Architecture::X86,
+                gauge_names: vec!["dial".into()],
+                executable: false,
+                reason: "32-bit gauge module needs a 32-bit helper process".into(),
+                resolved_imports: 3,
+                missing_imports: vec!["DSOUND.dll!#1".into()],
+            }),
             outcome: gauge::DllGaugeOutcome::GaugeMissing {
                 available: vec!["other".into()],
             },
@@ -531,5 +568,6 @@ mod tests {
             line.contains("3 relocation(s), 2 TLS callback(s)"),
             "{line}"
         );
+        assert!(line.contains("not loadable: 32-bit"), "{line}");
     }
 }
