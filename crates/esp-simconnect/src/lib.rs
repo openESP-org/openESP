@@ -51,7 +51,7 @@ pub const SUPPORTED: &[&str] = &[
     "SimConnect_ClearClientDataDefinition",
     "SimConnect_RequestClientData (including on-set period)",
     "SimConnect_SetClientData",
-    "SimConnect_RequestFacilitiesList (loaded airport; other types empty)",
+    "SimConnect_RequestFacilitiesList (airports near the aircraft; other types empty)",
     "SimConnect_SubscribeToFacilities",
     "SimConnect_UnsubscribeToFacilities",
     "SimConnect_WeatherRequestInterpolatedObservation (ambient conditions as METAR)",

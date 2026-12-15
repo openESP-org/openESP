@@ -70,10 +70,16 @@ naming the send id, never silence or a faked success.
   nobody created yet returns zeros rather than an exception.
   Areas are capped at 8192 bytes.
 - Facilities: `RequestFacilitiesList`, `SubscribeToFacilities`
-  and `UnsubscribeToFacilities`. The world currently holds the
-  loaded airport only, so airport lists carry that airport (ident,
-  position, elevation; region is empty) and waypoint, NDB and VOR
-  lists are empty. There is no world facilities database yet.
+  and `UnsubscribeToFacilities`. Airport lists carry the airports
+  within 200 km of the aircraft found in the installed simulator's
+  stock APX files and the loaded scenery layers (ident, position,
+  elevation; region is empty, because the BGL airport record
+  region is not parsed), nearest first, rescanned in the
+  background after moving 100 km. Until the first scan lands, and
+  with no install or scenery to scan, the list holds the loaded
+  airport only. Subscribers are sent the full list again when it
+  changes, not only the additions. Waypoint, NDB and VOR lists
+  are empty: those BGL records are not parsed yet.
 - Weather: `WeatherRequestInterpolatedObservation`,
   `WeatherRequestObservationAtStation`,
   `WeatherRequestObservationAtNearestStation`,

@@ -1,6 +1,8 @@
-//! Facilities lists. The world currently holds the loaded airport
-//! only, so airport lists carry that airport and the other list
-//! types are honestly empty.
+//! Facilities lists. The app supplies airports near the aircraft
+//! from the stock and scenery BGLs; waypoint, NDB and VOR records
+//! are not parsed from BGL yet, so those lists are honestly
+//! empty. Subscribers get the full list again when it changes,
+//! not only the additions.
 
 use super::*;
 
