@@ -28,7 +28,17 @@ pub(super) fn configure(arguments: &mut Arguments) -> Result<()> {
     Ok(())
 }
 
-fn discover(folder: &Path, ident: Option<&str>) -> Result<Discovery> {
+pub(super) struct FolderScan {
+    pub(super) directory: PathBuf,
+    pub(super) files: usize,
+    pub(super) airports: Vec<(PathBuf, esp_formats::bgl::airport::Airport)>,
+    pub(super) objects: Vec<PathBuf>,
+}
+
+/// Scan one add-on folder (or its `Scenery` directory) for airport and
+/// object/library BGLs. In strict mode a bad BGL fails the scan; otherwise
+/// it is reported and skipped so one broken file cannot hide the rest.
+pub(super) fn scan(folder: &Path, strict: bool) -> Result<FolderScan> {
     ensure!(
         folder.is_dir(),
         "scenery folder {} does not exist",
@@ -52,56 +62,77 @@ fn discover(folder: &Path, ident: Option<&str>) -> Result<Discovery> {
         }
     }
     files.sort();
-    ensure!(
-        !files.is_empty(),
-        "no BGL files found in {}",
-        directory.display()
-    );
-    let mut selected = None;
-    let mut objects = Vec::new();
+    let mut scan = FolderScan {
+        directory,
+        files: files.len(),
+        airports: Vec::new(),
+        objects: Vec::new(),
+    };
     for path in files {
-        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        let bgl = Bgl::parse(&bytes).with_context(|| format!("parsing {}", path.display()))?;
-        if bgl.sections.iter().any(|section| section.kind == 3) {
-            for airport in bgl
-                .airports()
-                .with_context(|| format!("decoding airports in {}", path.display()))?
-            {
-                if selected.is_none()
-                    && (!airport.runways.is_empty() || !airport.helipads.is_empty())
-                    && ident.is_none_or(|ident| airport.ident.eq_ignore_ascii_case(ident))
-                {
-                    selected = Some((path.clone(), airport));
+        match scan_file(&path) {
+            Ok((airports, objects)) => {
+                scan.airports
+                    .extend(airports.into_iter().map(|airport| (path.clone(), airport)));
+                if objects {
+                    scan.objects.push(path);
                 }
             }
-        }
-        if bgl
-            .sections
-            .iter()
-            .any(|section| matches!(section.kind, 0x25 | 0x2b))
-        {
-            objects.push(path);
+            Err(error) if strict => return Err(error),
+            Err(error) => eprintln!("scenery: skipping {}: {error:#}", path.display()),
         }
     }
-    let (airport_path, airport) = selected.with_context(|| {
-        format!(
-            "airport {} not found in {}",
-            ident.unwrap_or("with runways or helipads"),
-            directory.display()
-        )
-    })?;
+    Ok(scan)
+}
+
+fn scan_file(path: &Path) -> Result<(Vec<esp_formats::bgl::airport::Airport>, bool)> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let bgl = Bgl::parse(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    let airports = if bgl.sections.iter().any(|section| section.kind == 3) {
+        bgl.airports()
+            .with_context(|| format!("decoding airports in {}", path.display()))?
+    } else {
+        Vec::new()
+    };
+    let objects = bgl
+        .sections
+        .iter()
+        .any(|section| matches!(section.kind, 0x25 | 0x2b));
+    Ok((airports, objects))
+}
+
+fn discover(folder: &Path, ident: Option<&str>) -> Result<Discovery> {
+    let scan = scan(folder, true)?;
+    ensure!(
+        scan.files > 0,
+        "no BGL files found in {}",
+        scan.directory.display()
+    );
+    let (airport_path, airport) = scan
+        .airports
+        .iter()
+        .find(|(_, airport)| {
+            (!airport.runways.is_empty() || !airport.helipads.is_empty())
+                && ident.is_none_or(|ident| airport.ident.eq_ignore_ascii_case(ident))
+        })
+        .with_context(|| {
+            format!(
+                "airport {} not found in {}",
+                ident.unwrap_or("with runways or helipads"),
+                scan.directory.display()
+            )
+        })?;
     eprintln!(
         "scenery: discovered {} at {}, {} object/library BGLs",
         airport.ident,
         airport_path.display(),
-        objects.len()
+        scan.objects.len()
     );
     Ok(Discovery {
-        airport: airport_path,
-        ident: airport.ident,
+        airport: airport_path.clone(),
+        ident: airport.ident.clone(),
         latitude: airport.latitude,
         longitude: airport.longitude,
-        objects,
+        objects: scan.objects,
     })
 }
 
