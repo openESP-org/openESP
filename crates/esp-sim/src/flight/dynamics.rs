@@ -382,7 +382,7 @@ impl Flight {
                             &indexed_name(
                                 SELECTOR_NAMES,
                                 "FUEL TANK SELECTOR",
-                                selector_index as u32,
+                                selector_index,
                             ),
                             Some("enum"),
                         ))?

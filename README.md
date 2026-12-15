@@ -15,23 +15,31 @@ exists today:
 
 - Aircraft loading from `aircraft.cfg` / `sim.cfg`, `.air` files and MDL
   models, with animations, mouse interaction, effects and sound.
-- A flight model with piston, turboprop and turbine propulsion, ground
-  handling, autopilot, electrical and hydraulic systems, and the simulator
-  variables and key events that XML gauges and model animations use.
+- A flight model with piston (including turbocharged and supercharged
+  engines and constant-speed propellers), turboprop and turbine
+  propulsion, ground handling, autopilot, electrical and hydraulic
+  systems, and the simulator variables and key events that XML gauges
+  and model animations use.
 - XML gauges from panel folders and `.cab` cabinets, rendered live with
   mouse areas, plus fallback instruments for some missing stock gauges.
   DLL gauges (`.gau` / `.dll`) are inspected and reported; a module with a
   single gauge and a single bitmap draws that bitmap as a static background,
   but DLL code does not execute yet.
 - Add-on scenery BGL loading: airports, runways, parking, placed library
-  objects and textures, discovered through `scenery.cfg` areas and
-  Prepar3D `add-on.xml` packages or passed as a folder. See `SCENERY.md`.
+  objects, windsocks, rotating beacons and static effect placements,
+  discovered through `scenery.cfg` areas and Prepar3D `add-on.xml`
+  packages or passed as a folder. BC4/BC5/BC7 textures upload
+  compressed. See `SCENERY.md`.
 - Terrain elevation, land class and photoreal ground from an installed
   simulator, with seasonal texture selection.
-- Weather from live METAR or manual settings: wind, pressure, temperature,
-  visibility, precipitation, and ray-marched volumetric cloud layers with
-  cloud shadows. Clouds march at half resolution by default
-  (`--cloud-resolution full|half|quarter`); high layers render as cirrus.
+- Weather from live METAR or manual settings: stations around the
+  departure are fetched and interpolated as you fly, driving wind,
+  turbulence, pressure, temperature, visibility and precipitation.
+  Ray-marched volumetric clouds have per-cell cumulus towers, cirrus
+  high layers, cloud shadows and temporal reprojection; they march at
+  half resolution by default (`--cloud-resolution full|half|quarter`).
+  Rain, snow, windshield droplets, sun and moon discs, stars, aerial
+  perspective haze and instanced grass near the ground are rendered.
 - Navigation: airports, VOR, ILS and DME facilities, magnetic variation.
 - A SimConnect-compatible TCP server (`--simconnect-port`) for existing
   add-on programs, covering data definitions, periodic requests, events

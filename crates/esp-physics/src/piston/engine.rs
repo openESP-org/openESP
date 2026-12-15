@@ -542,6 +542,7 @@ impl Pistons {
         self.engines.iter().map(|e| e.index)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sample(
         &self,
         rpm: f64,

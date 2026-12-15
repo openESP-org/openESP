@@ -281,7 +281,10 @@ fn usage_errors_and_missing_paths() {
 fn addon_package_reports_components_and_checks_scenery() {
     let temp = tempfile::tempdir().unwrap();
     let package = temp.path().join("package");
-    write(&package.join("Content/Airport/Scenery/airport.bgl"), good_bgl());
+    write(
+        &package.join("Content/Airport/Scenery/airport.bgl"),
+        good_bgl(),
+    );
     std::fs::create_dir_all(package.join("Content/Airport/Texture")).unwrap();
     write(&package.join("Content/Effects/fx_test.fx"), "[Emitter.0]\n");
     write(
