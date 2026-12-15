@@ -1,11 +1,19 @@
 use anyhow::{Context, Result};
-use esp_formats::{cabinet::Cabinet, cfg};
+use esp_formats::{
+    cabinet::Cabinet,
+    cfg,
+    gau::{GaugeHeader, GaugeModule},
+    pe::Pe,
+};
 use std::{
     collections::HashMap,
     io::Read,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
+
+#[cfg(test)]
+pub(crate) mod dll_fixture;
 
 pub struct Panel {
     pub directory: PathBuf,
@@ -13,7 +21,25 @@ pub struct Panel {
     fonts: Option<PathBuf>,
     config: cfg::Config,
     resources: Mutex<ResourceCache>,
+    dll_modules: Mutex<DllModuleCache>,
 }
+
+/// A gauge reference resolved to a .gau or .dll file. The module is
+/// described, not executed: `gauge` is the named header when the DLL
+/// contains it, and the full list is in `module.gauges` either way.
+pub struct DllGauge {
+    pub path: PathBuf,
+    pub module: Arc<GaugeModule>,
+    pub gauge: Option<GaugeHeader>,
+    /// RT_BITMAP resource count, or None when the resource directory
+    /// could not be read. The bitmaps are not drawn.
+    pub bitmap_count: Option<usize>,
+}
+
+type DllModuleCache = HashMap<
+    (PathBuf, Option<std::time::SystemTime>, u64),
+    std::result::Result<(Arc<GaugeModule>, Option<usize>), String>,
+>;
 
 #[derive(Default)]
 struct ResourceCache {
@@ -54,6 +80,7 @@ impl Panel {
             fonts,
             config,
             resources: Mutex::new(ResourceCache::default()),
+            dll_modules: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -157,6 +184,85 @@ impl Panel {
         );
         let name = format!("{gauge}.xml");
         self.read_resource(module, &name, limit)
+    }
+
+    /// Resolve a gauge reference to a .gau or .dll module in the panel
+    /// folder or the simulator Gauges folder and describe it. Returns
+    /// None when no such file exists; a file that exists but does not
+    /// parse as a gauge DLL is an error, so callers can report it
+    /// distinctly from a plain missing gauge.
+    pub fn inspect_dll_gauge(&self, reference: &str) -> Result<Option<DllGauge>> {
+        let (module, gauge) = reference
+            .split_once('!')
+            .context("invalid gauge reference")?;
+        anyhow::ensure!(
+            !module.is_empty() && !gauge.is_empty(),
+            "invalid gauge reference"
+        );
+        anyhow::ensure!(
+            !module.contains(['/', '\\', ':']) && module != "." && module != "..",
+            "invalid gauge reference"
+        );
+        let lower = module.to_ascii_lowercase();
+        let candidates: Vec<String> = if lower.ends_with(".gau") || lower.ends_with(".dll") {
+            vec![module.to_owned()]
+        } else {
+            vec![format!("{module}.gau"), format!("{module}.dll")]
+        };
+        for root in std::iter::once(&self.directory).chain(self.gauges.iter()) {
+            for candidate in &candidates {
+                if let Some(path) = child(root, candidate)?
+                    && path.is_file()
+                {
+                    let (module, bitmap_count) = self
+                        .dll_module(&path)
+                        .with_context(|| format!("inspecting {}", path.display()))?;
+                    let gauge = module.gauge(gauge).cloned();
+                    return Ok(Some(DllGauge {
+                        path,
+                        module,
+                        gauge,
+                        bitmap_count,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn dll_module(&self, path: &Path) -> Result<(Arc<GaugeModule>, Option<usize>)> {
+        const LIMIT: usize = 128 * 1024 * 1024;
+        let metadata = std::fs::metadata(path)?;
+        anyhow::ensure!(
+            metadata.len() <= LIMIT as u64,
+            "gauge DLL exceeds size limit"
+        );
+        let key = (path.to_path_buf(), metadata.modified().ok(), metadata.len());
+        if let Some(cached) = self
+            .dll_modules
+            .lock()
+            .map_err(|_| anyhow::anyhow!("gauge DLL cache lock was poisoned"))?
+            .get(&key)
+        {
+            return cached.clone().map_err(anyhow::Error::msg);
+        }
+        let result = (|| -> Result<(Arc<GaugeModule>, Option<usize>)> {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take((LIMIT as u64).saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() <= LIMIT, "gauge DLL exceeds size limit");
+            let pe = Pe::parse(&bytes)?;
+            let module = GaugeModule::from_pe(&pe)?;
+            let bitmap_count = pe.bitmap_resources().ok().map(|bitmaps| bitmaps.len());
+            Ok((Arc::new(module), bitmap_count))
+        })()
+        .map_err(|error| format!("{error:#}"));
+        self.dll_modules
+            .lock()
+            .map_err(|_| anyhow::anyhow!("gauge DLL cache lock was poisoned"))?
+            .insert(key, result.clone());
+        result.map_err(anyhow::Error::msg)
     }
 
     pub fn read_resource(&self, module: &str, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
@@ -477,5 +583,70 @@ mod tests {
             panel.read_xml_gauge("Example!Dial", 100).unwrap().unwrap(),
             b"<Gauge />"
         );
+    }
+    #[test]
+    fn inspects_dll_gauges_in_panel_and_gauges_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let aircraft = root.path().join("aircraft");
+        let panel_dir = aircraft.join("panel");
+        let gauges_dir = root.path().join("Gauges");
+        std::fs::create_dir_all(&panel_dir).unwrap();
+        std::fs::create_dir_all(&gauges_dir).unwrap();
+        std::fs::write(panel_dir.join("panel.cfg"), "[VCockpit01]\ntexture=$panel").unwrap();
+        std::fs::write(
+            panel_dir.join("Example.GAU"),
+            dll_fixture::build(false, &["Attitude", "Clock"]),
+        )
+        .unwrap();
+        std::fs::write(
+            gauges_dir.join("Shared.dll"),
+            dll_fixture::build(true, &["Radio"]),
+        )
+        .unwrap();
+        let panel = Panel::load_with_root(&aircraft, None, Some(root.path()))
+            .unwrap()
+            .unwrap();
+        let found = panel
+            .inspect_dll_gauge("example!attitude")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.gauge.as_ref().unwrap().name, "Attitude");
+        assert_eq!(
+            found.module.architecture,
+            esp_formats::pe::Architecture::X86
+        );
+        assert_eq!(found.bitmap_count, Some(0));
+        let missing = panel.inspect_dll_gauge("Example!Missing").unwrap().unwrap();
+        assert!(missing.gauge.is_none());
+        assert_eq!(missing.module.gauges.len(), 2);
+        let shared = panel.inspect_dll_gauge("shared!radio").unwrap().unwrap();
+        assert_eq!(shared.gauge.as_ref().unwrap().name, "Radio");
+        assert_eq!(
+            shared.module.architecture,
+            esp_formats::pe::Architecture::X64
+        );
+        assert!(panel.inspect_dll_gauge("Absent!Gauge").unwrap().is_none());
+        assert!(panel.inspect_dll_gauge("../Example!Attitude").is_err());
+        // A module named with its extension resolves to the same file.
+        assert!(
+            panel
+                .inspect_dll_gauge("Example.gau!Clock")
+                .unwrap()
+                .unwrap()
+                .gauge
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn reports_unreadable_dll_gauge_files() {
+        let root = tempfile::tempdir().unwrap();
+        let panel_dir = root.path().join("panel");
+        std::fs::create_dir_all(&panel_dir).unwrap();
+        std::fs::write(panel_dir.join("panel.cfg"), "[VCockpit01]\ntexture=$panel").unwrap();
+        std::fs::write(panel_dir.join("Broken.gau"), b"not a dll").unwrap();
+        let panel = Panel::load(root.path(), None).unwrap().unwrap();
+        let error = panel.inspect_dll_gauge("Broken!Gauge").err().unwrap();
+        assert!(format!("{error:#}").contains("Broken.gau"), "{error:#}");
     }
 }
