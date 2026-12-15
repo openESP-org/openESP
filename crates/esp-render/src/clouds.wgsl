@@ -134,13 +134,20 @@ fn cloud_light_depth(position: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, inde
     return depth;
 }
 
+struct CloudSample {
+    // Premultiplied colour and coverage.
+    colour: vec4<f32>,
+    // Coverage-weighted mean distance of the contributing samples.
+    distance: f32,
+}
+
 // A bounded ray march through a procedural volume for each reported cloud layer.
-fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max_distance: f32) -> vec4<f32> {
-    if layer.z <= 0.0 || layer.y <= 0.0 { return vec4(0.0); }
+fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max_distance: f32) -> CloudSample {
+    if layer.z <= 0.0 || layer.y <= 0.0 { return CloudSample(vec4(0.0), max_distance); }
     var start = 0.0;
     var end = max_distance;
     if abs(ray.y) < 0.001 {
-        if camera.sun.w < layer.x || camera.sun.w > layer.x + layer.y { return vec4(0.0); }
+        if camera.sun.w < layer.x || camera.sun.w > layer.x + layer.y { return CloudSample(vec4(0.0), max_distance); }
     } else {
         let a = (layer.x - camera.sun.w) / ray.y;
         let b = (layer.x + layer.y - camera.sun.w) / ray.y;
@@ -149,7 +156,7 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
     }
     // Clouds past this range are horizon haze, not volume worth marching.
     end = min(end, start + 32000.0);
-    if end <= start { return vec4(0.0); }
+    if end <= start { return CloudSample(vec4(0.0), max_distance); }
     let span = end - start;
     // Adaptive count, geometric spacing: fine steps near the camera where
     // detail is visible, coarse steps far away where the density filter
@@ -171,6 +178,7 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
     let jitter_amp = 1.0 - smoothstep(1500.0, 8000.0, span);
     var transmittance = 1.0;
     var colour = vec3(0.0);
+    var weighted_distance = 0.0;
     for (var i = 0; i < 20; i += 1) {
         if i >= steps { break; }
         let t0 = f32(i) / f32(steps);
@@ -201,8 +209,13 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
             light += sun_colour * phase * sun_transmittance * powder;
         }
         colour += transmittance * alpha * light;
+        weighted_distance += transmittance * alpha * distance;
         transmittance *= 1.0 - alpha;
         if transmittance < 0.03 { break; }
     }
-    return vec4(colour, 1.0 - transmittance);
+    let coverage = 1.0 - transmittance;
+    return CloudSample(
+        vec4(colour, coverage),
+        select(max_distance, weighted_distance / max(coverage, 0.001), coverage > 0.001),
+    );
 }

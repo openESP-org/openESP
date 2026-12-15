@@ -51,7 +51,7 @@ fn aircraft_shader_is_valid_wgsl() {
 struct Offscreen {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: RenderPipeline,
+    sky: Sky,
     buffer: wgpu::Buffer,
     bind: wgpu::BindGroup,
     target: wgpu::Texture,
@@ -90,7 +90,15 @@ impl Offscreen {
                     count: None,
                 }],
             });
-            let pipeline = pipeline(&device, &layout, wgpu::TextureFormat::Rgba8UnormSrgb, 1);
+            let sky = Sky::new(
+                &device,
+                &layout,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                1,
+                1,
+                width,
+                height,
+            );
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
                 size: std::mem::size_of::<CameraUniform>() as u64,
@@ -138,7 +146,7 @@ impl Offscreen {
             Self {
                 device,
                 queue,
-                pipeline,
+                sky,
                 buffer,
                 bind,
                 target,
@@ -150,7 +158,8 @@ impl Offscreen {
         })
     }
 
-    fn draw(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn draw(&self, encoder: &mut wgpu::CommandEncoder, has_clouds: bool) {
+        self.sky.march_clouds(encoder, &self.bind, has_clouds);
         let view = self.target.create_view(&Default::default());
         let depth_view = self.depth.create_view(&Default::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -176,16 +185,20 @@ impl Offscreen {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind, &[]);
-        pass.draw(0..3, 0..1);
+        self.sky.draw(&mut pass, has_clouds);
+    }
+
+    fn set_divisor(&mut self, divisor: u32) {
+        self.sky.divisor = divisor;
+        self.sky.resize(&self.device, self.width, self.height);
     }
 
     fn render(&self, uniform: &CameraUniform) -> Vec<u8> {
         self.queue
             .write_buffer(&self.buffer, 0, bytemuck::bytes_of(uniform));
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.draw(&mut encoder);
+        self.draw(&mut encoder, uniform.clouds.iter().any(|c| c[2] > 0.0));
         encoder.copy_texture_to_buffer(
             self.target.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -221,7 +234,7 @@ impl Offscreen {
         let start = std::time::Instant::now();
         for _ in 0..frames {
             let mut encoder = self.device.create_command_encoder(&Default::default());
-            self.draw(&mut encoder);
+            self.draw(&mut encoder, uniform.clouds.iter().any(|c| c[2] > 0.0));
             self.queue.submit([encoder.finish()]);
         }
         self.device
@@ -526,5 +539,172 @@ fn cloud_horizon_multilayer_and_cost_offscreen() {
     assert!(
         shadow_drop > 8.0,
         "upper layer does not shadow lower clouds: drop {shadow_drop}"
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn cloud_resolution_error_and_cost_offscreen() {
+    let mut offscreen = Offscreen::new(512, 256);
+    let scenes = [
+        (
+            "broken",
+            sky_uniform(
+                glam::DVec3::new(0.0, 50.0, 0.0),
+                glam::DVec3::new(0.0, 50.3, 1.0),
+                [0.2, 0.85, 0.48, 50.0],
+                [[660.0, 600.0, 0.75, 0.0], [0.0; 4], [0.0; 4]],
+            ),
+        ),
+        (
+            "horizon",
+            sky_uniform(
+                glam::DVec3::new(0.0, 600.0, 0.0),
+                glam::DVec3::new(0.0, 600.0, 1.0),
+                [0.2, 0.85, 0.48, 600.0],
+                [[660.0, 600.0, 0.75, 0.0], [0.0; 4], [0.0; 4]],
+            ),
+        ),
+        (
+            "overcast",
+            sky_uniform(
+                glam::DVec3::new(0.0, 50.0, 0.0),
+                glam::DVec3::new(0.0, 50.3, 1.0),
+                [0.2, 0.85, 0.48, 50.0],
+                [
+                    [660.0, 600.0, 1.0, 0.0],
+                    [1800.0, 600.0, 1.0, 0.0],
+                    [3000.0, 600.0, 1.0, 0.0],
+                ],
+            ),
+        ),
+    ];
+    // Error of each reduced march against the full-resolution reference.
+    let mut horizon_images: Vec<Vec<u8>> = Vec::new();
+    for (name, uniform) in &scenes {
+        let mut images = Vec::new();
+        for divisor in [1, 2, 4] {
+            offscreen.set_divisor(divisor);
+            images.push(offscreen.render(uniform));
+        }
+        for (slot, image) in images.iter().enumerate().skip(1) {
+            let mut mean = 0.0;
+            let mut max = 0u8;
+            let mut over10 = 0usize;
+            for (a, b) in images[0]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(image.as_chunks::<4>().0.iter())
+            {
+                let diffs = [
+                    a[0].abs_diff(b[0]),
+                    a[1].abs_diff(b[1]),
+                    a[2].abs_diff(b[2]),
+                ];
+                mean += diffs.iter().map(|d| f64::from(*d)).sum::<f64>() / 3.0;
+                max = max.max(*diffs.iter().max().unwrap());
+                over10 += usize::from(diffs.iter().any(|d| *d > 10));
+            }
+            mean /= (512.0 * 256.0) as f64;
+            eprintln!(
+                "{name} divisor {}: mean abs error {mean:.3}, max {max}, pixels over 10: {over10}",
+                [1, 2, 4][slot]
+            );
+            assert!(mean < [0.0, 1.0, 1.5][slot], "{name} mean error {mean}");
+            assert!(max < 100, "{name} max error {max}");
+        }
+        if *name == "horizon" {
+            horizon_images = images.clone();
+        }
+        if *name == "broken" {
+            for (slot, label) in ["full", "half", "quarter"].iter().enumerate() {
+                image::save_buffer(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join(format!("../../target/cloud-{label}-headless.png")),
+                    &images[slot],
+                    512,
+                    256,
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
+        }
+    }
+    // Horizon streak metrics from the full-resolution test, at half and
+    // quarter resolution: shift instability and excess vertical gradient
+    // in the centre band must not regress past the same thresholds.
+    let horizon = scenes[1].1;
+    let mut shifted = horizon;
+    shifted.world[1] = 397.0;
+    let mut clear = horizon;
+    clear.clouds[0] = [0.0; 4];
+    fn band_mean_abs(a: &[u8], b: &[u8]) -> f64 {
+        fn rows(image: &[u8]) -> Vec<&[u8; 4]> {
+            image
+                .as_chunks::<4>()
+                .0
+                .chunks(512)
+                .skip(110)
+                .take(18)
+                .flat_map(|row| row.iter())
+                .collect()
+        }
+        let (a, b) = (rows(a), rows(b));
+        a.iter()
+            .zip(&b)
+            .map(|(a, b)| (0..3).map(|c| f64::from(a[c].abs_diff(b[c]))).sum::<f64>() / 3.0)
+            .sum::<f64>()
+            / a.len() as f64
+    }
+    fn band_gradient(image: &[u8]) -> f64 {
+        let pixels = image.as_chunks::<4>().0;
+        let lum = |x: usize, y: usize| {
+            let p = &pixels[y * 512 + x];
+            (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0
+        };
+        (110..127)
+            .flat_map(|y| (0..512).map(move |x| (lum(x, y) - lum(x, y + 1)).abs()))
+            .sum::<f64>()
+            / (17.0 * 512.0)
+    }
+    offscreen.set_divisor(1);
+    let clear_image = offscreen.render(&clear);
+    for (slot, divisor) in [(1usize, 2u32), (2, 4)] {
+        offscreen.set_divisor(divisor);
+        let shifted_image = offscreen.render(&shifted);
+        let instability = band_mean_abs(&horizon_images[slot], &shifted_image);
+        let excess = band_gradient(&horizon_images[slot]) - band_gradient(&clear_image);
+        eprintln!(
+            "horizon divisor {divisor}: shift instability {instability:.3}, excess vertical gradient {excess:.3}"
+        );
+        assert!(
+            instability < 2.2,
+            "divisor {divisor} instability {instability}"
+        );
+        assert!(excess < 3.5, "divisor {divisor} excess gradient {excess}");
+    }
+    // Relative software-rasterizer cost, minimum of interleaved batches.
+    let mut cost = [[f64::MAX; 3]; 2];
+    for _ in 0..3 {
+        for (slot, divisor) in [1, 2, 4].iter().enumerate() {
+            offscreen.set_divisor(*divisor);
+            cost[0][slot] = cost[0][slot].min(offscreen.batch_ms(&scenes[1].1, 8));
+            cost[1][slot] = cost[1][slot].min(offscreen.batch_ms(&scenes[2].1, 5));
+        }
+    }
+    eprintln!(
+        "offscreen cost ms/frame at 512x256 (relative, software): horizon full {:.2} half {:.2} quarter {:.2}; overcast x3 full {:.2} half {:.2} quarter {:.2}",
+        cost[0][0], cost[0][1], cost[0][2], cost[1][0], cost[1][1], cost[1][2]
+    );
+    assert!(
+        cost[1][1] < cost[1][0] * 0.5,
+        "half-resolution overcast not cheaper: {:?}",
+        cost[1]
+    );
+    assert!(
+        cost[1][2] < cost[1][0] * 0.3,
+        "quarter-resolution overcast not cheaper: {:?}",
+        cost[1]
     );
 }

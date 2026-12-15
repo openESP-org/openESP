@@ -11,7 +11,7 @@ impl super::Renderer {
         self.effects = Some(Effects::new(
             &self.device,
             &self.queue,
-            &self.sky.get_bind_group_layout(0),
+            &self.sky.camera_layout(),
             self.config.format,
             self.sample_count,
             content,
@@ -564,12 +564,19 @@ mod tests {
                     count: None,
                 }],
             });
-            let sky =
-                crate::sky::pipeline(&device, &layout, wgpu::TextureFormat::Rgba8UnormSrgb, 1);
+            let sky = crate::sky::Sky::new(
+                &device,
+                &layout,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                1,
+                1,
+                64,
+                64,
+            );
             let mut effects = Effects::new(
                 &device,
                 &queue,
-                &sky.get_bind_group_layout(0),
+                &sky.camera_layout(),
                 wgpu::TextureFormat::Rgba8UnormSrgb,
                 1,
                 &content,
