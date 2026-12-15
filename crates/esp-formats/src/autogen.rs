@@ -492,6 +492,41 @@ impl Annotation {
     }
 }
 
+/// A land-class texture annotation, from its file name. The
+/// terrain texture naming convention is a three digit texture
+/// number, a region letter (A through X), a reserved 2, a season
+/// code and a variation digit; the autogen annotation for a
+/// texture replaces the season code with AN, so 001b2an1.agn
+/// annotates texture 001b2su1.bmp and its seasonal siblings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextureAnnotation {
+    pub number: u16,
+    /// Zero based, matching the region in a land-class lookup.
+    pub region: u8,
+    pub variant: u8,
+}
+
+pub fn texture_annotation_from_filename(name: &str) -> Option<TextureAnnotation> {
+    let stem = name
+        .strip_suffix(".agn")
+        .or_else(|| name.strip_suffix(".AGN"))?;
+    let bytes = stem.as_bytes();
+    if bytes.len() != 8 || !bytes[..3].iter().all(u8::is_ascii_digit) || bytes[4] != b'2' {
+        return None;
+    }
+    let region = bytes[3].to_ascii_lowercase().checked_sub(b'a')?;
+    if region >= 24 || !bytes[5..7].eq_ignore_ascii_case(b"an") {
+        return None;
+    }
+    let variant = bytes[7].checked_sub(b'0').filter(|digit| *digit > 0)?;
+    let number = stem[..3].parse().ok()?;
+    Some(TextureAnnotation {
+        number,
+        region,
+        variant,
+    })
+}
+
 /// The LOD13 cell (QMID level 15) a photo scenery annotation file
 /// applies to, from its name: fifteen base-4 digits interleaving
 /// the cell column and row, then "an.agn". Land-class texture
@@ -665,7 +700,7 @@ mod tests {
         assert!((bounds.north - (90.0 - 4049.0 * 0.010986328125)).abs() < 1e-9);
         assert!(cell_from_filename("001332223121112AN.AGN").is_some());
         // Land-class texture annotation names carry no cell.
-        assert_eq!(cell_from_filename("001b2su1.agn"), None);
+        assert_eq!(cell_from_filename("001b2an1.agn"), None);
         assert_eq!(
             cell_from_filename("003110300100212an.agn").map(|c| c.level()),
             Some(15)
@@ -674,5 +709,39 @@ mod tests {
         assert_eq!(cell_from_filename("001332223121112an.bmp"), None);
         // Column beyond the level 15 grid.
         assert_eq!(cell_from_filename("111111111111111an.agn"), None);
+    }
+
+    #[test]
+    fn decodes_land_class_texture_annotation_names() {
+        assert_eq!(
+            texture_annotation_from_filename("001b2an1.agn"),
+            Some(TextureAnnotation {
+                number: 1,
+                region: 1,
+                variant: 1,
+            })
+        );
+        assert_eq!(
+            texture_annotation_from_filename("123X2AN7.AGN"),
+            Some(TextureAnnotation {
+                number: 123,
+                region: 23,
+                variant: 7,
+            })
+        );
+        for name in [
+            // A seasonal texture name, not an annotation.
+            "001b2su1.agn",
+            // Regions stop at X, the reserved digit is 2, and
+            // variations start at 1.
+            "001y2an1.agn",
+            "001b3an1.agn",
+            "001b2an0.agn",
+            "01b2an1.agn",
+            "001b2an12.agn",
+            "001332223121112an.agn",
+        ] {
+            assert_eq!(texture_annotation_from_filename(name), None, "{name}");
+        }
     }
 }
