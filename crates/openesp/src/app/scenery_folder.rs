@@ -175,6 +175,22 @@ pub(super) fn scan(folder: &Path, strict: bool, index: &mut Index) -> Result<Fol
                     scan.objects.push(objects);
                 }
             }
+            // An unsupported header (FS9 ground BGL and friends)
+            // skips one file with a warning even in strict mode;
+            // other errors still fail a strict scan.
+            Err(error)
+                if error.chain().any(|cause| {
+                    matches!(
+                        cause.downcast_ref::<esp_formats::bgl::Error>(),
+                        Some(esp_formats::bgl::Error::Header)
+                    )
+                }) =>
+            {
+                eprintln!(
+                    "scenery: skipping {}: unsupported BGL header",
+                    path.display()
+                )
+            }
             Err(error) if strict => return Err(error),
             Err(error) => eprintln!("scenery: skipping {}: {error:#}", path.display()),
         }
@@ -539,6 +555,22 @@ mod tests {
         let (scanned, _, misses) = scan_once(&blocker.join("scenery-index.bin"));
         assert_eq!(scanned.files, 3);
         assert_eq!(misses, 3);
+    }
+
+    #[test]
+    fn strict_scan_skips_unsupported_bgl_header() {
+        let root = tempfile::tempdir().unwrap();
+        let scenery = root.path().join("Scenery");
+        std::fs::create_dir_all(&scenery).unwrap();
+        write_bgl(&scenery.join("airport.bgl"), 3, &airport_record("AAAA"));
+        // FS9 ground BGL header, as in LOWK-APRON_GROUND.bgl.
+        let mut legacy = vec![0x01, 0x00, 0xe0, 0x1b];
+        legacy.resize(256, 0);
+        std::fs::write(scenery.join("LOWK-APRON_GROUND.bgl"), legacy).unwrap();
+        let scanned = scan(root.path(), true, &mut Index::disabled()).unwrap();
+        assert_eq!(scanned.files, 2);
+        assert_eq!(scanned.airports.len(), 1);
+        assert_eq!(scanned.airports[0].1.ident(), "AAAA");
     }
 
     fn airport(runways: &[u8], delete: Option<DeleteAirport>) -> Airport {

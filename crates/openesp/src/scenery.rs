@@ -352,8 +352,21 @@ fn load_objects(
             }
             let bytes =
                 std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-            let bgl = esp_formats::bgl::Bgl::parse(&bytes)
-                .with_context(|| format!("parsing {}", path.display()))?;
+            let bgl = match esp_formats::bgl::Bgl::parse(&bytes) {
+                Ok(bgl) => bgl,
+                // Legacy files such as FS9 ground BGLs are skipped
+                // with a warning instead of aborting the scenery.
+                Err(esp_formats::bgl::Error::Header) => {
+                    eprintln!(
+                        "scenery: skipping {}: unsupported BGL header",
+                        path.display()
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("parsing {}", path.display()));
+                }
+            };
             if let Ok(airports) = bgl.airports() {
                 for airport in airports {
                     let Ok((north, east)) =
