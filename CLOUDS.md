@@ -261,3 +261,39 @@ pancakes from above, the horizon band is blue now but still a
 straight strip, flank sparkle is reduced not gone, the anvil
 top edge is flat, the sea is flat away from the glint, and the
 neighbouring cell still frays at its top edge.
+
+## Seventh pass: de-glitch
+
+The CB still read as a software glitch: halftone dot patches
+on the flank, horizontal strata, blocky upsample texels, a
+straight layer-top strip at the horizon, pancake congestus,
+frayed neighbour top, flat anvil edge, flat sea. Causes found
+in code: march jitter hashed the continuous ray with a lattice
+hash, so neighbouring texels got correlated jitter in patches;
+extinction saturated alpha in one step, so the visible surface
+was a quantised step shell; shape and erosion octaves survived
+past the scale where the march step could sample them; the
+light march sampled unfiltered density, so sun leaked through
+noise gaps as white speckles on a dark flank; temporal history
+was nearest-texel, keeping half-resolution blocks alive; the
+bilateral upsample range cut hard enough to print nearest
+texels; far layers ended at the march limit in a straight cut.
+
+Fixes, own WGSL: jitter hashes a quantised ray cell and
+rehashes every frame at lower amplitude; extinction lowered
+and far steps finer so opacity accumulates over several steps;
+every octave fades to its mean once the step outgrows its
+physical scale; light-march density is heavily filtered;
+history colour is bilinear with a tighter clamp; upsample
+keeps a bilinear weight floor; far cloud melts into haze by
+distance, convective less than stratiform so neighbouring
+cells survive; debris and horizon fill softened; a soft
+shoulder on cloud light stops near-sun cumulus blowing out.
+Measured flank high-frequency residual fell about 4x on the
+airliner view and isolated bright pixels about 30x, banding
+about 2.5x, cumulus p95 209 to 180 with no clipping anywhere.
+Still short: the tower is softer and greyer than storm
+photos, top brightness under target, horizon strip reduced
+not gone, neighbour cell ghostly, congestus tops still flat
+from above. The glitch artifacts are mostly gone; what
+remains is softness, not sparkle.

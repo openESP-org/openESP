@@ -1960,6 +1960,12 @@ fn cloud_showcase_offscreen() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(2);
     offscreen.set_divisor(divisor);
+    // Frame count for temporal convergence checks; snapshots at
+    // 1/4/16/64 frames are saved beside the final image.
+    let frames: u32 = std::env::var("OPENESP_CLOUD_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
     let only = std::env::var("OPENESP_CLOUD_ONLY").unwrap_or_default();
     // name, camera, target, sun dir + altitude, rain, layers, world offset
     type Scene = (
@@ -2204,10 +2210,22 @@ fn cloud_showcase_offscreen() {
         uniform.photo[0] = target_exposure(sun[1], coverage, 60_000.0, false);
         // Several frames so temporal accumulation settles like
         // flight, not like the first frame after a teleport.
-        let mut image = offscreen.render_temporal(&uniform);
-        for _ in 0..7 {
-            uniform.world[2] += 0.016;
+        let mut image = Vec::new();
+        for frame in 1..=frames.max(1) {
+            if frame > 1 {
+                uniform.world[2] += 0.016;
+            }
             image = offscreen.render_temporal(&uniform);
+            if frames > 8 && matches!(frame, 1 | 4 | 16 | 64) {
+                image::save_buffer(
+                    dir.join(format!("{name}-f{frame}.png")),
+                    &image,
+                    1280,
+                    640,
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
         }
         let mean = luminance(&image);
         let blacks = image
