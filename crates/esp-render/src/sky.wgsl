@@ -61,7 +61,7 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         limit = min(limit, ground_distance);
     }
     let beta_r = vec3(5.8e-6, 13.5e-6, 33.1e-6);
-    let beta_m = vec3(4e-6);
+    let beta_m = vec3(1.6e-6, 1.9e-6, 2.6e-6);
     var depth_r = 0.0;
     var depth_m = 0.0;
     var scatter_r = vec3(0.0);
@@ -156,12 +156,46 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         // path radiance with distance so the limb stays a horizon
         // line instead of a hard edge.
         let daylight = smoothstep(-0.105, 0.087, sun.y);
-        let earth_colour = mix(
+        // Sea and land patches at system scale, not one flat teal:
+        // the uniform colour was half of why the storm looked
+        // alone in an empty scene.
+        let ground_xz = vec2(camera.world.x, camera.world.y)
+            + ray.xz * ground_distance;
+        let land_patch = cloud_noise(vec3(
+            ground_xz.x * 0.000028 + 4.4, 6.6, ground_xz.y * 0.000028 - 1.8));
+        let detail = cloud_noise(vec3(
+            ground_xz.x * 0.00021 - 7.1, 2.2, ground_xz.y * 0.00021 + 9.3));
+        let detail_fine = mix(0.5, cloud_noise(vec3(
+            ground_xz.x * 0.0016 + 3.9, 5.1, ground_xz.y * 0.0016 - 6.2)),
+            1.0 - smoothstep(6000.0, 30000.0, ground_distance));
+        let land_mix = smoothstep(0.42, 0.62, land_patch);
+        var surface = mix(vec3(0.020, 0.045, 0.070),
+            vec3(0.036, 0.044, 0.028), land_mix)
+            * (0.72 + 0.40 * detail + 0.28 * detail_fine);
+        // Sun glint off the sea from the same sun colour that
+        // lights the clouds, so the surface belongs to the scene.
+        let glint = pow(max(dot(reflect(-ray, vec3(0.0, 1.0, 0.0)), sun), 0.0), 48.0);
+        surface += sun_light_colour(sun.y) * glint * 0.10 * (1.0 - land_mix);
+        var earth_colour = mix(
             vec3(0.0015, 0.0022, 0.0040),
-            vec3(0.040, 0.075, 0.060),
+            surface,
             daylight,
         );
-        colour = mix(colour, earth_colour, exp(-ground_distance / 90000.0) * 0.85);
+        if daylight > 0.01 && ground_distance < 75000.0 {
+            // Cloud shadows on the surface give the field scale
+            // and tie the storm to the ground under it.
+            let shadow = cloud_sunlight(
+                vec3(ray.x * ground_distance, -camera.sun.w,
+                    ray.z * ground_distance), sun);
+            earth_colour *= 0.66 + 0.34 * shadow;
+        }
+        colour = mix(colour, earth_colour, exp(-ground_distance / 55000.0) * 0.80);
+    }
+    let daylight_h = smoothstep(-0.105, 0.087, sun.y)
+        * smoothstep(0.02, 0.18, sun.y);
+    if daylight_h > 0.001 {
+        let horizon_fill = exp(-abs(ray.y) * 5.5) * 0.42 * daylight_h;
+        colour = mix(colour, sky_light_colour(1.0) * 2.05, horizon_fill);
     }
     // Light pollution: a warm gradient hugging the horizon at
     // night, brightest where the air is thickest. This is the
@@ -182,7 +216,7 @@ fn finish(color_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>, screen: vec2<f32>
     // in the forward lobe.
     let mu = max(dot(ray, sun), 0.0);
     let daylight = smoothstep(-0.105, 0.087, sun.y);
-    color += vec3(1.0, 0.82, 0.62) * pow(mu, 10.0) * daylight * 0.10;
+    color += sun_light_colour(sun.y) * pow(mu, 10.0) * daylight * 0.08;
     if camera.lighting.y > 0.0 {
         let haze = (1.0 - exp(-5000.0 / max(camera.lighting.y, 1.0))) * exp(-max(ray.y, 0.0) * 6.0) * 0.55;
         color = mix(color, haze_colour(ray), haze);
@@ -195,9 +229,25 @@ fn finish(color_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>, screen: vec2<f32>
     let ray = view_ray(input.ndc);
     let sun = normalize(camera.sun.xyz);
     var color = atmosphere(ray, sun);
+    // Composite back to front by each layer's mean cloud
+    // distance. Altitude order is not depth order: from above,
+    // congestus behind the tower used to draw over it in
+    // horizontal strips.
+    var samples: array<CloudSample, 3>;
     for (var i = 0; i < 3; i += 1) {
-        let index = select(2 - i, i, ray.y < 0.0);
-        let cloud = cloud_layer(ray, sun, camera.clouds[index], index, 40000.0).colour;
+        samples[i] = cloud_layer(ray, sun, camera.clouds[i], i, 40000.0);
+    }
+    for (var i = 0; i < 2; i += 1) {
+        for (var j = i + 1; j < 3; j += 1) {
+            if samples[j].distance > samples[i].distance {
+                let held = samples[i];
+                samples[i] = samples[j];
+                samples[j] = held;
+            }
+        }
+    }
+    for (var i = 0; i < 3; i += 1) {
+        let cloud = samples[i].colour;
         color = color * (1.0 - cloud.a) + cloud.rgb;
     }
     return finish(color, ray, sun, input.position.xy);
@@ -209,16 +259,24 @@ struct CloudOutput {
 }
 
 fn stored_clouds(uv: vec2<f32>) -> StoredCloud {
-    // Nearest texel, not bilinear: bilinear history resampling blurs
-    // a little more every frame it accumulates, which measured worse
-    // than the jitter it was meant to average. The bilateral
-    // upsample in the composite smooths the result for display.
+    // Bilinear colour, nearest distance. Nearest colour history
+    // kept half-resolution texel blocks alive frame after frame;
+    // the clamp against the fresh value bounds the blur instead.
     let dims = vec2<f32>(textureDimensions(cloud_colour));
+    let texel = uv * dims - 0.5;
+    let base = floor(texel);
+    let frac = texel - base;
+    var colour = vec4(0.0);
+    for (var y = 0; y < 2; y += 1) {
+        for (var x = 0; x < 2; x += 1) {
+            let offset = vec2(f32(x), f32(y));
+            let coord = clamp(vec2<i32>(base + offset), vec2(0), vec2<i32>(dims) - 1);
+            let weight = (1.0 - abs(frac.x - offset.x)) * (1.0 - abs(frac.y - offset.y));
+            colour += weight * textureLoad(cloud_colour, coord, 0);
+        }
+    }
     let coord = clamp(vec2<i32>(uv * dims), vec2(0), vec2<i32>(dims) - 1);
-    return StoredCloud(
-        textureLoad(cloud_colour, coord, 0),
-        textureLoad(cloud_distance, coord, 0).r,
-    );
+    return StoredCloud(colour, textureLoad(cloud_distance, coord, 0).r);
 }
 
 // Reduced-resolution march. Layers composite back to front into one
@@ -232,9 +290,21 @@ fn stored_clouds(uv: vec2<f32>) -> StoredCloud {
     var colour = vec3(0.0);
     var alpha = 0.0;
     var weighted_distance = 0.0;
+    var samples: array<CloudSample, 3>;
     for (var i = 0; i < 3; i += 1) {
-        let index = select(2 - i, i, ray.y < 0.0);
-        let cloud = cloud_layer(ray, sun, camera.clouds[index], index, 40000.0);
+        samples[i] = cloud_layer(ray, sun, camera.clouds[i], i, 40000.0);
+    }
+    for (var i = 0; i < 2; i += 1) {
+        for (var j = i + 1; j < 3; j += 1) {
+            if samples[j].distance > samples[i].distance {
+                let held = samples[i];
+                samples[i] = samples[j];
+                samples[j] = held;
+            }
+        }
+    }
+    for (var i = 0; i < 3; i += 1) {
+        let cloud = samples[i];
         colour = colour * (1.0 - cloud.colour.a) + cloud.colour.rgb;
         weighted_distance = weighted_distance * (1.0 - cloud.colour.a)
             + cloud.colour.a * cloud.distance;
@@ -283,8 +353,8 @@ fn stored_clouds(uv: vec2<f32>) -> StoredCloud {
                 // or dark texel cannot persist at full strength.
                 let clamped = clamp(
                     history.colour,
-                    result - vec4(0.18, 0.18, 0.18, 0.16),
-                    result + vec4(0.18, 0.18, 0.18, 0.16),
+                    result - vec4(0.07, 0.07, 0.07, 0.06),
+                    result + vec4(0.07, 0.07, 0.07, 0.06),
                 );
                 result = mix(result, clamped, camera.temporal.z * agreement);
             }

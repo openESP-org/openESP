@@ -1979,6 +1979,12 @@ fn cloud_showcase_offscreen() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(2);
     offscreen.set_divisor(divisor);
+    // Frame count for temporal convergence checks; snapshots at
+    // 1/4/16/64 frames are saved beside the final image.
+    let frames: u32 = std::env::var("OPENESP_CLOUD_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
     let only = std::env::var("OPENESP_CLOUD_ONLY").unwrap_or_default();
     // name, camera, target, sun dir + altitude, rain, layers, world offset
     type Scene = (
@@ -1990,7 +1996,7 @@ fn cloud_showcase_offscreen() {
         [[f32; 4]; 3],
         [f32; 2],
     );
-    let scenes: [Scene; 18] = [
+    let scenes: [Scene; 20] = [
         (
             "cumulus-broken",
             [0.0, 900.0, 0.0],
@@ -2002,9 +2008,9 @@ fn cloud_showcase_offscreen() {
         ),
         (
             "deck-above",
-            [0.0, 3200.0, 0.0],
-            [500.0, 1750.0, 1000.0],
-            [0.85, 0.38, 0.36, 3200.0],
+            [0.0, 5200.0, 0.0],
+            [600.0, 4820.0, 1000.0],
+            [0.85, 0.38, 0.36, 5200.0],
             0.0,
             [[1200.0, 900.0, 0.97, 0.0], [0.0; 4], [0.0; 4]],
             [0.0, 0.0],
@@ -2112,25 +2118,55 @@ fn cloud_showcase_offscreen() {
             [[900.0, 800.0, 0.95, 0.0], [0.0; 4], [0.0; 4]],
             [0.0, 0.0],
         ),
-        // Isolated convective tower seen from clear air, so the
-        // silhouette, anvil and virga are framed, not the core.
+        // Isolated convective cell 16 km ahead in clear air. The
+        // world offset puts a cell axis on the view centreline:
+        // silhouette, anvil, rain core and virga framed whole,
+        // not a broken field around the camera.
         (
             "cb-silhouette",
-            [0.0, 1500.0, 0.0],
-            [200.0, 1950.0, 1000.0],
-            [0.78, 0.42, 0.46, 1500.0],
+            [0.0, 3000.0, 0.0],
+            [0.0, 3070.0, 1000.0],
+            [-0.85, 0.45, 0.27, 3000.0],
             0.0,
-            [[1000.0, 4600.0, 0.18, 1.0], [0.0; 4], [0.0; 4]],
-            [6000.0, 0.0],
+            [[900.0, 6800.0, 0.35, 1.0], [0.0; 4], [0.0; 4]],
+            [8195.0, 143.0],
+        ),
+        // The cell sits in a system: congestus around it and
+        // high debris above, not alone in empty sky.
+        (
+            "cb-ground",
+            [0.0, 150.0, 0.0],
+            [0.0, 430.0, 1000.0],
+            [-0.85, 0.45, 0.27, 150.0],
+            0.0,
+            [
+                [900.0, 6800.0, 0.35, 1.0],
+                [1600.0, 2600.0, 0.34, 0.0],
+                [7200.0, 700.0, 0.18, 0.0],
+            ],
+            [8195.0, 143.0],
+        ),
+        (
+            "cb-airliner",
+            [0.0, 10200.0, 0.0],
+            [0.0, 9850.0, 1000.0],
+            [-0.70, 0.42, -0.58, 10200.0],
+            0.0,
+            [
+                [900.0, 9800.0, 0.35, 1.0],
+                [1200.0, 4200.0, 0.50, 0.0],
+                [8600.0, 1100.0, 0.15, 0.0],
+            ],
+            [8195.0, 143.0],
         ),
         (
             "cb-lightning",
-            [0.0, 1500.0, 0.0],
-            [200.0, 1950.0, 1000.0],
-            [0.30, -0.06, 0.95, 1500.0],
+            [0.0, 3000.0, 0.0],
+            [0.0, 3070.0, 1000.0],
+            [0.30, -0.06, 0.95, 3000.0],
             0.4,
-            [[1000.0, 4600.0, 0.30, 1.0], [0.0; 4], [0.0; 4]],
-            [6000.0, 0.0],
+            [[900.0, 6800.0, 0.35, 1.0], [0.0; 4], [0.0; 4]],
+            [8195.0, 143.0],
         ),
         (
             "altocumulus",
@@ -2193,10 +2229,22 @@ fn cloud_showcase_offscreen() {
         uniform.photo[0] = target_exposure(sun[1], coverage, 60_000.0, false);
         // Several frames so temporal accumulation settles like
         // flight, not like the first frame after a teleport.
-        let mut image = offscreen.render_temporal(&uniform);
-        for _ in 0..7 {
-            uniform.world[2] += 0.016;
+        let mut image = Vec::new();
+        for frame in 1..=frames.max(1) {
+            if frame > 1 {
+                uniform.world[2] += 0.016;
+            }
             image = offscreen.render_temporal(&uniform);
+            if frames > 8 && matches!(frame, 1 | 4 | 16 | 64) {
+                image::save_buffer(
+                    dir.join(format!("{name}-f{frame}.png")),
+                    &image,
+                    1280,
+                    640,
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
         }
         let mean = luminance(&image);
         let blacks = image
