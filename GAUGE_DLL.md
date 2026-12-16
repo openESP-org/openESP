@@ -13,7 +13,10 @@ before calling module init. PANELS is not a PE import; the gauge
 calls through that table for named variables, calculator code,
 key events and the element/mouse list routines. Each gauge header
 carries a callback that receives panel service ids: install,
-initialize, update (about 18 Hz in FSX), draw, kill.
+initialize, update (18 Hz), draw, kill. One module instance is
+shared per DLL file across every panel reference, as in FSX/P3D,
+so subgauges share globals. PRE_UPDATE runs at 18 Hz, draw runs
+per frame.
 
 ## Loading
 
@@ -49,26 +52,68 @@ opt-in per run and a crashing gauge can crash the sim.
   and StretchBlt, rectangles, ellipses, lines, pixels, text with
   a system font, DIB blits, bitmap resources from the module.
   `GetDC` returns the gauge canvas while a callback runs.
+- Element chains. The host walks the header element list and
+  draws static images, needles (nonlinearity table, pivot
+  rotation), strings (callback buffer or formatted source),
+  icons (frame strip), sliders, moving images and sprites into
+  the canvas, from module bitmap resources. Element callbacks
+  run unlocked between update and draw and their return value
+  is the value drawn with. Gauges may also drive this through
+  the PANELS element_list routines; if a gauge never calls
+  element_list_plot, the host plots the chain after PRE_DRAW.
+  Layouts follow the documented SDK field order with gauges.h
+  4-byte packing. The IMAGE_HIDDEN bit value is unverified, so
+  elements always draw rather than risk hiding luminous gauges.
+- Mouse rects. Clicks from the cockpit are forwarded to DLL
+  gauges first, with MOUSE_* flags, a filled MOUSECALLBACK
+  (relative point, rect pointer, screen point), and event
+  rects queue their key event. The MOUSERECT field order is
+  not in public SDK docs; the walker uses the layout the
+  synthetic fixture implies (64-byte entries, type, box, flags,
+  event id, callback) and a real gauge with a different layout
+  simply will not hit. Confirming this against a real P3D
+  gauge binary is the top remaining mouse item.
+- Token variables. `initialize_var` / `lookup_var` resolve the
+  common flight, engine, autopilot and gear/flap token ids
+  (counted from MODULE_VAR_NONE in SDK declaration order) to
+  simvars, with unit scales where token units differ (flap and
+  gear positions 0..16383, vertical speed, Mach). Unknown ids
+  log once and keep the gauge-set value.
+  `get_aircraft_var_enum` / `get_units_enum` register names and
+  `aircraft_varget` reads them back by enum and index.
+- Timers. `SetTimer` callbacks fire from the gauge update loop.
+- DirectSound binds to a silent COM stub: create, buffer, play
+  and volume calls succeed, no audio plays. Sockets fail
+  cleanly: WSAStartup succeeds, socket calls return errors.
 
 ## What does not
 
-- Element chains. Gauges that draw through ELEMENT_STATIC_IMAGE
-  and friends (most classic gauges) get callbacks and variables
-  but draw nothing; the element layouts are the next step.
-- Mouse rects are reported, not walked, so DLL gauge clicks do
-  not land yet.
-- Token variables by gauges.h id (`initialize_var` without a
-  name) and `aircraft_varget` by enum are not mapped; named
-  variables and calculator code cover the common paths.
-- 32-bit gauges (FSX, Prepar3D v3) need a 32-bit helper process.
-- On non-Windows, SEH/C++ exceptions, DirectSound, sockets,
-  registry and timers trap by name. Sound and network gauges
-  need those host services or the Windows loader path.
+- 32-bit gauges (FSX, Prepar3D v3) are not executed. The helper
+  design is a separate 32-bit process per module speaking
+  length-prefixed frames (load, update, draw, canvas, mouse,
+  key events, named variables, calculator). The wire codec is
+  implemented and round-trip tested in
+  `crates/esp-assets/src/dll_gauge/helper.rs`. The blocker is
+  the helper binary: it needs an i686 Windows target and a
+  PE32 loader with stdcall PANELS marshaling, neither of which
+  exists in this workspace yet.
+- On non-Windows, SEH/C++ exceptions and registry access trap
+  by name. DirectSound is silent and sockets do not connect;
+  sound and network gauges need the Windows loader path for
+  the real services.
+- Token coverage is the common set, not all 1032 ids, and fuel
+  level/quantity units are not mapped until verified.
+- Duplicate panel instances of one subgauge share its canvas,
+  because canvas identity is keyed by gauge name.
 - printf formatting in the CRT shim is minimal (%d %u %x %f %g
   %s %c), and CreateDIBSection pixels are RGBA where a gauge may
   write BGRA.
 
-Verified by a hand-assembled synthetic gauge in the esp-assets
+Verified by hand-assembled synthetic gauges in the esp-assets
 tests: load, init, update counting through named variables,
 airspeed read through calculator code, key event queue, missing
-import trap, GDI rectangle and text pixels, unload.
+import trap, GDI rectangle and text pixels, element chain with
+static background, needle moving with airspeed, string callback
+text, icon frame, mouse rect callback queuing its key event,
+PRE_UPDATE 18 Hz gating, helper frame round trips, unload.
+Real third-party modules are parse-only in tests.

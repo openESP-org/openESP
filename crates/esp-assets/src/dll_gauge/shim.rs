@@ -14,11 +14,13 @@ pub fn lookup(dll: &str, name: Option<&str>, ordinal: Option<u16>) -> Option<usi
         .to_ascii_lowercase()
         .trim_end_matches(".dll")
         .to_string();
+    if dll == "dsound" && ordinal == Some(1) {
+        return Some(direct_sound_create as *const () as usize);
+    }
     let name = name?;
     if let Some(address) = gdi::lookup(&dll, name) {
         return Some(address);
     }
-    let _ = ordinal;
     let address = match (dll.as_str(), name) {
         // KERNEL32 core
         ("kernel32", "GetModuleHandleA") => get_module_handle_a as *const () as usize,
@@ -254,6 +256,23 @@ pub fn lookup(dll: &str, name: Option<&str>, ordinal: Option<u16>) -> Option<usi
         (_, "__C_specific_handler") => zero as *const () as usize,
         (_, "__GSHandlerCheck") => noop0 as *const () as usize,
         (_, "__security_check_cookie") => noop1 as *const () as usize,
+        // DirectSound: silent COM stub, gauges keep running
+        // without audio instead of failing to load.
+        ("dsound", "DirectSoundCreate") => direct_sound_create as *const () as usize,
+        ("dsound", "DirectSoundCreate8") => direct_sound_create as *const () as usize,
+        ("dsound", "DirectSoundEnumerateA") => zero2 as *const () as usize,
+        ("dsound", "DirectSoundEnumerateW") => zero2 as *const () as usize,
+        // Sockets: startup succeeds, everything else errors so
+        // network gauges degrade instead of trapping per call.
+        ("ws2_32", "WSAStartup") => wsa_startup as *const () as usize,
+        ("ws2_32", "WSACleanup") => zero as *const () as usize,
+        ("ws2_32", "WSAGetLastError") => socket_error as *const () as usize,
+        ("ws2_32", _) => socket_fail as *const () as usize,
+        ("wsock32", "WSAStartup") => wsa_startup as *const () as usize,
+        ("wsock32", _) => socket_fail as *const () as usize,
+        // Timers fire from the gauge update loop.
+        ("user32", "SetTimer") => set_timer as *const () as usize,
+        ("user32", "KillTimer") => kill_timer as *const () as usize,
         _ => return None,
     };
     Some(address)
@@ -1287,4 +1306,81 @@ extern "win64" fn wcscpy_s(dest: *mut u16, size: usize, source: *const u16) -> i
         *dest.add(wide.len()) = 0;
     }
     0
+}
+
+/// Silent DirectSound object: vtable entries all return
+/// DS_OK (0), CreateSoundBuffer hands back another stub so
+/// play/stop/volume calls succeed without audio.
+fn com_object() -> usize {
+    static VTABLE: std::sync::OnceLock<[usize; 64]> = std::sync::OnceLock::new();
+    static OBJECT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let vtable = VTABLE.get_or_init(|| {
+        let mut table = [com_ok as *const () as usize; 64];
+        table[3] = com_create_buffer as *const () as usize;
+        table
+    });
+    *OBJECT.get_or_init(|| vtable.as_ptr() as usize) as *const usize as usize
+}
+
+extern "win64" fn com_ok(_this: usize, _a: usize, _b: usize, _c: usize) -> usize {
+    0
+}
+
+extern "win64" fn com_create_buffer(
+    _this: usize,
+    _desc: usize,
+    buffer: *mut usize,
+    _outer: usize,
+) -> usize {
+    if !buffer.is_null() {
+        unsafe { *buffer = com_object() };
+    }
+    0
+}
+
+extern "win64" fn direct_sound_create(_device: usize, object: *mut usize, _outer: usize) -> usize {
+    note_once(
+        "directsound",
+        "DirectSound is silent in openESP, gauge audio will not play".into(),
+    );
+    if !object.is_null() {
+        unsafe { *object = com_object() };
+    }
+    0
+}
+
+extern "win64" fn wsa_startup(_version: usize, data: *mut u8) -> usize {
+    note_once(
+        "sockets",
+        "gauge sockets are not available, network features will fail".into(),
+    );
+    if !data.is_null() {
+        unsafe { std::ptr::write_bytes(data, 0, 400) };
+    }
+    0
+}
+
+extern "win64" fn socket_fail() -> usize {
+    usize::MAX
+}
+
+extern "win64" fn socket_error() -> usize {
+    10093
+}
+
+extern "win64" fn set_timer(_window: usize, id: usize, interval_ms: u32, callback: usize) -> usize {
+    with_state(|state| {
+        let id = if id == 0 { state.timers.len() + 1 } else { id };
+        state.timers.retain(|timer| timer.0 != id);
+        state
+            .timers
+            .push((id, interval_ms.max(10), callback, std::time::Instant::now()));
+        id
+    })
+    .unwrap_or(0)
+}
+
+extern "win64" fn kill_timer(_window: usize, id: usize) -> usize {
+    with_state(|state| state.timers.retain(|timer| timer.0 != id));
+    1
 }

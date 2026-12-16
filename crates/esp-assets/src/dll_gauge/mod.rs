@@ -27,6 +27,7 @@
 
 mod element;
 mod gdi;
+pub mod helper;
 mod host;
 mod loader;
 mod shim;
@@ -152,6 +153,7 @@ pub(crate) struct ModuleState {
     pub current_gauge_header: usize,
     pub aircraft_vars: Vec<String>,
     pub mouse_rects: Vec<(usize, usize)>,
+    pub timers: Vec<(usize, u32, usize, std::time::Instant)>,
     pub units: Vec<String>,
     pub exports: HashMap<String, usize>,
     pub bitmaps: Vec<(Option<u32>, Option<String>, Vec<u8>)>,
@@ -195,6 +197,7 @@ impl ModuleState {
             current_gauge_header: 0,
             aircraft_vars: Vec::new(),
             mouse_rects: Vec::new(),
+            timers: Vec::new(),
             units: Vec::new(),
             exports: HashMap::new(),
             bitmaps: Vec::new(),
@@ -443,6 +446,7 @@ impl LoadedModule {
         else {
             return false;
         };
+        self.fire_timers(host);
         if update_due {
             self.call_service(index, service::PRE_UPDATE, host);
             self.call_service(index, service::POST_UPDATE, host);
@@ -468,6 +472,30 @@ impl LoadedModule {
         }
         self.call_service(index, service::POST_DRAW, host);
         true
+    }
+
+    fn fire_timers(&mut self, host: &mut dyn Host) {
+        let due: Vec<(usize, usize)> = {
+            let mut state = self.state.lock().unwrap();
+            let now = std::time::Instant::now();
+            let mut due = Vec::new();
+            for timer in &mut state.timers {
+                if now.duration_since(timer.3).as_millis() >= u128::from(timer.1) {
+                    timer.3 = now;
+                    if timer.2 != 0 {
+                        due.push((timer.0, timer.2));
+                    }
+                }
+            }
+            due
+        };
+        for (id, callback) in due {
+            enter(&self.state, Some(&mut *host), None, || unsafe {
+                let callback: unsafe extern "win64" fn(usize, u32, usize, u32) =
+                    std::mem::transmute(callback);
+                callback(0, 0x0113, id, 0);
+            });
+        }
     }
 
     /// Element source callbacks return the value to draw with.
