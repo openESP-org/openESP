@@ -492,7 +492,7 @@ pub fn synthetic_element_gauge() -> Vec<u8> {
     put(&mut rdata, root + 16, 2); // RT_BITMAP
     put(&mut rdata, root + 20, 0x8000_0000 | 24);
     put16(&mut rdata, root + 24 + 14, 3);
-    for index in 0..3 {
+    for (index, bitmap) in bitmap_rvas.iter().enumerate() {
         let entry = root + 24 + 16 + index * 8;
         put(&mut rdata, entry, 100 + index as u32);
         put(
@@ -505,8 +505,8 @@ pub fn synthetic_element_gauge() -> Vec<u8> {
         put(&mut rdata, lang + 16, 0);
         put(&mut rdata, lang + 20, 136 + index as u32 * 16);
         let data_entry = root + 136 + index * 16;
-        put(&mut rdata, data_entry, bitmap_rvas[index].0);
-        put(&mut rdata, data_entry + 4, bitmap_rvas[index].1);
+        put(&mut rdata, data_entry, bitmap.0);
+        put(&mut rdata, data_entry + 4, bitmap.1);
     }
     let resource_size = RDATA + rdata.len() as u32 - resource_dir;
 
