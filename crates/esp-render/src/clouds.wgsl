@@ -93,14 +93,21 @@ fn cloud_cell(position: vec3<f32>, local: f32, coverage: f32) -> vec3<f32> {
     // Height profile of the footprint: wide flat base, narrower
     // tower, then the anvil shelf spreading downwind (+x) near
     // the top. This is the coverage curve of the type.
-    var radius = mix(3900.0, 3250.0, smoothstep(0.0, 0.55, local));
-    let anvil = smoothstep(0.70, 0.90, local);
-    radius = mix(radius, 4700.0, anvil) * size;
-    let axis = centre + vec2(1500.0 * anvil * size, 0.0);
-    let dist = length(position.xz - axis);
+    var radius = mix(3800.0, 3000.0, smoothstep(0.0, 0.55, local));
+    let anvil = smoothstep(0.74, 0.92, local);
+    radius = mix(radius, 5800.0, anvil) * size;
+    let axis = centre + vec2(2600.0 * anvil * size, 0.0);
+    let rel = position.xz - axis;
+    let ang = atan2(rel.y, rel.x);
+    let lobe = cloud_noise(vec3(
+        cos(ang) * 1.6 + 3.7, local * 4.5, sin(ang) * 1.6 - 1.9));
+    radius *= mix(0.80 + 0.42 * lobe, 1.0, anvil * 0.6);
+    var scaled = rel;
+    scaled.x /= mix(1.0, 1.45, anvil);
+    let dist = length(scaled);
     // Soft rim: the gate falls over the outer third of the
     // footprint so noise erosion, not the mask, draws the edge.
-    let gate = 1.0 - smoothstep(0.62, 1.18, dist / radius);
+    let gate = 1.0 - smoothstep(mix(0.78, 0.45, anvil), mix(1.08, 1.15, anvil), dist / radius);
     return vec3(gate, dist, radius);
 }
 
@@ -132,7 +139,7 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
     // A thicker layer is taller, not proportionally more opaque,
     // but a convective core is genuinely denser than fair weather.
     var density_scale = mix(clamp(sqrt(700.0 / layer.y), 0.55, 1.05), 0.30, cirrus);
-    density_scale = mix(density_scale, 1.55, convective);
+    density_scale = mix(density_scale, 2.30, convective);
     density_scale = mix(density_scale, 1.10, deck);
     // Convective cells gate everything below, including the far
     // mean field, so a distant storm stays one tower on the
@@ -162,8 +169,9 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
         // Rain core under the cell axis, virga fringe around it:
         // densest at the centre, streaked and translucent outside.
         let core = 1.0 - smoothstep(0.25, 0.85, cell.y / max(cell.z, 1.0));
+        let below_m = -local * layer.y;
         let shaft = smoothstep(0.42, 0.72, streak)
-            * smoothstep(-0.20, -0.04, local) * (1.0 - smoothstep(-0.03, 0.0, local) * 0.4);
+            * (1.0 - smoothstep(250.0, 1500.0, below_m));
         return mix(shaft * (0.38 + 0.95 * core) * cell.x, mean, mean_weight);
     }
     // Shape space. Cumulus cells are roughly as wide as the layer
@@ -173,7 +181,7 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
     // deck rolls elongated along x, altocumulus cells smaller and
     // flatter, convective towers narrower than they are tall.
     var scale = vec3(0.00088, 0.00165, 0.00088);
-    scale = mix(scale, vec3(0.00108, 0.00088, 0.00108), convective);
+    scale = mix(scale, vec3(0.00082, 0.00072, 0.00082), convective);
     scale = mix(scale, vec3(0.00072, 0.0026, 0.00110), deck);
     scale = mix(scale, vec3(0.00165, 0.0042, 0.00165), alto);
     scale = mix(scale, vec3(0.00014, 0.0028, 0.00105), cirrus);
@@ -205,9 +213,9 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
     let w_worley = 1.0 - smoothstep(750.0, 2800.0, filter_m);
     if w_worley > 0.001 {
         let cells = cloud_worley(p * 1.35 + vec3(8.1, 2.6, 5.4));
-        shape_noise = mix(shape_noise, cloud_remap(shape_noise, cells * 0.42, 1.0), w_worley);
+        shape_noise = mix(shape_noise, cloud_remap(shape_noise, cells * mix(0.42, 0.58, convective), 1.0), w_worley);
         let lobes = cloud_worley(p * 2.85 + vec3(4.4, 8.9, 1.2));
-        shape_noise = mix(shape_noise, cloud_remap(shape_noise, lobes * 0.20, 1.0), w_worley * w3);
+        shape_noise = mix(shape_noise, cloud_remap(shape_noise, lobes * mix(0.20, 0.32, convective), 1.0), w_worley * w3);
     }
     // Coverage sets the threshold; the anvil of a convective cell
     // spreads near the top, so its threshold drops with height.
@@ -241,6 +249,7 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
     // the hard tower wall below it.
     threshold += convective * (1.0 - cell.x) * 0.55;
     threshold -= convective * cell.x * 0.24;
+    threshold += convective * 0.08 * (1.0 - 0.4 * local);
     threshold -= deck * 0.16;
     // Edge hardness per type: cumulus edges turn over in a few
     // percent of a billow width in photos, cirrus over half.
@@ -256,7 +265,7 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
         // Cellular seams in the deck: closed cells stay solid,
         // the saddles between them thin toward the sky.
         let cell = cloud_worley(vec3(p.x * 0.55, 3.3, p.z * 0.55));
-        shape *= mix(1.0, 0.42 + 0.78 * smoothstep(0.03, 0.55, cell), deck);
+        shape *= mix(1.0, 0.30 + 0.88 * smoothstep(0.03, 0.55, cell), deck);
     }
     if deck > 0.001 {
         // A deck never fully opens; holes are thin, not clear.
@@ -292,14 +301,14 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
         }
     }
     var top = 1.0 - smoothstep(top_height - 0.22, top_height, local);
-    top = mix(top, 1.0 - smoothstep(0.45, 0.95, local - (shape_noise - 0.5) * 0.95), deck);
+    top = mix(top, 1.0 - smoothstep(0.40, 0.95, local - (shape_noise - 0.5) * 1.30), deck);
     top = mix(top, 1.0 - smoothstep(0.30, 0.85, local - (shape_noise - 0.5) * 0.70), alto);
     // Overshooting dome above the anvil near the cell axis, and
     // mammatus lobes sagging from the anvil underside: both are
     // height-curve features of the convective type, not noise.
-    let dome = convective * 0.10 * exp(-pow(cell.y / 1600.0, 2.0));
+    let dome = convective * 0.14 * exp(-pow(cell.y / 2200.0, 2.0));
     top = mix(top, 1.0 - smoothstep(0.86, 1.0,
-        local - dome - (shape_noise - 0.5) * 0.10), convective);
+        local - dome - (shape_noise - 0.5) * 0.18), convective);
     top = mix(top, 1.0 - smoothstep(0.25, 0.80, local - (shape_noise - 0.5) * 0.55), cirrus);
     if base * top <= 0.001 && convective < 0.5 { return mean * mean_weight; }
     // Detail erosion: high-frequency cellular noise eats the edges
@@ -321,9 +330,10 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
     // Erosion depth: detail carves only within a shell of the
     // surface. Deep erosion on convective edges, shallow on the
     // deck, so cores stay solid and silhouettes stay readable.
-    let depth = mix(0.55, 0.78, convective) * mix(1.0, 0.55, deck);
+    let depth = mix(0.55, 0.62, convective) * mix(1.0, 0.55, deck);
     let shell = 1.0 - smoothstep(depth, 1.0, shape);
     let erosion = detail * shell * (0.42 * edge + 0.13 * shape)
+        * mix(1.0, 0.35 + 0.75 * smoothstep(0.68, 0.95, local), convective)
         * (0.65 + 0.75 * smoothstep(0.45, 0.95, local))
         * mix(1.0, 1.7, cirrus) * mix(1.0, 0.45, mammatus);
     let eroded = clamp(shape - erosion, 0.0, 1.0);
@@ -338,24 +348,32 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
         // Anvil shelf: a continuous fibrous sheet at the top,
         // mammatus lobes sagging from its underside. Without the
         // shelf floor the anvil breaks into disconnected wisps.
-        let shelf = smoothstep(0.76, 0.86, local)
-            * (1.0 - smoothstep(0.94, 1.0, local));
+        let shelf = smoothstep(0.80, 0.88, local)
+            * (1.0 - smoothstep(0.95, 1.0, local));
+        // Anvil ice streams downwind in fibres, it is not a disc:
+        // streak noise stretched along x breaks the shelf rim.
+        let fibre = cloud_noise(vec3(
+            position.x * 0.00050 + 6.1,
+            position.y * 0.0012,
+            position.z * 0.0012 - 3.4,
+        ));
         let lobe = 1.0 - smoothstep(0.05, 0.60, pouch);
         let underside = smoothstep(0.68, 0.78, local)
             * (1.0 - smoothstep(0.80, 0.88, local));
         // Solid core floor: noise shapes the rim, the body of
         // the tower never opens holes to the sky.
-        let core = smoothstep(0.30, 0.70, cell.x)
+        let core = smoothstep(0.25, 0.65, cell.x)
             * (1.0 - smoothstep(0.72, 0.88, local));
-        density = max(density, 0.30 * core * base * (0.55 + 0.75 * shape_noise));
-        density = max(density, cell.x * (0.65 * shelf
+        density = max(density, 0.55 * core * base * (0.45 + 0.75 * shape_noise));
+        density = max(density, cell.x * (0.45 * shelf
+                * (0.12 + 0.88 * smoothstep(0.25, 0.75, fibre))
             + 0.15 * underside * lobe) * base
-            * (0.50 + 0.80 * shape_noise));
+            * (0.35 + 0.95 * shape_noise));
     }
     // Density curve over height: a convective core gets denser
     // aloft, the anvil shelf itself is thinner than the tower.
     let gradient = mix(1.0,
-        (0.72 + 0.55 * smoothstep(0.0, 0.65, local))
+        (0.95 + 0.40 * smoothstep(0.0, 0.65, local))
             * (1.0 - 0.38 * smoothstep(0.82, 0.98, local)),
         convective);
     return mix(density * density_scale * gradient, mean, mean_weight);
@@ -401,11 +419,11 @@ fn cloud_light_depth(position: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, inde
     let to_top = (layer.x + layer.y - position.y) / dir.y;
     let reach = clamp(to_top, 100.0, 2200.0);
     var depth = 0.0;
-    var travelled = reach * 0.05 * cloud_hash(floor(position / 700.0));
+    var travelled = reach * 0.05 * cloud_hash(floor(position / 900.0));
     for (var j = 0; j < 7; j += 1) {
         let step = reach * (0.07 + 0.055 * f32(j));
         let p = position + dir * (travelled + step * 0.5);
-        depth += cloud_density(p, layer, max(step * 0.75, 160.0)) * step * CLOUD_EXTINCTION;
+        depth += cloud_density(p, layer, max(step * 0.8, 200.0)) * step * CLOUD_EXTINCTION;
         travelled += step;
         if depth > 5.0 { return depth; }
     }
@@ -433,10 +451,10 @@ fn cloud_light_depth(position: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, inde
 fn cloud_sun_scatter(mu: f32, depth: f32) -> f32 {
     let back = cloud_phase(mu, -0.28);
     var total = 0.0;
-    total += 1.35 * exp(-depth) * mix(back, cloud_phase(mu, 0.84), 0.74);
+    total += 1.58 * exp(-depth) * mix(back, cloud_phase(mu, 0.84), 0.74);
     total += 0.22 * exp(-depth * 0.55) * mix(back, cloud_phase(mu, 0.38), 0.52);
     total += 0.08 * exp(-depth * 0.22) * mix(back, cloud_phase(mu, 0.05), 0.38);
-    return total / 1.52;
+    return total / 1.58;
 }
 
 struct CloudSample {
@@ -463,13 +481,13 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
         end = min(max(a, b), max_distance);
     }
     // Clouds past this range are horizon haze, not volume worth marching.
-    end = min(end, start + 32000.0);
+    end = min(end, start + 42000.0);
     if end <= start { return CloudSample(vec4(0.0), max_distance); }
     let span = end - start;
     // Adaptive count, geometric spacing: fine steps near the camera
     // where wisps stream past, coarse steps far away where the
     // density filter has averaged the detail out.
-    let steps = clamp(i32(span / 62.0), 24, 64);
+    let steps = clamp(i32(span / 48.0), 24, 80);
     let daylight = smoothstep(-0.105, 0.087, sun.y);
     let night = 1.0 - smoothstep(-0.14, -0.02, sun.y);
     let mu = dot(ray, sun);
@@ -504,7 +522,7 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
     // crunchy dither into every edge instead.
     let frame = floor(camera.world.z * 60.0);
     let jitter = cloud_hash(ray * 91.7 + vec3(layer.x * 0.01, 3.1, frame * 0.37));
-    let jitter_amp = 0.55 - smoothstep(6000.0, 20000.0, span) * 0.25;
+    let jitter_amp = 0.85 - smoothstep(6000.0, 20000.0, span) * 0.30;
     var transmittance = 1.0;
     var colour = vec3(0.0);
     var weighted_distance = 0.0;
@@ -518,7 +536,7 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
         let phase = fract(cycle);
         flash = gate * (exp(-phase * 26.0) + 0.65 * exp(-abs(phase - 0.05) * 44.0));
     }
-    for (var i = 0; i < 64; i += 1) {
+    for (var i = 0; i < 80; i += 1) {
         if i >= steps { break; }
         let t0 = f32(i) / f32(steps);
         let t1 = f32(i + 1) / f32(steps);
@@ -535,12 +553,12 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
         // erosion octaves finer than a texel at this range only
         // alias into speckle, whatever the step size is.
         let footprint = distance * 0.0026 * max(camera.temporal.w, 1.0);
-        let density = cloud_density(position, layer, max(step, footprint));
+        let density = cloud_density(position, layer, max(step * 0.65, footprint));
         if density <= 0.001 { continue; }
         // Only the nearest metres fade, so wisps stream past the
         // cockpit and the core whites out instead of a hard wall
         // at arm's length or a hollow tunnel through the middle.
-        let fade = smoothstep(0.0, 22.0, distance) * exp(-distance / 24000.0);
+        let fade = smoothstep(0.0, 22.0, distance) * exp(-distance / 65000.0);
         let alpha = 1.0 - exp(-density * step * CLOUD_EXTINCTION * fade);
         // Ambient by height: sky from above, ground bounce and city
         // glow from below, darker at the base than the top.
@@ -555,7 +573,7 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
             // cellular top relief the density field already has.
             let cell = cloud_noise(position * vec3(0.00085, 0.0, 0.00125)
                 + vec3(6.2, 0.0, 3.8));
-            light *= 0.78 + 0.48 * cell;
+            light *= 0.68 + 0.66 * cell;
         }
         if flash > 0.003 {
             light += vec3(0.72, 0.80, 1.0) * flash * 2.1
@@ -564,7 +582,7 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
         if transmittance * alpha > 0.008 && (daylight > 0.001 || moonlight > 0.01) {
             let light_dir = select(normalize(camera.moon.xyz), sun, daylight > 0.001);
             let depth = cloud_light_depth(position, light_dir, layer, index)
-                * mix(1.4, 3.6, layer.w);
+                * mix(1.4, 2.6, layer.w);
             // Powder: thin edges facing the light darken, so rims
             // stay bright against a darker core.
             let powder = mix(1.0, 1.0 - exp(-density * 2.4), smoothstep(0.05, 0.85, mu));
@@ -575,7 +593,18 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
                 let tint = mix(sun_colour,
                     sun_colour * vec3(1.25, 0.72, 0.62),
                     sunset * pow(local, 2.0));
-                light += tint * cloud_sun_scatter(mu, depth) * powder;
+                let type_boost = (1.0 + 0.55 * layer.w * smoothstep(0.50, 0.90, local))
+                    * mix(1.0, 0.18 + 0.82 * smoothstep(0.10, 0.75, local), layer.w)
+                    * (1.0 + 0.38 * smoothstep(0.82, 0.96, layer.z)
+                        * (1.0 - layer.w) * smoothstep(0.40, 0.85, local));
+                var turret = 1.0;
+                if layer.w > 0.5 {
+                    let ahead = cloud_density(
+                        position + sun * 380.0, layer, 300.0);
+                    turret = exp(-ahead * 0.55);
+                }
+                light += tint * cloud_sun_scatter(mu, depth) * powder
+                    * type_boost * turret;
                 // Silver lining: a narrow bright rim only near
                 // the sun, wider and warmer at sunset.
                 light += tint * pow(max(mu, 0.0), mix(28.0, 10.0, sunset))
@@ -590,7 +619,11 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
                     * cloud_sun_scatter(moon_mu, depth) * powder;
             }
         }
-        if height < layer.x { light *= 0.42; }
+        if height < layer.x { light *= 0.30; }
+        // Distance haze lifts shadow valleys toward horizon blue
+        // instead of letting the ground show through the cloud.
+        let haze = (1.0 - exp(-distance / 42000.0)) * daylight;
+        light = mix(light, vec3(0.24, 0.33, 0.45), haze * 0.35);
         colour += transmittance * alpha * light;
         weighted_distance += transmittance * alpha * distance;
         transmittance *= 1.0 - alpha;

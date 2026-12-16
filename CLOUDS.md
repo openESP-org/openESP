@@ -141,3 +141,38 @@ Still missing: authored weather map and painter tiles, a
 real time-sliced light volume (shadow and ambient still
 integrate per fragment), froxel fog, coverage-gated
 particles and droplets in cloud.
+
+Fourth pass (muse-clouds5), after the CB at airliner altitude
+render was rejected as a mess. It was: camera above a 7.7 km
+top looking down on a shadow-side flank, alpha distance fade
+letting the ground show through the tower, no lower deck for
+scale, a circular disc anvil on the horizon, white mottling
+where erosion holes let the bright interior through, tops
+dimmer than reference (p95 167 against 179-212) and grain far
+below reference (0.45 against 3.2-4.4), so over-soft as well
+as dim.
+
+Changes, own WGSL: aerial perspective is now colour haze
+toward horizon blue instead of transparency; the cell profile
+is a narrower lobed tower (radius modulated by angle and
+height noise) under a wider anvil elongated downwind with a
+fibrous shelf; convective density is higher with a
+shape-modulated core floor and erosion concentrated at the
+anvil rim so the flank stays solid; turret valleys self-shadow
+from density sampled sunward; per-type brightness lifts ice
+anvil and deck tops while the convective base darkens; virga
+depth is in metres below base, not layer fraction; deck top
+relief and seam contrast are deeper and the march reaches
+42 km so relief runs to the horizon. The showcase scenes now
+frame the airliner view at flight level beside a full-depth
+cell over broken cumulus, and the deck view pitched so the
+horizon is in frame.
+
+Measured, 1280x640 half resolution: CB airliner p95 167 to
+179, grain 0.45 to 1.71, no clipping; deck above p95 146 to
+188 with relief to the horizon; cumulus morning unchanged
+(mean 135.7 to 136.2, p95 181 both). Still short of the
+reference images: tower turrets read smoother than
+cauliflower, the anvil top is a smooth shelf from above, the
+base is brighter than storm photos, and fine sparkle remains
+on the flank at half resolution.
