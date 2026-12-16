@@ -37,6 +37,7 @@ pub struct PanelImage {
     dll_modules: Vec<crate::dll_gauge::LoadedModule>,
     dll_slots: Vec<DllSlot>,
     dll_key_events: Vec<(u32, u32)>,
+    dll_update_elapsed: f64,
     gauges: Vec<Canvas>,
     conditions: Vec<Condition>,
     updates: Vec<Update>,
@@ -520,6 +521,7 @@ impl PanelImage {
     pub fn update_scripts(&mut self, dt: f64, host: &mut impl Host) -> Result<()> {
         anyhow::ensure!(dt.is_finite() && dt >= 0.0, "invalid gauge timestep");
         self.motion_elapsed += dt;
+        self.dll_update_elapsed += dt;
         for update in &mut self.updates {
             let elapsed = update
                 .interval
@@ -589,10 +591,15 @@ impl PanelImage {
     }
 
     pub fn update(&mut self, host: &mut impl Host) -> bool {
+        // FSX drives gauge PRE_UPDATE at 18 Hz, draw per frame.
+        let update_due = self.dll_update_elapsed >= 1.0 / 18.0;
+        if update_due {
+            self.dll_update_elapsed %= 1.0 / 18.0;
+        }
         let mut dll_changed = false;
         for slot in &self.dll_slots {
             let module = &mut self.dll_modules[slot.module];
-            module.update_gauge(&slot.gauge, host);
+            module.update_gauge_due(&slot.gauge, host, update_due);
             self.dll_key_events.extend(module.take_key_events());
             if let Some(canvas) = module.canvas(&slot.gauge) {
                 let drawn = canvas;
@@ -1299,12 +1306,24 @@ pub fn load_panel_with(
             }
         }
         if let Some((module, gauge_name)) = executing {
+            // One module instance per DLL file, shared across
+            // every gauge reference, as in FSX/P3D. Duplicate
+            // loads from the parallel pass are dropped here.
+            let module_index = match dll_modules
+                .iter()
+                .position(|loaded: &crate::dll_gauge::LoadedModule| loaded.path() == module.path())
+            {
+                Some(index) => index,
+                None => {
+                    dll_modules.push(module);
+                    dll_modules.len() - 1
+                }
+            };
             dll_slots.push(DllSlot {
-                module: dll_modules.len(),
+                module: module_index,
                 gauge: gauge_name,
                 canvas: gauges.len(),
             });
-            dll_modules.push(module);
         }
         gauges.push(canvas);
     }
@@ -1317,6 +1336,7 @@ pub fn load_panel_with(
         dll_modules,
         dll_slots,
         dll_key_events: Vec::new(),
+        dll_update_elapsed: 1.0,
         gauges,
         conditions,
         updates,
@@ -2761,6 +2781,7 @@ mod tests {
             dll_modules: Vec::new(),
             dll_slots: Vec::new(),
             dll_key_events: Vec::new(),
+            dll_update_elapsed: 1.0,
             gauges: vec![],
             conditions: vec![],
             updates: vec![],
@@ -2853,7 +2874,7 @@ mod tests {
             }],
             dll_modules: Vec::new(),
             dll_slots: Vec::new(),
-            dll_key_events: Vec::new(),
+            dll_key_events: Vec::new(), dll_update_elapsed: 1.0,
             gauges: vec![], conditions: vec![], background: Rgba([0; 4]),
             updates: vec![], motion_elapsed: 0.0,
         };
@@ -2926,6 +2947,7 @@ mod tests {
             dll_modules: Vec::new(),
             dll_slots: Vec::new(),
             dll_key_events: Vec::new(),
+            dll_update_elapsed: 1.0,
             gauges: vec![],
             conditions: vec![],
             updates: vec![],
@@ -2980,6 +3002,7 @@ mod tests {
             dll_modules: Vec::new(),
             dll_slots: Vec::new(),
             dll_key_events: Vec::new(),
+            dll_update_elapsed: 1.0,
             gauges: vec![],
             conditions: vec![],
             updates: vec![],
@@ -3151,6 +3174,7 @@ mod tests {
             dll_modules: Vec::new(),
             dll_slots: Vec::new(),
             dll_key_events: Vec::new(),
+            dll_update_elapsed: 1.0,
             gauges: vec![],
             conditions: vec![],
             background: Rgba([0; 4]),

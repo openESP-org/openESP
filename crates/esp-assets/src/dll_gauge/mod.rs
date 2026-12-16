@@ -25,6 +25,7 @@
 //! run in a 64-bit process; they need a 32-bit helper, which does
 //! not exist yet, and are reported as such.
 
+mod element;
 mod gdi;
 mod host;
 mod loader;
@@ -144,6 +145,14 @@ unsafe impl Send for HostPtr {}
 pub(crate) struct ModuleState {
     pub path: PathBuf,
     pub image_base: usize,
+    pub image_size: usize,
+    pub element_bitmaps: HashMap<i32, RgbaImage>,
+    pub element_buffers: Vec<Box<[u8]>>,
+    pub elements_drawn: bool,
+    pub current_gauge_header: usize,
+    pub aircraft_vars: Vec<String>,
+    pub mouse_rects: Vec<(usize, usize)>,
+    pub units: Vec<String>,
     pub exports: HashMap<String, usize>,
     pub bitmaps: Vec<(Option<u32>, Option<String>, Vec<u8>)>,
     pub named_vars: Vec<(String, f64)>,
@@ -179,6 +188,14 @@ impl ModuleState {
         Self {
             path,
             image_base: 0,
+            image_size: 0,
+            element_bitmaps: HashMap::new(),
+            element_buffers: Vec::new(),
+            elements_drawn: false,
+            current_gauge_header: 0,
+            aircraft_vars: Vec::new(),
+            mouse_rects: Vec::new(),
+            units: Vec::new(),
             exports: HashMap::new(),
             bitmaps: Vec::new(),
             named_vars: Vec::new(),
@@ -258,6 +275,7 @@ fn enter<R>(
 struct GaugeEntry {
     name: String,
     header: usize,
+    elements: usize,
     callback: usize,
     mouse_rect: usize,
     canvas: Arc<Mutex<RgbaImage>>,
@@ -309,6 +327,11 @@ impl LoadedModule {
         }
         let image = loader::load(&state, &pe, bytes)
             .with_context(|| format!("loading gauge module {}", path.display()))?;
+        {
+            let mut state = state.lock().unwrap();
+            state.image_base = image.base();
+            state.image_size = image.size();
+        }
         // Hand PANELS to the module through its ImportTable before
         // any gauge code beyond the entry point runs.
         host::publish_panels(&state, &image)?;
@@ -336,6 +359,10 @@ impl LoadedModule {
         })
     }
 
+    pub fn path(&self) -> PathBuf {
+        self.state.lock().unwrap().path.clone()
+    }
+
     pub fn gauge_names(&self) -> Vec<String> {
         self.gauges.iter().map(|gauge| gauge.name.clone()).collect()
     }
@@ -361,6 +388,18 @@ impl LoadedModule {
             });
         }
         for index in 0..self.gauges.len() {
+            let (elements, header, canvas) = {
+                let entry = &self.gauges[index];
+                (entry.elements, entry.header, entry.canvas.clone())
+            };
+            if elements != 0 {
+                let mut state = self.state.lock().unwrap();
+                state.current_canvas = Some(canvas);
+                state.current_gauge_header = header;
+                element::install_chain(&mut state, elements, header);
+                element::write_previous(&state, elements);
+                state.current_canvas = None;
+            }
             self.call_service(index, service::PRE_INSTALL, host);
             self.call_service(index, service::POST_INSTALL, host);
             self.call_service(index, service::PRE_INITIALIZE, host);
@@ -390,6 +429,12 @@ impl LoadedModule {
     /// PRE_UPDATE then PRE_DRAW for one gauge, as the panel system
     /// drives them at 18 Hz and per frame.
     pub fn update_gauge(&mut self, gauge: &str, host: &mut dyn Host) -> bool {
+        self.update_gauge_due(gauge, host, true)
+    }
+
+    /// PRE_UPDATE runs at the FSX 18 Hz cadence; PRE_DRAW runs
+    /// every panel frame. `update_due` gates the update services.
+    pub fn update_gauge_due(&mut self, gauge: &str, host: &mut dyn Host, update_due: bool) -> bool {
         self.initialize(host);
         let Some(index) = self
             .gauges
@@ -398,11 +443,66 @@ impl LoadedModule {
         else {
             return false;
         };
-        self.call_service(index, service::PRE_UPDATE, host);
-        self.call_service(index, service::POST_UPDATE, host);
+        if update_due {
+            self.call_service(index, service::PRE_UPDATE, host);
+            self.call_service(index, service::POST_UPDATE, host);
+        }
+        self.run_element_callbacks(index, host);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.elements_drawn = false;
+            state.current_gauge_header = self.gauges[index].header;
+        }
         self.call_service(index, service::PRE_DRAW, host);
+        // Classic gauges that never call element_list_plot still
+        // draw: plot the chain once if the callback did not.
+        let elements = self.gauges[index].elements;
+        if elements != 0 {
+            let canvas = self.gauges[index].canvas.clone();
+            let mut state = self.state.lock().unwrap();
+            if !state.elements_drawn {
+                state.current_canvas = Some(canvas);
+                element::draw_chain(&mut state, elements);
+                state.current_canvas = None;
+            }
+        }
         self.call_service(index, service::POST_DRAW, host);
         true
+    }
+
+    /// Element source callbacks return the value to draw with.
+    /// They may call PANELS, so they run unlocked through enter.
+    fn run_element_callbacks(&mut self, index: usize, host: &mut dyn Host) {
+        let elements = self.gauges[index].elements;
+        if elements == 0 {
+            return;
+        }
+        let canvas = self.gauges[index].canvas.clone();
+        let jobs = {
+            let mut state = self.state.lock().unwrap();
+            state.current_canvas = Some(canvas.clone());
+            state.current_gauge_header = self.gauges[index].header;
+            let jobs = element::callback_jobs(&mut state, elements);
+            state.current_canvas = None;
+            jobs
+        };
+        for (callback, element, var_at) in jobs {
+            let value = enter(
+                &self.state,
+                Some(&mut *host),
+                Some(canvas.clone()),
+                || unsafe {
+                    let callback: unsafe extern "win64" fn(usize) -> f64 =
+                        std::mem::transmute(callback);
+                    callback(element)
+                },
+            );
+            if var_at != 0 && value.is_finite() {
+                unsafe {
+                    std::ptr::write_unaligned((var_at + 16) as *mut f64, value);
+                }
+            }
+        }
     }
 
     /// Forward a mouse event over the gauge. MOUSERECT layout is
@@ -411,14 +511,7 @@ impl LoadedModule {
     /// a key event handler style mouse function; element and
     /// mouse rect handling is the next step. Returns false when
     /// nothing handled it.
-    pub fn mouse(
-        &mut self,
-        gauge: &str,
-        _x: i32,
-        _y: i32,
-        _flags: u32,
-        host: &mut dyn Host,
-    ) -> bool {
+    pub fn mouse(&mut self, gauge: &str, x: i32, y: i32, flags: u32, host: &mut dyn Host) -> bool {
         self.initialize(host);
         let Some(index) = self
             .gauges
@@ -430,13 +523,39 @@ impl LoadedModule {
         if self.gauges[index].mouse_rect == 0 {
             return false;
         }
-        // The rect exists but walking it needs the MOUSERECT
-        // layout; report once instead of guessing offsets.
-        let mut state = self.state.lock().unwrap();
-        if state.missing_called.insert("mouse rect walk".into()) {
-            state.note("mouse rect present but not walked yet".into());
+        let rects = self.gauges[index].mouse_rect;
+        let hit = {
+            let mut state = self.state.lock().unwrap();
+            element::mouse_hit(&mut state, rects, x, y, flags)
+        };
+        let Some(hit) = hit else {
+            return false;
+        };
+        if hit.event_id != 0 {
+            self.state
+                .lock()
+                .unwrap()
+                .key_events
+                .push((hit.event_id, 0));
+            return true;
         }
-        false
+        if hit.callback == 0 {
+            return false;
+        }
+        // MOUSECALLBACK: relative_point, user_data, mouse,
+        // screen_point, reserved. Packed offsets 0/8/16/24/32.
+        let mut callback_data = [0u8; 40];
+        callback_data[0..4].copy_from_slice(&x.to_le_bytes());
+        callback_data[4..8].copy_from_slice(&y.to_le_bytes());
+        callback_data[16..24].copy_from_slice(&(hit.rect as u64).to_le_bytes());
+        callback_data[24..28].copy_from_slice(&x.to_le_bytes());
+        callback_data[28..32].copy_from_slice(&y.to_le_bytes());
+        let canvas = self.gauges[index].canvas.clone();
+        enter(&self.state, Some(host), Some(canvas), || unsafe {
+            let callback: unsafe extern "win64" fn(usize, u32) -> i32 =
+                std::mem::transmute(hit.callback);
+            callback(callback_data.as_ptr() as usize, flags) != 0
+        })
     }
 
     pub fn take_key_events(&mut self) -> Vec<(u32, u32)> {
@@ -518,9 +637,16 @@ fn read_linkage(image: &loader::Image, linkage: usize) -> Result<(usize, usize, 
             }
             let name_ptr = read_ptr(header + 4);
             let name = read_c_string(image, name_ptr).unwrap_or_default();
+            let elements_list = read_ptr(header + 12);
+            let elements = if elements_list != 0 && image.contains(elements_list) {
+                read_ptr(elements_list)
+            } else {
+                0
+            };
             gauges.push(GaugeEntry {
                 name,
                 header,
+                elements,
                 callback: read_ptr(header + 132),
                 mouse_rect: read_ptr(header + 124),
                 canvas: Arc::new(Mutex::new(RgbaImage::new(256, 256))),
