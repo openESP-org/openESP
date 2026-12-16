@@ -58,7 +58,7 @@ fn photo_grade(colour_in: vec3<f32>) -> vec3<f32> {
 fn haze_colour(ray: vec3<f32>) -> vec3<f32> {
     let sun = normalize(camera.sun.xyz);
     let daylight = smoothstep(-0.105, 0.087, sun.y);
-    var colour = mix(vec3(0.0025, 0.0035, 0.0060), vec3(0.50, 0.58, 0.66), daylight);
+    var colour = mix(vec3(0.0025, 0.0035, 0.0060), vec3(0.44, 0.54, 0.66), daylight);
     let night = 1.0 - smoothstep(-0.14, -0.02, sun.y);
     colour += vec3(0.030, 0.017, 0.007) * night * exp(-max(ray.y, 0.0) * 7.0);
     let mu = dot(ray, sun);
@@ -67,7 +67,7 @@ fn haze_colour(ray: vec3<f32>) -> vec3<f32> {
     let g = 0.65;
     let phase = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * mu, 0.02), 1.5);
     let air_mass = 1.0 / max(sun.y + 0.08, 0.08);
-    let sun_tint = exp(-vec3(0.0512, 0.1128, 0.2696) * air_mass);
+    let sun_tint = exp(-vec3(0.016, 0.042, 0.105) * air_mass);
     colour += sun_tint * phase * 0.16 * daylight
         * (0.35 + 0.65 * exp(-max(sun.y, 0.0) * 5.0));
     if camera.moon.w > 0.01 {

@@ -217,3 +217,47 @@ as grey columns, the anvil top is still flattish, congestus
 from above is beige patches rather than domed tops with blue
 valleys, a beige haze band sits on the horizon, and the
 neighbouring decaying cell fragments at its top.
+
+Sixth pass (muse-clouds7), after the fifth-pass CB was
+rejected as still weird: glittery white tower, beige congestus
+pancakes slicing across it, beige horizon band, rain as grey
+barcode columns, neighbouring cell dissolving into confetti,
+flat dark sea. No lone effects: everything in the frame now
+takes its light from one system.
+
+The biggest cause was not shading at all. The lightning flash
+fired at t=0 in every dry convective scene, scaled by density,
+so the tower was lit white from inside with sparkle wherever
+density varied, whatever the sun was doing. Flash is now gated
+on rain and bounded. The rest, own WGSL: one sun colour and one
+sky colour shared by cloud, rain shaft, sea glint, veiling
+glare and haze, direct sun near white at working elevations;
+the multi-scatter octaves are fed by blue sky so shadowed
+flanks and valleys go blue-grey while tops stay white, and
+valley shading pulls toward sky colour instead of just darker.
+Detail octaves fade to their mean once the march step outgrows
+their physical scale, which was the glitter; turret walls are
+sharp so the visible surface is solid cloud, not a bright thin
+shell; the light-march offset is smooth noise, not 900 m hash
+blocks. Layers composite back to front by mean cloud distance,
+so congestus behind the tower no longer draws over it in
+strips. Congestus keeps turret width in thick layers instead
+of scaling into pancakes, with domed tops and blue valleys.
+Rain is one dark slate curtain under the core, streaks only
+modulating a smooth radial profile, lit by the same sky as the
+base it hangs from. The horizon gets a multiple-scattering
+fill toward sky blue, the sea lifts and takes a sun glint, and
+cloud shadows soften.
+
+Measured, 1280x640 half resolution, six render loops: CB
+airliner flank luminance 168 to 117 with blue minus red 0 to
++29, base 131 to 105, anvil top 178 to 159; ground base 142
+to 90, sea 55 to 107; deck top blue minus red -17 to +4, the
+beige is gone; cumulus morning mean 135.3 to 148.6, p95 183
+to 208, brighter than before. Target photos sit near top 210,
+flank 120, base 95, so the flank and base now land and the
+top is still dim. Still short: congestus tops read as white
+pancakes from above, the horizon band is blue now but still a
+straight strip, flank sparkle is reduced not gone, the anvil
+top edge is flat, the sea is flat away from the glint, and the
+neighbouring cell still frays at its top edge.
