@@ -1,4 +1,4 @@
-use super::{Config, ValueError};
+use super::{Config, ValueError, camera::parse_number, fields};
 use std::collections::HashSet;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -50,10 +50,11 @@ pub struct Engines<'a> {
 
 impl<'a> Engines<'a> {
     pub fn from_config(config: &'a Config) -> Result<Self, ValueError> {
-        let count = config
-            .value("sound_engine", "number_of_engines")?
+        let count = merged_value(config, "sound_engine", "number_of_engines")
             .map(|value| {
                 value
+                    .trim()
+                    .trim_end_matches(',')
                     .parse()
                     .map_err(|_| invalid("sound_engine", "number_of_engines", value))
             })
@@ -72,7 +73,7 @@ impl<'a> Engines<'a> {
                 ("rotor", EngineEvent::Rotor),
             ] {
                 let key = format!("eng{engine}_{suffix}");
-                if let Some(first) = config.value("sound_engine", &key)? {
+                if let Some(first) = merged_value(config, "sound_engine", &key) {
                     lists.push(EngineList {
                         engine,
                         event,
@@ -110,21 +111,19 @@ pub struct Parameters {
 impl Parameters {
     pub fn from_config(config: &Config, section: &str) -> Result<Self, ValueError> {
         let number = |key| -> Result<Option<f64>, ValueError> {
-            config
-                .value(section, key)?
-                .map(|value| {
-                    value
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|value| value.is_finite())
-                        .ok_or_else(|| invalid(section, key, value))
-                })
+            merged_value(config, section, key)
+                .map(|value| parse_number(section, key, value))
                 .transpose()
         };
         let integer = |key| -> Result<Option<u32>, ValueError> {
-            config
-                .value(section, key)?
-                .map(|value| value.parse().map_err(|_| invalid(section, key, value)))
+            merged_value(config, section, key)
+                .map(|value| {
+                    value
+                        .trim()
+                        .trim_end_matches(',')
+                        .parse()
+                        .map_err(|_| invalid(section, key, value))
+                })
                 .transpose()
         };
         Ok(Self {
@@ -158,16 +157,30 @@ fn invalid(section: &str, key: &str, value: &str) -> ValueError {
     }
 }
 
+/// Sound files repeat sections and keys (the A320 set lists
+/// [FUEL_PUMP] twice). FSX merges them with the last value winning
+/// per key, so sound lookups take the last match instead of
+/// reporting a duplicate like the rest of the cfg parser.
+fn merged_value<'a>(config: &'a Config, section: &str, key: &str) -> Option<&'a str> {
+    config
+        .sections
+        .iter()
+        .filter(|(name, _)| name.is_some_and(|name| name.eq_ignore_ascii_case(section)))
+        .flat_map(|(_, properties)| properties.iter())
+        .filter_map(|(name, value)| name.eq_ignore_ascii_case(key).then_some(value))
+        .next_back()
+}
+
 fn envelope(
     config: &Config,
     section: &str,
     key: &str,
     maximum: usize,
 ) -> Result<Option<Vec<[f64; 2]>>, ValueError> {
-    let Some(value) = config.value(section, key)? else {
+    let Some(value) = merged_value(config, section, key) else {
         return Ok(None);
     };
-    let mut fields = value.split(',');
+    let mut fields = fields(value).into_iter();
     let mut points = Vec::new();
     while let Some(input) = fields.next() {
         let output = fields.next().ok_or_else(|| invalid(section, key, value))?;
@@ -184,6 +197,9 @@ fn envelope(
         }
         points.push([parse(input)?, parse(output)?]);
     }
+    if points.is_empty() {
+        return Err(invalid(section, key, value));
+    }
     Ok(Some(points))
 }
 
@@ -199,23 +215,25 @@ impl<'a> Sounds<'a> {
                 continue;
             }
             if !seen.insert(section.to_ascii_lowercase()) {
-                return Err(ValueError::Duplicate {
-                    section: section.into(),
-                    key: "section".into(),
-                });
+                continue;
             }
-            let filenames = config
-                .value(section, "filename")?
-                .map(|value| value.split(',').map(str::trim).collect())
+            let filenames = merged_value(config, section, "filename")
+                .map(|value| {
+                    let mut names: Vec<&str> = value.split(',').map(str::trim).collect();
+                    while names.len() > 1 && names.last().is_some_and(|name| name.is_empty()) {
+                        names.pop();
+                    }
+                    names
+                })
                 .unwrap_or_default();
             sounds.push(Sound {
                 section,
                 filenames,
-                link: config.value(section, "link")?,
+                link: merged_value(config, section, "link"),
             });
         }
         Ok(Self {
-            alias: config.value("fltsim", "alias")?,
+            alias: merged_value(config, "fltsim", "alias"),
             sounds,
         })
     }
@@ -278,17 +296,51 @@ mod tests {
     }
 
     #[test]
-    fn rejects_ambiguous_sections_keys_and_broken_chains() {
-        for text in [
-            "[sound]\nfilename=a\nFILENAME=b",
-            "[sound]\nlink=a\nLINK=b",
-            "[sound]\nfilename=a\n[SOUND]\nlink=b",
-        ] {
-            assert!(matches!(
-                Sounds::from_config(&Config::parse(text).unwrap()),
-                Err(ValueError::Duplicate { .. })
-            ));
+    fn duplicate_sections_and_keys_merge_last_wins() {
+        // The A320 sound set lists [FUEL_PUMP] twice with different
+        // maximum_volume; engine lists must still resolve.
+        let config = Config::parse(
+            "[sound_engine]\nENG1_COMBUSTION=COMBUSTION.1.00\nENG1_STARTER=starterA\nENG1_SHUTDOWN=shutdownA\nENG1_JET_WHINE=JET_WHINE.1.00\n[COMBUSTION.1.00]\nfilename=A_CMB_0\nlink=combustion.1.01\n[combustion.1.01]\nfilename=A_CMB_1\n[starterA]\nfilename=T_START\n[shutdownA]\nfilename=T_COMB_SHUT\n[JET_WHINE.1.00]\nfilename=A_WHN_0\n[FUEL_PUMP]\nfilename=fuel_pump\nflags=0\nviewpoint=1\nmaximum_volume=9100\n[FUEL_PUMP]\nfilename=fuel_pump\nflags=0\nviewpoint=1\nmaximum_volume=9400\n",
+        )
+        .unwrap();
+        let sounds = Sounds::from_config(&config).unwrap();
+        assert_eq!(
+            sounds
+                .sounds
+                .iter()
+                .filter(|sound| sound.section.eq_ignore_ascii_case("fuel_pump"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            sounds.chain("FUEL_PUMP").unwrap()[0].filenames,
+            ["fuel_pump"]
+        );
+        assert_eq!(
+            Parameters::from_config(&config, "fuel_pump")
+                .unwrap()
+                .maximum_volume,
+            Some(9400.0)
+        );
+        let engines = Engines::from_config(&config).unwrap();
+        assert_eq!(engines.lists.len(), 4);
+        for list in &engines.lists {
+            assert!(!sounds.chain(list.first).unwrap().is_empty());
         }
+        assert_eq!(sounds.chain("COMBUSTION.1.00").unwrap().len(), 2);
+        // Duplicate keys in one section and a merged link also take
+        // the last value.
+        let config = Config::parse(
+            "[sound]\nfilename=a\nFILENAME=b,\n[SOUND]\nlink=next\n[next]\nfilename=c",
+        )
+        .unwrap();
+        let sounds = Sounds::from_config(&config).unwrap();
+        assert_eq!(sounds.chain("sound").unwrap()[0].filenames, ["b"]);
+        assert_eq!(sounds.chain("sound").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn rejects_broken_chains() {
         let config = Config::parse("[a]\nlink=b\n[b]\nlink=A\n[c]\nlink=missing").unwrap();
         let sounds = Sounds::from_config(&config).unwrap();
         assert!(matches!(sounds.chain("a"), Err(Error::Cycle(_))));
@@ -332,7 +384,6 @@ mod tests {
             "rparams=0,1,2,3,4,5",
             "vparams=0,NaN",
             "vparams=0,inf",
-            "rparams=0,1,",
             "flags=-1",
             "minimum_rate=NaN",
             "viewpoint=1.5",
@@ -353,11 +404,10 @@ mod tests {
                 Config::parse(&format!("[a]\nvparams={}", vec!["0,1"; count].join(","))).unwrap();
             assert_eq!(Parameters::from_config(&config, "a").is_ok(), count == 8);
         }
-        let config = Config::parse("[a]\nmaximum_rate=1\nMAXIMUM_RATE=2").unwrap();
-        assert!(matches!(
-            Parameters::from_config(&config, "a"),
-            Err(ValueError::Duplicate { .. })
-        ));
+        let config = Config::parse("[a]\nmaximum_rate=1\nMAXIMUM_RATE=2\nrparams=0,1,").unwrap();
+        let parameters = Parameters::from_config(&config, "a").unwrap();
+        assert_eq!(parameters.maximum_rate, Some(2.0));
+        assert_eq!(parameters.pitch_envelope, Some(vec![[0.0, 1.0]]));
     }
 
     #[test]
@@ -408,15 +458,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_ambiguous_engine_lists_and_invalid_counts() {
-        for text in [
-            "number_of_engines=-1",
-            "number_of_engines=4294967296",
-            "number_of_engines=2\nNUMBER_OF_ENGINES=3",
-            "eng1_prop=a\nENG1_PROP=b",
-        ] {
+    fn rejects_invalid_engine_counts() {
+        for text in ["number_of_engines=-1", "number_of_engines=4294967296"] {
             let config = Config::parse(&format!("[sound_engine]\n{text}")).unwrap();
             assert!(Engines::from_config(&config).is_err());
         }
+        let config = Config::parse(
+            "[sound_engine]\nnumber_of_engines=2\nNUMBER_OF_ENGINES=3\neng1_prop=a\nENG1_PROP=b",
+        )
+        .unwrap();
+        let engines = Engines::from_config(&config).unwrap();
+        assert_eq!(engines.count, Some(3));
+        assert_eq!(engines.lists[0].first, "b");
     }
 }

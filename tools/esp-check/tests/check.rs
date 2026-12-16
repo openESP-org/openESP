@@ -260,6 +260,30 @@ fn malformed_bgl_is_reported_and_other_files_still_checked() {
 }
 
 #[test]
+fn unsupported_bgl_header_warns_and_exits_zero() {
+    let temp = tempfile::tempdir().unwrap();
+    let addon = temp.path().join("addon");
+    // FS9 ground BGL header, as in LOWK-APRON_GROUND.bgl.
+    let mut legacy = vec![0x01, 0x00, 0xe0, 0x1b];
+    legacy.resize(256, 0);
+    write(&addon.join("Scenery/LOWK-APRON_GROUND.bgl"), legacy);
+    write(&addon.join("Scenery/airport.bgl"), good_bgl());
+    let (code, text) = run(&[&addon]);
+    assert_eq!(code, 0, "{text}");
+    for expected in [
+        "skipping",
+        "LOWK-APRON_GROUND.bgl: unsupported BGL header",
+        "airports: 1",
+        "BGL file with unsupported header (skipped)",
+        "0 failure(s)",
+        "result: ok",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    assert!(!text.contains("error:"), "{text}");
+}
+
+#[test]
 fn usage_errors_and_missing_paths() {
     let output = Command::new(env!("CARGO_BIN_EXE_esp-check"))
         .output()

@@ -12,6 +12,10 @@ struct Camera {
     rain: vec4<f32>,
     ground: vec4<f32>,
     spotlights: array<mat4x4<f32>, 8>,
+    photo: vec4<f32>,
+    photo2: vec4<f32>,
+    interact: vec4<f32>,
+    interact2: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 // Reduced-resolution cloud colour (premultiplied) and mean cloud
@@ -110,7 +114,7 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         let star_hash = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
         let star = smoothstep(0.9975, 0.9995, star_hash)
             * smoothstep(0.45, 0.05, length(fract(ray * 220.0) - 0.5));
-        radiance += vec3(star * 0.55) * night * smoothstep(-0.05, 0.25, ray.y);
+        radiance += vec3(star * 0.55) * night * smoothstep(0.02, 0.35, ray.y);
         if camera.moon.w > 0.001 {
             // Terminator phase: local disc coordinates with x
             // toward the sun's projection, so the lit limb faces
@@ -143,7 +147,9 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
                 * night;
         }
     }
-    var colour = vec3(1.0) - exp(-radiance);
+    // Radiance stays linear for the photographic grade; the old
+    // exponential curve clipped the sky around the sun flat.
+    var colour = radiance * 0.5;
     if ground_distance > 0.0 {
         // Earth surface under the haze, where no terrain geometry
         // covers the ray: dark sea/land average, fading into the
@@ -151,22 +157,37 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         // line instead of a hard edge.
         let daylight = smoothstep(-0.105, 0.087, sun.y);
         let earth_colour = mix(
-            vec3(0.008, 0.012, 0.022),
-            vec3(0.075, 0.13, 0.17),
+            vec3(0.0015, 0.0022, 0.0040),
+            vec3(0.040, 0.075, 0.060),
             daylight,
         );
         colour = mix(colour, earth_colour, exp(-ground_distance / 90000.0) * 0.85);
+    }
+    // Light pollution: a warm gradient hugging the horizon at
+    // night, brightest where the air is thickest. This is the
+    // only thing that should lift a night horizon off black.
+    let pollution = 1.0 - smoothstep(-0.14, -0.02, sun.y);
+    if pollution > 0.001 {
+        let horizon = exp(-max(ray.y, 0.0) * 9.0) * smoothstep(-0.03, 0.01, ray.y);
+        colour += vec3(0.020, 0.013, 0.007) * horizon * pollution;
     }
     return colour;
 }
 
 fn finish(color_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>, screen: vec2<f32>) -> vec4<f32> {
     var color = color_in;
+    // Veiling glare: looking near the sun lifts the whole frame
+    // toward warm white and eats contrast, the squint a captain
+    // makes on a westbound evening arrival. Restrained, and only
+    // in the forward lobe.
+    let mu = max(dot(ray, sun), 0.0);
+    let daylight = smoothstep(-0.105, 0.087, sun.y);
+    color += vec3(1.0, 0.82, 0.62) * pow(mu, 10.0) * daylight * 0.10;
     if camera.lighting.y > 0.0 {
-        let haze = (1.0 - exp(-5000.0 / max(camera.lighting.y, 1.0))) * exp(-max(ray.y, 0.0) * 6.0);
+        let haze = (1.0 - exp(-5000.0 / max(camera.lighting.y, 1.0))) * exp(-max(ray.y, 0.0) * 6.0) * 0.55;
         color = mix(color, haze_colour(ray), haze);
     }
-    return vec4(precipitation(color, screen), 1.0);
+    return vec4(photo_grade(precipitation(color, screen)), 1.0);
 }
 
 // Full-resolution path: march inline, as before the reduced pass existed.
@@ -262,8 +283,8 @@ fn stored_clouds(uv: vec2<f32>) -> StoredCloud {
                 // or dark texel cannot persist at full strength.
                 let clamped = clamp(
                     history.colour,
-                    result - vec4(0.50, 0.50, 0.50, 0.45),
-                    result + vec4(0.50, 0.50, 0.50, 0.45),
+                    result - vec4(0.18, 0.18, 0.18, 0.16),
+                    result + vec4(0.18, 0.18, 0.18, 0.16),
                 );
                 result = mix(result, clamped, camera.temporal.z * agreement);
             }

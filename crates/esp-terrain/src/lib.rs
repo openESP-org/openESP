@@ -41,7 +41,15 @@ pub fn photos(directory: &Path, latitude: f64, longitude: f64) -> Result<Vec<Pho
     let mut result = Vec::new();
     for path in paths {
         let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        let bgl = Bgl::parse(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+        let bgl = match Bgl::parse(&bytes) {
+            Ok(bgl) => bgl,
+            // Legacy FS9 ground BGLs share scenery folders with photo
+            // tiles; skip them instead of aborting the load.
+            Err(esp_formats::bgl::Error::Header) => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("parsing {}", path.display()));
+            }
+        };
         if !bgl
             .sections
             .iter()
@@ -113,6 +121,18 @@ fn rgba(data: &[u8], mask: Option<&[u8]>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photos_skip_legacy_ground_bgl() {
+        let dir = std::env::temp_dir().join(format!("esp-photos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut legacy = vec![0u8; 64];
+        legacy[..4].copy_from_slice(&[1, 0, 0xe0, 0x1b]);
+        std::fs::write(dir.join("ground.bgl"), legacy).unwrap();
+        let tiles = photos(&dir, 46.65, 14.32).unwrap();
+        assert!(tiles.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn converts_1555_colors_and_blend_mask() {

@@ -48,8 +48,8 @@ pub fn convert(value: &Value, from: Option<&str>, to: Option<&str>) -> Option<Va
         return result.is_finite().then_some(Value::Number(result));
     }
     let unit = |name| match name {
-        "bool" | "boolean" | "number" | "enum" | "part" | "position" | "percent over 100"
-        | "mach" => Some((0, 1.0)),
+        "bool" | "boolean" | "number" | "enum" | "part" | "position" | "flags" | "bco16"
+        | "percent over 100" | "mach" => Some((0, 1.0)),
         "percent" | "keyframe" => Some((0, 0.01)),
         "position 128" => Some((0, 1.0 / 127.0)),
         "degrees" | "degree" => Some((1, std::f64::consts::PI / 180.0)),
@@ -61,9 +61,13 @@ pub fn convert(value: &Value, from: Option<&str>, to: Option<&str>) -> Option<Va
         "feet per minute" => Some((2, 0.3048 / 60.0)),
         "meters" | "meter" => Some((3, 1.0)),
         "feet" | "foot" => Some((3, 0.3048)),
-        "nautical miles" | "nautical mile" | "nautical miles long" => Some((3, 1852.0)),
+        "nautical miles" | "nautical mile" | "nautical miles long" | "nmiles" | "nmile" => {
+            Some((3, 1852.0))
+        }
         "pascals" | "pascal" => Some((4, 1.0)),
-        "millibars" | "millibar" | "hectopascals" | "hectopascal" | "hpa" => Some((4, 100.0)),
+        "millibars" | "millibar" | "mbar" | "hectopascals" | "hectopascal" | "hpa" => {
+            Some((4, 100.0))
+        }
         "inhg" => Some((4, 3386.389)),
         "psi" | "pounds per square inch" => Some((4, 6894.757293168)),
         "psf" | "pounds per square foot" => Some((4, 47.88025898033584)),

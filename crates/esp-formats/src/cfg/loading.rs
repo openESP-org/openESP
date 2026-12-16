@@ -1,4 +1,4 @@
-use super::{Config, ValueError, camera::parse_number, indexed_name};
+use super::{Config, ValueError, camera::parse_number, fields, indexed_name};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Station {
@@ -85,14 +85,13 @@ fn numbers<const N: usize>(
     value: &str,
     description: bool,
 ) -> Result<[f64; N], ValueError> {
-    let mut fields = value.split(',');
-    let mut result = [0.0; N];
-    for number in &mut result {
-        let field = fields.next().ok_or_else(|| invalid(section, key, value))?;
-        *number = parse_number(section, key, field)?;
-    }
-    if !description && fields.next().is_some() {
+    let fields = fields(value);
+    if fields.len() < N || (!description && fields.len() != N) {
         return Err(invalid(section, key, value));
+    }
+    let mut result = [0.0; N];
+    for (number, field) in result.iter_mut().zip(&fields) {
+        *number = parse_number(section, key, field)?;
     }
     Ok(result)
 }
@@ -120,6 +119,22 @@ mod tests {
         assert_eq!(tanks[0].capacity_gallons, 26.5);
         assert_eq!(tanks[0].unusable_gallons, 1.0);
         assert_eq!(tanks[1].name, "RightMain");
+    }
+
+    #[test]
+    fn reads_airbus_style_tanks_with_nonzero_total() {
+        // Project Airbus A320 [fuel] section shape: centre, main and
+        // aux tanks, jet fuel. This used to report 0 gallons in the
+        // sim because the CLI fuel default was 0 percent, not because
+        // these keys failed to parse.
+        let config = Config::parse(
+            "[fuel]\nCenter1=4.15,0,-4,2179.6,5\nCenter2=12,0,-4,790,2\nLeftMain=3.31,-19.6,1.4,1829.6,3.45\nLeftAux=-4.8,-36.4,2.2,232.5,2\nRightMain=3.31,19.6,1.4,1829.6,3.45\nRightAux=-4.8,36.4,2.2,232.5,2\nfuel_type=2\nnumber_of_tank_selectors=2",
+        )
+        .unwrap();
+        let tanks = tanks(&config).unwrap();
+        assert_eq!(tanks.len(), 6);
+        let usable: f64 = tanks.iter().map(|tank| tank.capacity_gallons).sum();
+        assert!((usable - 7093.8).abs() < 1e-9, "{usable}");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use super::{Config, ValueError, indexed_name};
+use super::{Config, ValueError, fields, indexed_name};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WindowKind {
@@ -126,13 +126,13 @@ fn number(section: &str, key: &str, value: &str) -> Result<f64, ValueError> {
 }
 
 fn parse_size(section: &str, key: &str, value: &str) -> Result<Size, ValueError> {
-    let mut fields = value.split(',');
-    let width = number(section, key, fields.next().unwrap_or_default())?;
+    let fields = fields(value);
+    let width = number(section, key, fields.first().copied().unwrap_or_default())?;
     let height = fields
-        .next()
+        .get(1)
         .map(|field| number(section, key, field))
         .transpose()?;
-    if fields.next().is_some()
+    if fields.len() > 2
         || width <= 0.0
         || height.is_some_and(|height| height < 0.0 || (height == 0.0 && key != "pixel_size"))
     {

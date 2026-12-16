@@ -1,4 +1,4 @@
-use super::{Config, ValueError, camera::parse_number, indexed_name};
+use super::{Config, ValueError, camera::parse_number, fields, indexed_name};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContactPoint {
@@ -55,8 +55,8 @@ fn integer(key: &str, value: f64) -> Result<u32, ValueError> {
 impl ContactPoint {
     pub fn parse(index: u32, source: &str) -> Result<Self, ValueError> {
         let key = format!("point.{index}");
-        let fields = source
-            .split(',')
+        let fields = fields(source)
+            .into_iter()
             .map(|s| parse_number("contact_points", &key, s))
             .collect::<Result<Vec<_>, _>>()?;
         if !(14..=16).contains(&fields.len()) {

@@ -357,6 +357,16 @@ fn check_bgl(report: &mut Report, path: &Path) -> (BTreeSet<uuid::Uuid>, BTreeSe
     };
     let bgl = match Bgl::parse(&bytes) {
         Ok(bgl) => bgl,
+        // One legacy file (FS9 ground BGL and friends) must not fail
+        // the whole package: skip it with a warning, as the app does.
+        Err(esp_formats::bgl::Error::Header) => {
+            report.record(Feature::BglUnsupportedHeader);
+            report.warning(
+                "    ",
+                &format!("skipping {}: unsupported BGL header", path.display()),
+            );
+            return (defined, placed_guids);
+        }
         Err(error) => {
             report.failure("    ", &format!("{}: {error}", path.display()));
             return (defined, placed_guids);
@@ -386,6 +396,7 @@ fn check_bgl(report: &mut Report, path: &Path) -> (BTreeSet<uuid::Uuid>, BTreeSe
     for kind in &section_kinds {
         report.record(match *kind {
             3 => Feature::BglAirport,
+            0x25 => Feature::BglPlacedObjects,
             0x2b => Feature::BglLibrary,
             0x2e => Feature::BglExclusion,
             0x65 | 0x67..=0x6a | 0x6c | 0x6e..=0x6f | 0x78..=0x83 | 0x8c..=0x98 => {

@@ -401,6 +401,8 @@ impl Trees {
                     "\n",
                     include_str!("vegetation.wgsl"),
                     "\n",
+                    include_str!("grade.wgsl"),
+                    "\n",
                     include_str!("precipitation.wgsl")
                 )
                 .into(),
@@ -700,6 +702,8 @@ mod tests {
             include_str!("trees.wgsl"),
             "\n",
             include_str!("vegetation.wgsl"),
+            "\n",
+            include_str!("grade.wgsl"),
             "\n",
             include_str!("precipitation.wgsl")
         ))

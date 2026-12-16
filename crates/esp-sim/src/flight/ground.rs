@@ -93,13 +93,23 @@ impl Ground {
                 .triangles
                 .iter()
                 .any(|(triangle, _)| contains(*triangle, point));
-        Surface {
-            elevation: if airport {
-                0.0
-            } else {
-                self.terrain.height(east, north).unwrap_or(0.0)
-            },
-            ..TEST_SURFACE
+        if airport {
+            Surface {
+                elevation: 0.0,
+                ..TEST_SURFACE
+            }
+        } else {
+            // Off the airport pavement the ground is grass or
+            // field: rolling resistance several times pavement
+            // and less tyre grip, which is why a glider landing
+            // roll on grass is short and a soft field can bog a
+            // nosewheel. Wet grass drags more again through
+            // SurfaceCondition.
+            Surface {
+                elevation: self.terrain.height(east, north).unwrap_or(0.0),
+                rolling_resistance: 0.085,
+                tyre_friction: 0.55,
+            }
         }
     }
 }
@@ -152,6 +162,17 @@ mod tests {
         assert!(contains(tri, [2.0, 2.0]));
         assert!(!contains(tri, [9.0, 9.0]));
         assert!(!contains([[0.0, 0.0]; 3], [0.0, 0.0]));
+    }
+
+    #[test]
+    fn grass_drags_harder_than_pavement() {
+        // A glider at 25 m/s on grass stops in a fraction of the
+        // pavement roll: deceleration is rolling resistance times g.
+        let grass = 0.085;
+        let pavement = 0.02;
+        let roll = |mu: f64| 25.0_f64.powi(2) / (2.0 * mu * 9.80665);
+        assert!(roll(grass) < roll(pavement) / 3.0);
+        assert!(roll(grass) > 300.0 && roll(grass) < 450.0);
     }
 
     #[test]

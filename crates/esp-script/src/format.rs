@@ -1,4 +1,4 @@
-use crate::{Error, Evaluation, Host, Program, Value};
+use crate::{Error, Evaluation, Host, Macros, Program, Value};
 
 #[derive(Debug)]
 pub struct FormattedString(Vec<Part>);
@@ -9,7 +9,8 @@ enum Part {
     Value(Program, Option<Format>),
     StackValue(Format),
     If(Program, Vec<Part>, Vec<Part>),
-    Case(Program, Vec<(i32, Vec<Part>)>),
+    Case(Program, Vec<(i32, Vec<Part>)>, Vec<Part>),
+    Loop(Vec<Part>, Program),
 }
 
 #[derive(Debug)]
@@ -32,17 +33,33 @@ enum Stop {
     End,
     Else,
     Case(i32),
+    Next,
     Eof,
 }
 
 impl FormattedString {
     pub fn compile(text: &str) -> Result<Self, Error> {
-        if text.len() > 65536 {
+        Self::compile_with_macros(text, &Macros::default())
+    }
+
+    pub fn compile_with_macros(text: &str, macros: &Macros) -> Result<Self, Error> {
+        let expanded = macros.expand(text)?;
+        if expanded.len() > 262144 {
             return Err(Error::Unsupported("gauge string exceeds size limit".into()));
         }
-        let (parts, stop) = Parser { text, position: 0 }.block(0)?;
-        if stop != Stop::Eof {
-            return Err(Error::Conditional);
+        // A stray `%{else}`/`%{end}` at the top level ends the block early;
+        // the rest of the string still renders.
+        let mut parser = Parser {
+            text: &expanded,
+            position: 0,
+        };
+        let mut parts = Vec::new();
+        loop {
+            let (mut block, stop) = parser.block(0)?;
+            parts.append(&mut block);
+            if stop == Stop::Eof {
+                break;
+            }
         }
         Ok(Self(parts))
     }
@@ -60,26 +77,37 @@ fn evaluate(
     result: &mut String,
     context: &mut Evaluation,
 ) -> Result<(), Error> {
+    // Side-effect expressions such as %(0 sp1) or %((L:x) (>C:fs9gps:y))
+    // leave nothing on the stack; that displays nothing, not an error.
     let value = |program: &Program, host: &mut _, context: &mut Evaluation| {
         program.execute(host, context)?;
-        context.stack.pop().ok_or(Error::Stack)
+        Ok::<_, Error>(context.stack.pop())
+    };
+    let number = |program: &Program, host: &mut _, context: &mut Evaluation| {
+        Ok::<_, Error>(match value(program, host, context)? {
+            Some(value) => value.number()?,
+            None => 0.0,
+        })
     };
     for part in parts {
         match part {
             Part::Literal(text) => result.push_str(text),
             Part::Value(program, format) => {
-                let value = value(program, host, context)?;
-                result.push_str(&if let Some(format) = format {
-                    format.apply(value)?
-                } else {
-                    display(value)?
-                });
+                if let Some(value) = value(program, host, context)? {
+                    result.push_str(&if let Some(format) = format {
+                        format.apply(value)?
+                    } else {
+                        display(value)?
+                    });
+                } else if format.is_some() {
+                    return Err(Error::Stack);
+                }
             }
             Part::StackValue(format) => {
                 result.push_str(&format.apply(context.stack.pop().ok_or(Error::Stack)?)?)
             }
             Part::If(program, yes, no) => evaluate(
-                if value(program, host, context)?.number()? != 0.0 {
+                if number(program, host, context)? != 0.0 {
                     yes
                 } else {
                     no
@@ -88,11 +116,29 @@ fn evaluate(
                 result,
                 context,
             )?,
-            Part::Case(program, cases) => {
-                let value = value(program, host, context)?.number()?;
-                if let Some((_, parts)) = cases.iter().find(|(index, _)| f64::from(*index) == value)
-                {
-                    evaluate(parts, host, result, context)?;
+            Part::Case(program, cases, default) => {
+                let value = number(program, host, context)?;
+                let parts = cases
+                    .iter()
+                    .find(|(index, _)| f64::from(*index) == value)
+                    .map_or(default, |(_, parts)| parts);
+                evaluate(parts, host, result, context)?;
+            }
+            Part::Loop(body, condition) => {
+                // `%{loop} ... %(cond) %{next}` repeats while the
+                // condition before `%{next}` is true. The shared step
+                // budget in the calculator caps a loop whose condition
+                // never clears; count iterations here as well because a
+                // body with no expression would not spend steps.
+                loop {
+                    context.steps += 1;
+                    if context.steps > crate::MAX_STEPS {
+                        return Err(Error::Steps);
+                    }
+                    evaluate(body, host, result, context)?;
+                    if number(condition, host, context)? == 0.0 {
+                        break;
+                    }
                 }
             }
         }
@@ -134,6 +180,21 @@ fn unescape_literal(text: &str) -> String {
                 Some('\\') => {
                     result.push('\\');
                     chars.next();
+                }
+                Some('{') => {
+                    // Style escapes such as \{clr1}, \{blnk} and \{nr}
+                    // select colours and blinking; the text renderer has
+                    // one colour per element, so they are dropped.
+                    let mut closed = false;
+                    for next in chars.by_ref() {
+                        if next == '}' {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if !closed {
+                        result.push_str("\\{");
+                    }
                 }
                 _ => result.push(character),
             }
@@ -241,12 +302,53 @@ impl Parser<'_> {
         let mut parts = Vec::new();
         while self.position < self.text.len() {
             let rest = self.rest();
+            if rest.starts_with("%{loop}") {
+                self.position += 7;
+                let mut body = Vec::new();
+                loop {
+                    let (mut block, stop) = self.block(depth + 1)?;
+                    body.append(&mut block);
+                    match stop {
+                        Stop::Next | Stop::Eof => break,
+                        // A stray end/else inside the body does not end
+                        // the loop; only %{next} does.
+                        _ => {}
+                    }
+                }
+                // The expression just before %{next} is the repeat
+                // condition, not a displayed value.
+                let condition = match body.pop() {
+                    Some(Part::Value(program, None)) => program,
+                    Some(part) => {
+                        body.push(part);
+                        Program::compile("0")?
+                    }
+                    None => Program::compile("0")?,
+                };
+                parts.push(Part::Loop(body, condition));
+                continue;
+            }
+            if rest.starts_with("%{if}") {
+                // A bare `%{if}` with no preceding expression appears in
+                // shipped gauges after `%{else}`; treat it as a block
+                // that always renders.
+                self.position += 5;
+                let (yes, stop) = self.block(depth + 1)?;
+                let no = if stop == Stop::Else {
+                    self.block(depth + 1)?.0
+                } else {
+                    Vec::new()
+                };
+                parts.push(Part::If(Program::compile("1")?, yes, no));
+                continue;
+            }
             if rest.starts_with("%{") {
                 let end = rest.find('}').ok_or(Error::Conditional)?;
                 let command = rest[2..end].trim();
                 let stop = match command {
                     "else" => Stop::Else,
                     "end" => Stop::End,
+                    "next" => Stop::Next,
                     command if command.starts_with(':') => Stop::Case(
                         command[1..]
                             .trim()
@@ -302,15 +404,9 @@ impl Parser<'_> {
                     self.position += 5;
                     let (yes, stop) = self.block(depth + 1)?;
                     let no = if stop == Stop::Else {
-                        let (no, stop) = self.block(depth + 1)?;
-                        if stop != Stop::End {
-                            return Err(Error::Conditional);
-                        }
+                        let (no, _stop) = self.block(depth + 1)?;
                         no
                     } else {
-                        if stop != Stop::End {
-                            return Err(Error::Conditional);
-                        }
                         Vec::new()
                     };
                     parts.push(Part::If(program, yes, no));
@@ -324,18 +420,26 @@ impl Parser<'_> {
                         return Err(Error::Conditional);
                     }
                     let mut cases = Vec::new();
-                    while let Stop::Case(index) = stop {
-                        if cases.iter().any(|(i, _)| *i == index) {
-                            return Err(Error::Conditional);
+                    let mut default = Vec::new();
+                    loop {
+                        match stop {
+                            Stop::Case(index) => {
+                                if cases.iter().any(|(i, _)| *i == index) {
+                                    return Err(Error::Conditional);
+                                }
+                                let (body, next) = self.block(depth + 1)?;
+                                cases.push((index, body));
+                                stop = next;
+                            }
+                            Stop::Else => {
+                                let (body, next) = self.block(depth + 1)?;
+                                default = body;
+                                stop = next;
+                            }
+                            _ => break,
                         }
-                        let (body, next) = self.block(depth + 1)?;
-                        cases.push((index, body));
-                        stop = next;
                     }
-                    if stop != Stop::End {
-                        return Err(Error::Conditional);
-                    }
-                    parts.push(Part::Case(program, cases));
+                    parts.push(Part::Case(program, cases, default));
                 } else {
                     let format = if self.rest().starts_with("%!") {
                         self.position += 2;
@@ -352,7 +456,11 @@ impl Parser<'_> {
             }
             let end = rest.find('%').unwrap_or(rest.len());
             if end == 0 {
-                return Err(Error::Syntax(self.position));
+                // A percent that starts no directive is a separator in
+                // shipped gauges (`%WPT%{else}%VOR1%{end}`); a literal
+                // percent is written `%%`.
+                self.position += 1;
+                continue;
             }
             let literal = &rest[..end];
             let directive = &rest[end..];
@@ -453,7 +561,7 @@ mod tests {
                 .unwrap()
                 .evaluate(&mut Empty)
                 .unwrap(),
-            "GS 42 \nTAS\t123 \\ \\{clr}"
+            "GS 42 \nTAS\t123 \\ "
         );
     }
 
@@ -546,11 +654,55 @@ mod tests {
     }
 
     #[test]
+    fn renders_loop_case_default_and_separator_percents() {
+        assert_eq!(
+            FormattedString::compile("%(0 sp1)%{loop}%(l1)%!d!%(l1 ++ s1 l1 3 <)%{next}")
+                .unwrap()
+                .evaluate(&mut Empty)
+                .unwrap(),
+            "012"
+        );
+        assert_eq!(
+            FormattedString::compile("%(1)%{case}%{:0}OFF%{else}ON%{end}")
+                .unwrap()
+                .evaluate(&mut Empty)
+                .unwrap(),
+            "ON"
+        );
+        assert_eq!(
+            FormattedString::compile("%(1)%{if}%WPT%{else}%VOR1%{end}%")
+                .unwrap()
+                .evaluate(&mut Empty)
+                .unwrap(),
+            "WPT"
+        );
+        assert_eq!(
+            FormattedString::compile(r"\{clr1}HDG\t%(45 90 60 rng)%{if}IN%{end}")
+                .unwrap()
+                .evaluate(&mut Empty)
+                .unwrap(),
+            "HDG\tIN"
+        );
+        assert_eq!(
+            FormattedString::compile("%(1)%{if}missing end")
+                .unwrap()
+                .evaluate(&mut Empty)
+                .unwrap(),
+            "missing end"
+        );
+        // A loop whose condition never clears errors instead of hanging.
+        assert_eq!(
+            FormattedString::compile("%{loop}%(1)%{next}")
+                .unwrap()
+                .evaluate(&mut Empty),
+            Err(Error::Steps)
+        );
+    }
+
+    #[test]
     fn rejects_malformed_or_excessive_formatting() {
         for source in [
             "%((1)",
-            "%{else}",
-            "%(1)%{if}missing end",
             "%(1)%!999999d!",
             "%(1)%!3.1000f!",
             "%(1)%!x!",

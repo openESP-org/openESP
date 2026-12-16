@@ -1,4 +1,4 @@
-use super::{Config, ValueError, camera::parse_number, engine};
+use super::{Config, ValueError, camera::parse_number, engine, fields};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Circuit {
@@ -106,8 +106,8 @@ impl Electrical {
         let counts = config
             .value("electrical", "engine_generator_map")?
             .map(|value| {
-                value
-                    .split(',')
+                fields(value)
+                    .into_iter()
                     .map(|v| {
                         v.trim()
                             .parse::<u32>()
@@ -150,7 +150,7 @@ impl Electrical {
                 minimum_voltage: battery_voltage * 0.7,
             };
             if let Some(value) = config.value("electrical", name)? {
-                let fields = value.split(',').map(str::trim).collect::<Vec<_>>();
+                let fields = fields(value).into_iter().map(str::trim).collect::<Vec<_>>();
                 if !(2..=3).contains(&fields.len()) {
                     return Err(invalid(name, value));
                 }

@@ -12,6 +12,10 @@ struct Camera {
     rain: vec4<f32>,
     ground: vec4<f32>,
     spotlights: array<mat4x4<f32>, 8>,
+    photo: vec4<f32>,
+    photo2: vec4<f32>,
+    interact: vec4<f32>,
+    interact2: vec4<f32>,
 }
 struct Sprite {
     position: vec4<f32>,

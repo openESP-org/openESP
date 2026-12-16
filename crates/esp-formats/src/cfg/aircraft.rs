@@ -1,4 +1,4 @@
-use super::{Config, ValueError, indexed_name};
+use super::{Config, ValueError, fields, indexed_name};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Configuration<'a> {
@@ -46,6 +46,8 @@ pub fn flaps(config: &Config) -> Result<Vec<FlapSet>, ValueError> {
             .map(|value| {
                 value
                     .trim()
+                    .trim_end_matches(',')
+                    .trim()
                     .parse::<u32>()
                     .map_err(|_| flap_error(section, "type", value))
             })
@@ -59,6 +61,8 @@ pub fn flaps(config: &Config) -> Result<Vec<FlapSet>, ValueError> {
             .value(section, "system_type")?
             .map(|value| {
                 value
+                    .trim()
+                    .trim_end_matches(',')
                     .trim()
                     .parse::<u32>()
                     .map_err(|_| flap_error(section, "system_type", value))
@@ -84,10 +88,11 @@ pub fn flaps(config: &Config) -> Result<Vec<FlapSet>, ValueError> {
                 continue;
             };
             config.value(section, key)?;
-            let mut fields = value.split(',');
-            let angle = fields
-                .next()
-                .unwrap()
+            let fields = fields(value);
+            if fields.is_empty() || fields.len() > 2 {
+                return Err(flap_error(section, key, value));
+            }
+            let angle = fields[0]
                 .trim()
                 .parse::<f64>()
                 .map_err(|_| flap_error(section, key, value))?;
@@ -95,7 +100,7 @@ pub fn flaps(config: &Config) -> Result<Vec<FlapSet>, ValueError> {
                 return Err(flap_error(section, key, value));
             }
             let speed_limit = fields
-                .next()
+                .get(1)
                 .map(|field| {
                     field
                         .trim()
@@ -103,9 +108,7 @@ pub fn flaps(config: &Config) -> Result<Vec<FlapSet>, ValueError> {
                         .map_err(|_| flap_error(section, key, value))
                 })
                 .transpose()?;
-            if speed_limit.is_some_and(|speed| !speed.is_finite() || speed < 0.0)
-                || fields.next().is_some()
-            {
+            if speed_limit.is_some_and(|speed| !speed.is_finite() || speed < 0.0) {
                 return Err(flap_error(section, key, value));
             }
             positions.push(FlapPosition {

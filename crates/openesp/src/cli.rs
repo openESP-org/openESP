@@ -63,6 +63,16 @@ pub(crate) struct Arguments {
         help = "Serve SimConnect clients on this Windows named pipe (for example openESP/SimConnect); off by default"
     )]
     pub(crate) simconnect_pipe: Option<String>,
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true, value_parser = parse_exposure, help = "Exposure compensation in stops, on top of eye adaptation")]
+    pub(crate) exposure: f64,
+    #[arg(long, default_value_t = 1.0, value_parser = parse_saturation, help = "Colour saturation trim, 1 is calibrated")]
+    pub(crate) saturation: f64,
+    #[arg(long, default_value_t = 1.0, value_parser = parse_contrast, help = "Contrast trim, 1 is calibrated")]
+    pub(crate) contrast: f64,
+    #[arg(long = "white-balance", default_value_t = 0.0, allow_negative_numbers = true, value_parser = parse_white_balance, help = "White balance trim, -1 cool to 1 warm")]
+    pub(crate) white_balance: f64,
+    #[arg(long, default_value_t = 1.0, value_parser = parse_gamma, help = "Gamma trim for the monitor, 1 is calibrated")]
+    pub(crate) gamma: f64,
     #[arg(long = "cloud-resolution", default_value = "half", value_parser = parse_cloud_resolution, help = "Cloud march resolution: full, half, or quarter")]
     pub(crate) cloud_divisor: u32,
     #[arg(long, value_parser = parse_utc_time, help = "Set starting UTC time as HH:MM or HH:MM:SS")]
@@ -211,9 +221,9 @@ pub(crate) struct Arguments {
     pub(crate) sea_level_temperature: f64,
     #[arg(
         long,
-        default_value_t = 0.0,
+        default_value_t = 50.0,
         requires = "airspeed",
-        help = "Fill usable fuel tanks to this percentage for the airborne test"
+        help = "Fill usable fuel tanks to this percentage (default 50, so a cold start has fuel)"
     )]
     pub(crate) fuel_percent: f64,
     #[arg(
@@ -244,6 +254,37 @@ pub(crate) struct Arguments {
 pub(crate) struct StartupEvent {
     pub(crate) name: String,
     pub(crate) value: f64,
+}
+
+fn parse_range(text: &str, min: f64, max: f64) -> Result<f64, String> {
+    let value = text
+        .parse::<f64>()
+        .map_err(|_| "expected a number".to_string())?;
+    if value.is_finite() && (min..=max).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!("must be between {min} and {max}"))
+    }
+}
+
+fn parse_exposure(text: &str) -> Result<f64, String> {
+    parse_range(text, -3.0, 3.0)
+}
+
+fn parse_saturation(text: &str) -> Result<f64, String> {
+    parse_range(text, 0.0, 2.0)
+}
+
+fn parse_contrast(text: &str) -> Result<f64, String> {
+    parse_range(text, 0.5, 1.5)
+}
+
+fn parse_white_balance(text: &str) -> Result<f64, String> {
+    parse_range(text, -1.0, 1.0)
+}
+
+fn parse_gamma(text: &str) -> Result<f64, String> {
+    parse_range(text, 0.5, 2.0)
 }
 
 fn parse_cloud_resolution(text: &str) -> Result<u32, String> {
@@ -366,6 +407,7 @@ mod tests {
     fn scenery_radius_defaults_to_50_km_and_is_validated() {
         let args = Arguments::parse_from(["openesp", "--aircraft", "test"]);
         assert_eq!(args.scenery_radius_km, 50.0);
+        assert_eq!(args.fuel_percent, 50.0);
         let args = Arguments::parse_from([
             "openesp",
             "--aircraft",

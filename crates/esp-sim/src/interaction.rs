@@ -26,6 +26,10 @@ pub fn model_mouse(
         }
         MouseEvent::WheelUp => 1 << 14,
         MouseEvent::WheelDown => 1 << 13,
+        // Right-button model rectangles are not dispatched yet.
+        MouseEvent::RightSingle | MouseEvent::RightRelease | MouseEvent::RightDrag => {
+            return Ok(false);
+        }
     };
     if rectangle.flags & flag == 0 {
         return Ok(false);

@@ -12,6 +12,10 @@ struct Camera {
     rain: vec4<f32>,
     ground: vec4<f32>,
     spotlights: array<mat4x4<f32>, 8>,
+    photo: vec4<f32>,
+    photo2: vec4<f32>,
+    interact: vec4<f32>,
+    interact2: vec4<f32>,
 }
 struct Trees {
     // Snapped centre (x, z), radius in metres, fade 0..1.
@@ -159,7 +163,7 @@ fn tree_hash(p: vec2<f32>) -> f32 {
             * smoothstep(0.02, 0.25, camera.sun.y)
             * (1.0 - length(input.uv) * 0.45);
         if strength <= 0.01 { discard; }
-        return vec4(vec3(0.02, 0.03, 0.04), fade * strength);
+        return vec4(photo_grade(vec3(0.02, 0.03, 0.04)), fade * strength);
     }
     let season = trees.camera_position.w;
     var colour: vec3<f32>;
@@ -207,14 +211,11 @@ fn tree_hash(p: vec2<f32>) -> f32 {
         colour = select(vec3(0.16, 0.11, 0.07), vec3(0.62, 0.60, 0.55),
             input.species > 1.5) * input.shade;
     }
-    colour *= mix(0.05, 1.0, daylight);
+    colour *= mix(0.010, 1.0, daylight);
     if camera.moon.w > 0.01 {
         let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
         colour += colour * vec3(0.55, 0.65, 0.85) * camera.moon.w * night * 0.6;
     }
-    if camera.lighting.y > 0.0 {
-        let fog = 1.0 - exp(-3.912 * input.distance / max(camera.lighting.y, 1.0));
-        colour = mix(colour, haze_colour(input.ray), fog);
-    }
-    return vec4(precipitation(colour, input.position.xy), fade);
+    colour = height_fog(colour, input.ray * input.distance);
+    return vec4(photo_grade(precipitation(colour, input.position.xy)), fade);
 }

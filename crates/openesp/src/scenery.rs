@@ -316,6 +316,26 @@ struct OtherPlaced {
     heading_deg: f64,
 }
 
+/// BGL section kinds some part of openESP decodes: airports, placed
+/// objects, model libraries, exclusions and the terrain family.
+/// Everything else (0x13, 0x17, 0x22, 0x27 to 0x2a, 0x2c and friends
+/// in real add-ons) is counted and logged, never silently dropped
+/// and never guessed at.
+fn decoded_bgl_section(kind: u32) -> bool {
+    matches!(
+        kind,
+        3 | 0x25
+            | 0x2b
+            | 0x2e
+            | 0x65
+            | 0x67..=0x6a
+            | 0x6c
+            | 0x6e..=0x6f
+            | 0x78..=0x83
+            | 0x8c..=0x98
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_objects(
     layers: &[Vec<PathBuf>],
@@ -342,6 +362,10 @@ fn load_objects(
     let mut other = Vec::new();
     let mut exclusions = Vec::new();
     let mut libraries = Vec::new();
+    let mut undecoded_sections: std::collections::BTreeMap<u32, usize> =
+        std::collections::BTreeMap::new();
+    let mut other_records: std::collections::BTreeMap<u16, usize> =
+        std::collections::BTreeMap::new();
     let mut airport_elevation: Option<(f64, f64)> = None;
     for (layer, paths) in layers.iter().enumerate() {
         for path in paths {
@@ -352,8 +376,26 @@ fn load_objects(
             }
             let bytes =
                 std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-            let bgl = esp_formats::bgl::Bgl::parse(&bytes)
-                .with_context(|| format!("parsing {}", path.display()))?;
+            let bgl = match esp_formats::bgl::Bgl::parse(&bytes) {
+                Ok(bgl) => bgl,
+                // Legacy files such as FS9 ground BGLs are skipped
+                // with a warning instead of aborting the scenery.
+                Err(esp_formats::bgl::Error::Header) => {
+                    eprintln!(
+                        "scenery: skipping {}: unsupported BGL header",
+                        path.display()
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("parsing {}", path.display()));
+                }
+            };
+            for section in &bgl.sections {
+                if !decoded_bgl_section(section.kind) {
+                    *undecoded_sections.entry(section.kind).or_default() += 1;
+                }
+            }
             if let Ok(airports) = bgl.airports() {
                 for airport in airports {
                     let Ok((north, east)) =
@@ -396,6 +438,7 @@ fn load_objects(
                 for subsection in subsections {
                     for record in esp_formats::bgl::scenery::parse(subsection.records.data)? {
                         let Some(object) = record.decode()? else {
+                            *other_records.entry(record.kind).or_default() += 1;
                             continue;
                         };
                         use esp_formats::bgl::scenery::Definition;
@@ -454,6 +497,28 @@ fn load_objects(
                 }
             }
         }
+    }
+    if !undecoded_sections.is_empty() {
+        let total: usize = undecoded_sections.values().sum();
+        let kinds: Vec<String> = undecoded_sections
+            .iter()
+            .map(|(kind, count)| format!("0x{kind:02x} x{count}"))
+            .collect();
+        eprintln!(
+            "scenery: {total} undecoded BGL section(s) skipped ({})",
+            kinds.join(", ")
+        );
+    }
+    if !other_records.is_empty() {
+        let total: usize = other_records.values().sum();
+        let kinds: Vec<String> = other_records
+            .iter()
+            .map(|(kind, count)| format!("0x{kind:02x} x{count}"))
+            .collect();
+        eprintln!(
+            "scenery: {total} placed-object record(s) of undecoded kind skipped ({})",
+            kinds.join(", ")
+        );
     }
     for object in extra {
         let Ok((latitude, longitude)) = origin.position(object.centre[2], object.centre[0]) else {
@@ -757,6 +822,17 @@ fn placement_height(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undecoded_bgl_sections_are_the_ones_counted_and_logged() {
+        for kind in [3, 0x25, 0x2b, 0x2e, 0x67, 0x8c] {
+            assert!(decoded_bgl_section(kind), "0x{kind:02x}");
+        }
+        // The kinds the LOWK add-on carries that nothing decodes yet.
+        for kind in [0x13, 0x17, 0x22, 0x27, 0x28, 0x29, 0x2a, 0x2c] {
+            assert!(!decoded_bgl_section(kind), "0x{kind:02x}");
+        }
+    }
 
     #[test]
     fn places_agl_and_msl_objects_against_airport_ground() {

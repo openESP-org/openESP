@@ -40,10 +40,12 @@ pub enum Feature {
     BglPlacedBeacon,
     BglPlacedEffect,
     BglPlacedOther,
+    BglPlacedObjects,
     BglLibrary,
     BglExclusion,
     BglTerrain,
     BglUnknownSection(u32),
+    BglUnsupportedHeader,
     UnresolvedLibraryGuid,
     EffectFiles,
     SpeedTree,
@@ -89,10 +91,12 @@ impl Feature {
             Self::BglPlacedBeacon => "placed beacons".into(),
             Self::BglPlacedEffect => "placed effects".into(),
             Self::BglPlacedOther => "other placed-object records".into(),
+            Self::BglPlacedObjects => "placed-object BGL sections".into(),
             Self::BglLibrary => "model library BGL".into(),
             Self::BglExclusion => "exclusion rectangles".into(),
             Self::BglTerrain => "terrain/landclass BGL sections".into(),
             Self::BglUnknownSection(kind) => format!("BGL section kind 0x{kind:02x}"),
+            Self::BglUnsupportedHeader => "BGL file with unsupported header (skipped)".into(),
             Self::UnresolvedLibraryGuid => "unresolved library GUIDs".into(),
             Self::EffectFiles => "effect files (.fx)".into(),
             Self::SpeedTree => "SpeedTree vegetation (.srt)".into(),
@@ -143,6 +147,7 @@ impl Feature {
             },
             Self::NativeModule | Self::LaunchEntry => [NO; 5],
             Self::BglAirport
+            | Self::BglPlacedObjects
             | Self::BglPlacedLibrary
             | Self::BglPlacedWindsock
             | Self::BglPlacedBeacon
@@ -150,7 +155,9 @@ impl Feature {
             | Self::BglExclusion
             | Self::BglTerrain => [OK; 5],
             Self::BglAirportV5 => [HERE, HERE, HERE, OK, OK],
-            Self::BglPlacedOther | Self::BglUnknownSection(_) => [PART; 5],
+            Self::BglPlacedOther | Self::BglUnknownSection(_) | Self::BglUnsupportedHeader => {
+                [PART; 5]
+            }
             // SpeedTree shipped in Prepar3D up to v5 and was replaced
             // in v6. openESP does not render .srt trees at all.
             Self::SpeedTree | Self::AutogenLandclass | Self::AutogenDescriptions => [NO; 5],
@@ -189,9 +196,14 @@ impl Feature {
                     .into(),
             ),
             Self::BglUnknownSection(kind) => Some(format!(
-                "BGL section kind 0x{kind:02x} is not decoded by esp-check; whatever it \
-                 carries is not validated"
+                "BGL section kind 0x{kind:02x} is not decoded; whatever it carries \
+                 is skipped and counted in the scenery load log"
             )),
+            Self::BglUnsupportedHeader => Some(
+                "a BGL file has an unsupported header (for example an FS9 ground BGL); \
+                 it is skipped and the rest of the scenery still loads"
+                    .into(),
+            ),
             Self::SpeedTree => Some(
                 "SpeedTree .srt vegetation is not rendered here, and Prepar3D v6 replaced \
                  SpeedTree, so these trees are missing in both"

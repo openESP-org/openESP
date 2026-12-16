@@ -12,6 +12,10 @@ struct Camera {
     rain: vec4<f32>,
     ground: vec4<f32>,
     spotlights: array<mat4x4<f32>, 8>,
+    photo: vec4<f32>,
+    photo2: vec4<f32>,
+    interact: vec4<f32>,
+    interact2: vec4<f32>,
 }
 struct Draw {
     model: mat4x4<f32>,
@@ -40,15 +44,7 @@ struct Output {
     @location(3) tangent: vec4<f32>,
 }
 fn weather_fog(lit: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
-    if camera.lighting.y <= 0.0 { return lit; }
-    let distance = length(position);
-    let ray = position / max(distance, 0.001);
-    // Haze thins with altitude: the same visibility that closes in
-    // at the surface barely touches a ridge seen from cruise.
-    let average_altitude = max(camera.sun.w + position.y * 0.5, 0.0);
-    let density_scale = clamp(exp(-average_altitude / 2500.0), 0.2, 1.0);
-    let fog = 1.0 - exp(-3.912 * distance * density_scale / max(camera.lighting.y, 1.0));
-    return mix(lit, haze_colour(ray), fog);
+    return height_fog(lit, position);
 }
 fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec3<f32> {
     let distance = length(position);
@@ -200,14 +196,14 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
         let fade = 1.0 - smoothstep(0.2, 0.5, max(width.x, width.y));
         colour = vec4(mix(draw.diffuse.rgb, vec3(0.9), max(lines.x,lines.y) * fade), 1.0);
         let fogged = weather_fog(weather_volume(colour.rgb, input.camera_relative_position, input.position.xy), input.camera_relative_position);
-        return vec4(precipitation(fogged, input.position.xy), colour.a);
+        return vec4(photo_grade(precipitation(fogged, input.position.xy)), colour.a);
     }
     if draw.settings.y > 5.5 && draw.settings.y < 6.5 {
         // Unlit vertex colour for lamps and effect proxies; alpha is
         // the per-frame intensity the renderer writes into diffuse.
         let lamp = vec4(input.tangent.xyz, colour.a);
         let fogged = weather_fog(weather_volume(lamp.rgb, input.camera_relative_position, input.position.xy), input.camera_relative_position);
-        return vec4(precipitation(fogged, input.position.xy), lamp.a);
+        return vec4(photo_grade(precipitation(fogged, input.position.xy)), lamp.a);
     }
     if draw.settings.y > 2.5 && draw.settings.y < 3.5 {
         colour = vec4(input.tangent.xyz, 1.0);
@@ -279,10 +275,10 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
         let f = f0 + (vec3(1.0) - f0) * pow(1.0 - vh, 5.0);
         let specular = d * g * f / max(4.0 * nl * nv, 0.001);
         let diffuse = (vec3(1.0) - f) * (1.0 - metal) * colour.rgb / 3.14159265;
-        lit = colour.rgb * mix(0.025, 0.2, daylight) + (diffuse + specular) * sun_transmittance * nl * 2.0 * daylight * cloud_light;
+        lit = colour.rgb * mix(0.006, 0.2, daylight) + (diffuse + specular) * sun_transmittance * nl * 2.0 * daylight * cloud_light;
     } else {
         let diffuse_light = 0.65 * max(dot(n, normalize(camera.sun.xyz)),0.0) * daylight * cloud_light;
-        lit = colour.rgb * (mix(0.025, 0.35, daylight) + diffuse_light * sun_transmittance);
+        lit = colour.rgb * (mix(0.006, 0.35, daylight) + diffuse_light * sun_transmittance);
     }
     if camera.moon.w > 0.01 {
         let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
@@ -318,11 +314,33 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
             ) * 0.055 * chop;
             surface_n = normalize(mix(n, normalize(vec3(gradient.x, 1.0, gradient.y)), water));
         }
+        // Puddles fill the low spots as wetness builds: a noise
+        // height field decides where water stands, the normal
+        // flattens there, and rain rings ripple the reflection.
+        // Porous pavement around them only darkens and smooths.
+        var puddle = 0.0;
+        if wet > 0.01 && n.y > 0.6 {
+            let low = fog_noise(world_xz / 7.0) * 0.65
+                + fog_noise(world_xz / 2.3 + vec2(40.0)) * 0.35;
+            puddle = smoothstep(1.05 - wet * 0.75, 1.18 - wet * 0.75, low) * wet;
+            if puddle > 0.01 {
+                let ripple = vec2(
+                    sin(world_xz.x * 22.0 + camera.world.z * 7.0),
+                    cos(world_xz.y * 19.0 - camera.world.z * 6.0),
+                ) * 0.012 * camera.lighting.z;
+                surface_n = normalize(mix(
+                    surface_n,
+                    normalize(vec3(ripple.x, 1.0, ripple.y)),
+                    puddle,
+                ));
+                lit *= 1.0 - 0.30 * puddle;
+            }
+        }
         let view = normalize(-input.camera_relative_position);
         let fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(surface_n, view), 0.0), 5.0);
-        let reflectivity = water + wet * 0.8;
+        let reflectivity = water + wet * 0.8 + puddle * 0.9;
         let sun_half = normalize(normalize(camera.sun.xyz) + view);
-        let shininess = mix(48.0, 260.0, water);
+        let shininess = mix(mix(48.0, 320.0, puddle), 260.0, water);
         let glint = pow(max(dot(surface_n, sun_half), 0.0), shininess);
         lit += sun_transmittance * glint * fresnel * reflectivity
             * daylight * cloud_light * mix(1.4, 3.2, water);
@@ -336,7 +354,46 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
         // Sky reflection at grazing angles, the wet sheen that
         // makes pavement read as soaked even away from the sun.
         let reflected = reflect(-view, surface_n);
-        lit += haze_colour(reflected) * fresnel * reflectivity * 0.55;
+        lit += haze_colour(reflected) * fresnel * reflectivity * mix(0.55, 0.95, puddle);
+    }
+    // Contact shadow: the aircraft's shadow projected along the
+    // sun onto flat ground, soft-edged and fading with height and
+    // cloud. Without it the aircraft floats; with it, it sits.
+    if ground_surface > 0.0 && n.y > 0.5 && camera.interact.w > 0.0 {
+        let sun = normalize(camera.sun.xyz);
+        if sun.y > 0.02 {
+            let world_xz = input.camera_relative_position.xz + camera.ground.xy;
+            let height_above = clamp(camera.interact2.w, 0.0, 60.0);
+            let centre = camera.interact.xy - sun.xz / max(sun.y, 0.08) * height_above * 0.55;
+            let radius = max(camera.interact.z, 2.0) * (0.62 + height_above * 0.012);
+            let offset = (world_xz - centre) / radius;
+            let ellipse = length(offset * vec2(1.0, 1.35));
+            let soft = mix(0.25, 0.75, clamp(height_above / 30.0, 0.0, 1.0));
+            let shadow = (1.0 - smoothstep(1.0 - soft, 1.0 + soft * 0.4, ellipse))
+                * daylight * cloud_light
+                * (1.0 - clamp(height_above / 55.0, 0.0, 1.0) * 0.75);
+            lit *= 1.0 - shadow * 0.55;
+        }
+    }
+    // Wet fuselage and glareshield. Rain beads on paint and
+    // streaks in the airflow; in the cockpit the glareshield top
+    // catches a sky sheen, the reflection every captain sees
+    // over the panel on a bright day.
+    if ground_surface < 0.5 && camera.rain.w > 0.01 {
+        let view = normalize(-input.camera_relative_position);
+        let fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(n, view), 0.0), 5.0);
+        let reflected = reflect(-view, n);
+        if camera.world.w > 0.5 {
+            let top = smoothstep(0.35, 0.85, n.y);
+            lit += haze_colour(reflected) * fresnel * top * 0.35 * daylight;
+        } else {
+            lit *= 1.0 - 0.10 * camera.rain.w;
+            lit += haze_colour(reflected) * fresnel * camera.rain.w * 0.45;
+            let bead = precipitation_hash(floor(input.uv * vec2(420.0, 260.0)));
+            let sparkle = smoothstep(0.985, 0.998, bead)
+                * pow(max(dot(reflected, normalize(camera.sun.xyz)), 0.0), 3.0);
+            lit += vec3(1.0, 0.97, 0.9) * sparkle * camera.rain.w * daylight * 0.8;
+        }
     }
     // Rain splashes: expanding rings on flat ground near the
     // camera, anchored to world cells so they stay put.
@@ -358,7 +415,7 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
                 let ring = (1.0 - smoothstep(0.0, 0.035, abs(d - radius))) * (1.0 - phase);
                 let fade = 1.0 - smoothstep(25.0, 80.0, distance);
                 lit += vec3(ring * camera.lighting.z * fade
-                    * mix(0.05, 0.30, daylight));
+                    * mix(0.010, 0.30, daylight));
             }
         }
     }
@@ -407,5 +464,5 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
     let in_cockpit = camera.world.w > 0.5 && draw.settings.y < 0.5;
     var result = fogged;
     if !in_cockpit { result = precipitation(result, input.position.xy); }
-    return vec4(result, colour.a);
+    return vec4(photo_grade(result), colour.a);
 }

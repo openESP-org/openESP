@@ -122,6 +122,160 @@ impl Default for Variables {
         ] {
             variables.set('A', name, None, Value::Text(String::new()));
         }
+        // Cold-state defaults for standard A: variables real panels
+        // and model animations read before any system drives them.
+        // Switches that are on in a powered Airbus default on; the
+        // rest read zero instead of failing the gauge expression.
+        // Dynamic values (N1, hydraulic pressure, radio height)
+        // are overwritten by their systems when those run.
+        for (name, unit, value) in [
+            ("ATTITUDE INDICATOR PITCH DEGREES:1", "degrees", 0.0),
+            ("AUTOPILOT MACH HOLD VAR", "number", 0.0),
+            ("BRAKE DEPENDENT HYDRAULIC PRESSURE", "psi", 0.0),
+            ("ENG1 OIL PRESSURE", "psi", 0.0),
+            ("ENG2 OIL PRESSURE", "psi", 0.0),
+            ("FIRE BOTTLE SWITCH:1", "bool", 0.0),
+            ("FIRE BOTTLE SWITCH:2", "bool", 0.0),
+            ("FIRE BOTTLE SWITCH:3", "bool", 0.0),
+            ("FLY BY WIRE ELAC FAILED:1", "bool", 0.0),
+            ("FLY BY WIRE ELAC FAILED:2", "bool", 0.0),
+            ("FLY BY WIRE FAC FAILED:1", "bool", 0.0),
+            ("FLY BY WIRE FAC FAILED:2", "bool", 0.0),
+            ("FLY BY WIRE SEC FAILED", "bool", 0.0),
+            ("FLY BY WIRE SEC FAILED:1", "bool", 0.0),
+            ("FLY BY WIRE SEC FAILED:2", "bool", 0.0),
+            ("FLY BY WIRE SEC FAILED:3", "bool", 0.0),
+            ("FUEL LEFT QUANTITY", "gallons", 0.0),
+            ("FUEL RIGHT QUANTITY", "gallons", 0.0),
+            ("GENERAL ENG FAILED:1", "bool", 0.0),
+            ("GENERAL ENG FAILED:2", "bool", 0.0),
+            ("GENERAL ENG FUEL USED SINCE START:1", "gallons", 0.0),
+            ("GENERAL ENG FUEL USED SINCE START:2", "gallons", 0.0),
+            ("STATIC CG TO GROUND", "feet", 0.0),
+            ("TURB ENG BLEED AIR:1", "psi", 0.0),
+            ("TURB ENG BLEED AIR:2", "psi", 0.0),
+            ("ACCELERATION BODY Z", "feet per second squared", 0.0),
+            ("ADF RADIAL:1", "radians", 0.0),
+            ("ADF SOUND:1", "bool", 0.0),
+            ("AILERON POSITION", "percent", 0.0),
+            ("ANTISKID BRAKES ACTIVE", "bool", 0.0),
+            ("APU GENERATOR ACTIVE", "bool", 0.0),
+            ("APU ON FIRE DETECTED", "bool", 0.0),
+            ("APU PCT RPM", "percent", 0.0),
+            ("ATTITUDE INDICATOR BANK DEGREES:1", "degrees", 0.0),
+            ("ATTITUDE INDICATOR BANK DEGREES:2", "degrees", 0.0),
+            ("ATTITUDE INDICATOR PITCH DEGREES:2", "degrees", 0.0),
+            ("AUTO BRAKE SWITCH CB", "enum", 0.0),
+            ("AUTOPILOT AIRSPEED HOLD", "bool", 0.0),
+            ("AUTOPILOT AIRSPEED HOLD VAR", "knots", 0.0),
+            ("AUTOPILOT APPROACH HOLD", "bool", 0.0),
+            ("AUTOPILOT FLIGHT DIRECTOR BANK", "radians", 0.0),
+            ("AUTOPILOT FLIGHT DIRECTOR PITCH", "degrees", 0.0),
+            ("AUTOPILOT GLIDESLOPE HOLD", "bool", 0.0),
+            ("AUTOPILOT MACH HOLD", "bool", 0.0),
+            ("AUTOPILOT NAV1 LOCK", "bool", 0.0),
+            ("AUTOPILOT TAKEOFF POWER ACTIVE", "bool", 0.0),
+            ("AUTOPILOT THROTTLE ARM", "bool", 0.0),
+            ("BLEED AIR SOURCE CONTROL", "enum", 0.0),
+            ("BRAKE INDICATOR", "enum", 0.0),
+            ("BRAKE PARKING INDICATOR", "bool", 0.0),
+            ("CABIN NO SMOKING ALERT SWITCH", "bool", 0.0),
+            ("CABIN SEATBELTS ALERT SWITCH", "bool", 0.0),
+            ("DME SOUND", "bool", 0.0),
+            ("ELEVATOR POSITION", "percent", 0.0),
+            ("ENG ANTI ICE:1", "bool", 0.0),
+            ("ENG ANTI ICE:2", "bool", 0.0),
+            ("ENG FAILED:1", "bool", 0.0),
+            ("ENG FAILED:2", "bool", 0.0),
+            ("ENG HYDRAULIC PRESSURE:1", "psi", 0.0),
+            ("ENG HYDRAULIC PRESSURE:2", "psi", 0.0),
+            ("ENG HYDRAULIC PRESSURE:3", "psi", 0.0),
+            ("ENG N1 RPM:1", "percent", 0.0),
+            ("ENG N1 RPM:2", "percent", 0.0),
+            ("ENG ON FIRE:1", "bool", 0.0),
+            ("ENG ON FIRE:2", "bool", 0.0),
+            ("ENG1 HYDRAULIC PRESSURE", "psi", 0.0),
+            ("ENG1 OIL QUANTITY", "percent", 100.0),
+            ("ENG1 ON FIRE", "bool", 0.0),
+            ("ENG2 HYDRAULIC PRESSURE", "psi", 0.0),
+            ("ENG2 OIL QUANTITY", "percent", 100.0),
+            ("EXIT OPEN:1", "percent", 0.0),
+            ("EXIT OPEN:2", "percent", 0.0),
+            ("EXIT OPEN:3", "percent", 0.0),
+            ("FIRE BOTTLE DISCHARGED:1", "bool", 0.0),
+            ("FIRE BOTTLE DISCHARGED:2", "bool", 0.0),
+            ("FIRE BOTTLE DISCHARGED:3", "bool", 0.0),
+            ("FLY BY WIRE ALPHA PROTECTION", "bool", 0.0),
+            ("FLY BY WIRE ELAC FAILED", "bool", 0.0),
+            ("FLY BY WIRE ELAC SWITCH:1", "bool", 1.0),
+            ("FLY BY WIRE ELAC SWITCH:2", "bool", 1.0),
+            ("FLY BY WIRE FAC SWITCH:1", "bool", 1.0),
+            ("FLY BY WIRE FAC SWITCH:2", "bool", 1.0),
+            ("FLY BY WIRE SEC SWITCH:1", "bool", 1.0),
+            ("FLY BY WIRE SEC SWITCH:2", "bool", 1.0),
+            ("FLY BY WIRE SEC SWITCH:3", "bool", 1.0),
+            ("FUEL CROSS FEED", "bool", 0.0),
+            ("GEAR EMERGENCY HANDLE POSITION", "bool", 0.0),
+            ("GENERAL ENG RPM:1", "rpm", 0.0),
+            ("GENERAL ENG RPM:2", "rpm", 0.0),
+            ("GENERAL ENG1 ANTI ICE POSITION", "bool", 0.0),
+            ("GENERAL ENG1 EXHAUST GAS TEMPERATURE", "celsius", 0.0),
+            ("GENERAL ENG1 FUEL PRESSURE:1", "psi", 0.0),
+            ("GENERAL ENG1 OIL PRESSURE", "psi", 0.0),
+            ("GENERAL ENG2 ANTI ICE POSITION", "bool", 0.0),
+            ("GENERAL ENG2 EXHAUST GAS TEMPERATURE", "celsius", 0.0),
+            ("GENERAL ENG2 FUEL PRESSURE:2", "psi", 0.0),
+            ("GENERAL ENG2 OIL PRESSURE", "psi", 0.0),
+            ("HEADING INDICATOR:2", "degrees", 0.0),
+            ("HYDRAULIC SWITCH:1", "bool", 1.0),
+            ("HYDRAULIC SWITCH:2", "bool", 1.0),
+            ("HYDRAULIC SWITCH:3", "bool", 1.0),
+            ("INNER MARKER", "bool", 0.0),
+            ("LIGHT BEACON", "bool", 0.0),
+            ("LIGHT LANDING", "bool", 0.0),
+            ("LIGHT LANDING:1", "bool", 0.0),
+            ("LIGHT LOGO", "bool", 0.0),
+            ("LIGHT NAV", "bool", 0.0),
+            ("LIGHT PANEL", "bool", 0.0),
+            ("LIGHT RECOGNITION", "bool", 0.0),
+            ("LIGHT STATES", "flags", 0.0),
+            ("LIGHT STROBE", "bool", 0.0),
+            ("LIGHT TAXI", "bool", 0.0),
+            ("LIGHT WING", "bool", 0.0),
+            ("MARKER SOUND", "bool", 0.0),
+            ("MIDDLE MARKER", "bool", 0.0),
+            ("NAV LOCALIZER:1", "degrees", 0.0),
+            ("NAV SOUND:1", "bool", 0.0),
+            ("NAV SOUND:2", "bool", 0.0),
+            ("NAV1 DME", "nmiles", 0.0),
+            ("NAV1 HAS DME", "bool", 0.0),
+            ("NAV1 HAS LOCALIZER", "bool", 0.0),
+            ("NAV1 OBS", "degrees", 0.0),
+            ("NAV1 RADIAL", "radians", 0.0),
+            ("NAV2 DME", "nmiles", 0.0),
+            ("NAV2 RADIAL", "radians", 0.0),
+            ("OUTER MARKER", "bool", 0.0),
+            ("PITOT HEAT", "bool", 0.0),
+            ("PRESSURIZATION CABIN ALTITUDE", "feet", 0.0),
+            ("PRESSURIZATION CABIN ALTITUDE RATE", "feet per minute", 0.0),
+            ("PRESSURIZATION PRESSURE DIFFERENTIAL", "psi", 0.0),
+            ("RADIO HEIGHT", "feet", 0.0),
+            ("RUDDER POSITION", "percent", 0.0),
+            ("RUDDER TRIM", "degrees", 0.0),
+            ("STRUCTURAL DEICE SWITCH", "bool", 0.0),
+            ("TRANSPONDER1 CODE", "bco16", 0.0),
+            ("TURB ENG IGNITION SWITCH:1", "bool", 0.0),
+            ("TURB ENG MASTER STARTER SWITCH:1", "bool", 0.0),
+            ("TURB ENG MASTER STARTER SWITCH:2", "bool", 0.0),
+            ("TURB ENG2 BLEED AIR", "psi", 0.0),
+            ("WING FLEX PCT:1", "percent", 0.0),
+            ("WING FLEX PCT:2", "percent", 0.0),
+        ] {
+            variables.set_number(name, unit, value);
+        }
+        for name in ["NAV1 IDENT", "NAV2 IDENT"] {
+            variables.set('A', name, Some("string"), Value::Text(String::new()));
+        }
         for index in 1..=4 {
             variables.set_number(&format!("KOHLSMAN SETTING MB:{index}"), "pascals", 101325.0);
         }
@@ -846,7 +1000,11 @@ impl Host for Variables {
                 });
             }
         }
-        let local = reference.category == 'L' || reference.category == 'G';
+        // C: variables belong to gauge modules such as the stock GPS
+        // (C:fs9gps:...). No module runs here, so they behave like local
+        // variables: writes are stored, unwritten reads default to
+        // 0 or empty text depending on the requested unit.
+        let local = matches!(reference.category, 'L' | 'G' | 'C');
         let Some(variable) = self.values.get(&(
             reference.category,
             variable_name(reference.category, &reference.name).into_owned(),
@@ -870,7 +1028,11 @@ impl Host for Variables {
                     });
             }
             if local {
-                return Ok(Value::Number(0.0));
+                return Ok(if reference.unit.as_deref() == Some("string") {
+                    Value::Text(String::new())
+                } else {
+                    Value::Number(0.0)
+                });
             }
             return Err(Error::Variable(format!(
                 "{}:{}, {}",
@@ -880,7 +1042,17 @@ impl Host for Variables {
             )));
         };
         if local || variable.unit == reference.unit {
-            return Ok(variable.value.clone());
+            return Ok(match (&variable.value, reference.unit.as_deref()) {
+                (Value::Number(value), Some("string")) => Value::Text(if *value == 0.0 {
+                    String::new()
+                } else {
+                    value.to_string()
+                }),
+                (Value::Text(text), Some(unit)) if unit != "string" => {
+                    Value::Number(text.trim().parse().unwrap_or(0.0))
+                }
+                _ => variable.value.clone(),
+            });
         }
         super::units::convert(
             &variable.value,
@@ -898,7 +1070,7 @@ impl Host for Variables {
         })
     }
     fn write(&mut self, reference: &Reference, value: Value) -> Result<(), Error> {
-        if reference.category == 'L' || reference.category == 'G' {
+        if matches!(reference.category, 'L' | 'G' | 'C') {
             self.set(
                 reference.category,
                 &reference.name,
