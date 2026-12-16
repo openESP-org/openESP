@@ -370,12 +370,16 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
     // where wisps stream past, coarse steps far away where the
     // density filter has averaged the detail out.
     let steps = clamp(i32(span / 62.0), 24, 64);
-    let daylight = smoothstep(-0.105, 0.087, sun.y);
-    let night = 1.0 - smoothstep(-0.14, -0.02, sun.y);
+    let daylight = daylight_factor(sun.y);
+    let night = night_factor(sun.y);
     let mu = dot(ray, sun);
     let air_mass = 1.0 / max(sun.y + 0.08, 0.08);
+    // Direct sun on cloud tops ends a few degrees below the
+    // horizon, when the terminator has climbed past the layer.
+    // Past that only moon and city glow remain, so tops stop
+    // shining while the sky is still in civil twilight.
     let sun_colour = exp(-vec3(0.045, 0.115, 0.30) * air_mass)
-        * smoothstep(-0.08, 0.02, sun.y) * 1.14;
+        * smoothstep(-0.045, 0.01, sun.y) * 1.14;
     // Moonlight lifts the night ambient and lights cloud tops
     // toward the moon the way the sun term lights them by day.
     let moonlight = camera.moon.w * smoothstep(-0.02, 0.15, camera.moon.y)
@@ -385,11 +389,14 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
     // Shadowed cloud is blue-grey sky light, never sun tinted;
     // ambient stays low so the sun term carries the contrast
     // between lit tops and dark bases seen in photos.
-    let sky_ambient = mix(vec3(0.0022, 0.0030, 0.0052), vec3(0.085, 0.115, 0.175), daylight)
-        + vec3(0.010, 0.014, 0.022) * moonlight;
-    let ground_ambient = mix(vec3(0.0012, 0.0014, 0.0020), vec3(0.045, 0.048, 0.055), daylight)
-        + vec3(0.008, 0.010, 0.016) * moonlight;
-    let city_glow = vec3(0.018, 0.010, 0.004) * night;
+    // Night floors sit near 0.001 linear, which the grade seats
+    // at a few counts: a silhouette, not grey. A full moon lifts
+    // tops to roughly 0.006, readable against the sky.
+    let sky_ambient = mix(vec3(0.0007, 0.0010, 0.0018), vec3(0.085, 0.115, 0.175), daylight)
+        + vec3(0.004, 0.0055, 0.009) * moonlight;
+    let ground_ambient = mix(vec3(0.0004, 0.0005, 0.0007), vec3(0.045, 0.048, 0.055), daylight)
+        + vec3(0.003, 0.004, 0.006) * moonlight;
+    let city_glow = vec3(0.006, 0.0035, 0.0015) * night;
     // Per-direction jitter breaks up step banding without a noise
     // texture; on long grazing spans it decorrelates neighbouring
     // rows into streaks, so it fades there.
@@ -468,7 +475,7 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
                     * exp(-depth * 0.38) * 0.17;
             } else {
                 let moon_mu = dot(ray, light_dir);
-                light += vec3(0.55, 0.65, 0.85) * 0.05 * moonlight
+                light += vec3(0.55, 0.65, 0.85) * 0.018 * moonlight
                     * cloud_sun_scatter(moon_mu, depth) * powder;
             }
         }

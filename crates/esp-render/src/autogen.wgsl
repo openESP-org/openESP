@@ -38,12 +38,12 @@ fn rotate(axis: vec2<f32>, local: vec2<f32>) -> vec2<f32> {
 }
 
 fn shade(colour: vec3<f32>, normal: vec3<f32>, distance: f32, ray: vec3<f32>) -> vec3<f32> {
-    let daylight = smoothstep(-0.105, 0.087, camera.sun.y);
+    let daylight = daylight_factor(camera.sun.y);
     let diffuse = max(dot(normal, normalize(camera.sun.xyz)), 0.0);
-    var lit = colour * (0.34 + 0.85 * diffuse) * mix(0.012, 1.0, daylight);
+    var lit = colour * (0.34 + 0.85 * diffuse) * mix(0.006, 1.0, daylight);
     if camera.moon.w > 0.01 {
-        let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
-        lit += colour * vec3(0.55, 0.65, 0.85) * camera.moon.w * night * 0.16;
+        let night = night_factor(camera.sun.y);
+        lit += colour * vec3(0.55, 0.65, 0.85) * camera.moon.w * night * 0.06;
     }
     lit = height_fog(lit, ray * distance);
     return lit;
@@ -102,9 +102,9 @@ struct BuildingOutput {
         if uv.x > 0.25 && uv.x < 0.75 && uv.y > 0.3 && uv.y < 0.8
             && input.distance < 2500.0 {
             let lit = hash(cell + vec2(input.seed * 91.0, input.seed * 57.0));
-            let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
+            let night = night_factor(camera.sun.y);
             colour = mix(vec3(0.10, 0.13, 0.16),
-                vec3(1.0, 0.72, 0.38) * step(0.45, lit), night);
+                vec3(0.34, 0.24, 0.13) * step(0.45, lit), night);
             if night > 0.5 && lit > 0.45 {
                 return vec4(photo_grade(precipitation(colour, input.position.xy)), 1.0);
             }

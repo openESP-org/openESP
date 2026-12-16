@@ -319,8 +319,7 @@ pub(super) fn beacon_lenses(kind: u8) -> Vec<(f32, [f32; 3])> {
 /// `to_viewer`, scaled by darkness and poor visibility. Airport
 /// beacons run from sunset to sunrise and in low visibility by day.
 pub(super) fn beacon_intensity(beam: f32, to_viewer: Vec3, sun_y: f32, visibility_m: f64) -> f32 {
-    let daylight = ((sun_y + 0.105) / 0.192).clamp(0.0, 1.0);
-    let daylight = daylight * daylight * (3.0 - 2.0 * daylight);
+    let daylight = super::sky::daylight_factor(sun_y);
     let low_visibility = if visibility_m.is_finite() && visibility_m < 5000.0 {
         1.0
     } else {

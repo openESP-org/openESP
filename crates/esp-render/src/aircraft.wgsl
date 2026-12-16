@@ -43,6 +43,16 @@ struct Output {
     @location(2) camera_relative_position: vec3<f32>,
     @location(3) tangent: vec4<f32>,
 }
+// Night hemisphere ambient: faint blue sky from above, warm city
+// bounce from below. Enough to read a fuselage silhouette against
+// the apron, far too little to look lit. Apron floodlights and
+// the aircraft's own lights do the actual lighting at night.
+fn night_ambient(n: vec3<f32>, daylight: f32) -> vec3<f32> {
+    let up = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    return mix(vec3(0.004, 0.003, 0.002), vec3(0.010, 0.013, 0.020), up)
+        * (1.0 - daylight);
+}
+
 fn weather_fog(lit: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
     return height_fog(lit, position);
 }
@@ -150,9 +160,12 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
         let width = max(fwidth(input.uv), vec2(0.0001));
         let lines = 1.0 - smoothstep(vec2(0.008), vec2(0.008) + width * 0.5, distance);
         let fade = 1.0 - smoothstep(0.2, 0.5, max(width.x, width.y));
-        colour = vec4(mix(draw.diffuse.rgb, vec3(0.9), max(lines.x,lines.y) * fade), 1.0);
-        let fogged = weather_fog(weather_volume(colour.rgb, input.camera_relative_position, input.position.xy), input.camera_relative_position);
-        return vec4(photo_grade(precipitation(fogged, input.position.xy)), colour.a);
+        // Fallback ground grid: fall through to scene lighting.
+        // Unlit, it showed through gaps between apron polygons
+        // and photo tiles as a pale band brighter than the
+        // pavement, worst at night behind the tree line.
+        colour = vec4(mix(draw.diffuse.rgb, vec3(0.52),
+            max(lines.x, lines.y) * fade * 0.55), 1.0);
     }
     if draw.settings.y > 5.5 && draw.settings.y < 6.5 {
         // Unlit vertex colour for lamps and effect proxies; alpha is
@@ -167,7 +180,7 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
     if draw.settings.y > 4.5 && draw.settings.y < 5.5 {
         colour.a = clamp(input.tangent.w, 0.0, 1.0);
     }
-    let daylight = smoothstep(-0.105, 0.087, camera.sun.y);
+    let daylight = daylight_factor(camera.sun.y);
     var emission = vec3(0.0);
     var emission_mode = 0u;
     var emission_enabled = false;
@@ -216,16 +229,18 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
         let f = f0 + (vec3(1.0) - f0) * pow(1.0 - vh, 5.0);
         let specular = d * g * f / max(4.0 * nl * nv, 0.001);
         let diffuse = (vec3(1.0) - f) * (1.0 - metal) * colour.rgb / 3.14159265;
-        lit = colour.rgb * mix(0.006, 0.2, daylight) + (diffuse + specular) * sun_transmittance * nl * 2.0 * daylight * cloud_light;
+        lit = colour.rgb * (night_ambient(n, daylight) + 0.2 * daylight)
+            + (diffuse + specular) * sun_transmittance * nl * 2.0 * daylight * cloud_light;
     } else {
         let diffuse_light = 0.65 * max(dot(n, normalize(camera.sun.xyz)),0.0) * daylight * cloud_light;
-        lit = colour.rgb * (mix(0.006, 0.35, daylight) + diffuse_light * sun_transmittance);
+        lit = colour.rgb * (night_ambient(n, daylight) + 0.35 * daylight
+            + diffuse_light * sun_transmittance);
     }
     if camera.moon.w > 0.01 {
-        let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
+        let night = night_factor(camera.sun.y);
         lit += colour.rgb * vec3(0.55, 0.65, 0.85)
             * max(dot(n, normalize(camera.moon.xyz)), 0.0)
-            * camera.moon.w * night * 0.10;
+            * camera.moon.w * night * 0.05;
     }
     // Wet ground and water. Terrain vertex colour marks water by
     // its blue land class; pavement and terrain darken as they soak
@@ -286,11 +301,11 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
         lit += sun_transmittance * glint * fresnel * reflectivity
             * daylight * cloud_light * mix(1.4, 3.2, water);
         if camera.moon.w > 0.01 {
-            let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
+            let night = night_factor(camera.sun.y);
             let moon_half = normalize(normalize(camera.moon.xyz) + view);
             let moon_glint = pow(max(dot(surface_n, moon_half), 0.0), shininess);
             lit += vec3(0.55, 0.65, 0.85) * moon_glint * fresnel * reflectivity
-                * camera.moon.w * night * 0.9;
+                * camera.moon.w * night * 0.45;
         }
         // Sky reflection at grazing angles, the wet sheen that
         // makes pavement read as soaked even away from the sun.
@@ -370,7 +385,11 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
         let cone = select(smoothstep(light[1].w, light[3].x, dot(-direction, light[1].xyz)), 1.0, light[3].z > 0.5);
         let edge = pow(max(1.0 - distance / light[0].w, 0.0), 2.0);
         let falloff = edge / pow(max(distance, 1.0), light[3].y);
-        let diffuse = max(dot(n, direction), 0.0) * cone * falloff;
+        // Wrap term: floodlight scatter and bounce lift the
+        // fuselage side facing away from the mast a little,
+        // instead of a hard terminator to pure black.
+        let wrap = clamp((dot(n, direction) + 0.35) / 1.35, 0.0, 1.0);
+        let diffuse = pow(wrap, 1.5) * cone * falloff;
         var response = colour.rgb;
         if draw.pbr.z > 0.5 {
             let metal = clamp(select(draw.pbr.x, metal_sample.r, draw.pbr.w > 0.5), 0.0, 1.0);
@@ -394,10 +413,15 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
     }
     if emission_enabled {
         let night = 1.0 - daylight;
+        // Night textures are authored near full white; at face
+        // value a terminal facade outshines the floodlights.
+        // Seated at about a tenth, lit windows still read as the
+        // brightest thing on the building without clipping.
+        let seated = emission * mix(1.0, 0.05, night);
         switch emission_mode {
-            case 0u: { lit += emission; }
-            case 1u: { lit += emission * night; }
-            case 2u: { lit = mix(lit, emission, night); }
+            case 0u: { lit += seated; }
+            case 1u: { lit += seated * night; }
+            case 2u: { lit = mix(lit, seated, night * 0.9); }
             default: { lit = mix(lit, lit * emission, night); }
         }
     }

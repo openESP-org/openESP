@@ -66,9 +66,9 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     var depth_m = 0.0;
     var scatter_r = vec3(0.0);
     var scatter_m = vec3(0.0);
-    for (var i = 0; i < 12; i += 1) {
-        let t0 = f32(i) / 12.0;
-        let t1 = f32(i + 1) / 12.0;
+    for (var i = 0; i < 20; i += 1) {
+        let t0 = f32(i) / 20.0;
+        let t1 = f32(i + 1) / 20.0;
         let start = t0 * t0 * limit;
         let end = t1 * t1 * limit;
         let step = end - start;
@@ -95,6 +95,14 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let mie_phase = 3.0 / (8.0 * 3.14159265) * (1.0 - g*g) * (1.0 + mu*mu)
         / ((2.0 + g*g) * pow(max(1.0 + g*g - 2.0*g*mu, 0.001), 1.5));
     var radiance = 20.0 * (scatter_r * beta_r * rayleigh_phase + scatter_m * beta_m * mie_phase);
+    // The air-mass clamp keeps single scattering alive too long
+    // below the horizon, holding a teal morning sky into civil
+    // twilight. Twilight radiance falls roughly exponentially
+    // with sun depth; seat it that way. Sun above the horizon
+    // is untouched, so morning does not move.
+    if sun.y < 0.0 {
+        radiance *= clamp(exp(sun.y * 9.0), 0.10, 1.0);
+    }
     // Sun disc at its true angular radius (0.265 degrees) with a
     // limb-darkened profile, plus a glare halo that the Mie term
     // alone is too weak to suggest. Both fade as the sun sets and
@@ -108,13 +116,13 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     radiance += (vec3(sun_disc * 6.0) + glare * vec3(1.0, 0.58, 0.32)) * sun_visible;
     // Night sky: hashed star points and the moon disc, both faded
     // out by twilight.
-    let night = 1.0 - smoothstep(-0.12, 0.02, sun.y);
+    let night = night_factor(sun.y);
     if night > 0.001 {
         let cell = floor(ray * 220.0);
         let star_hash = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
         let star = smoothstep(0.9975, 0.9995, star_hash)
             * smoothstep(0.45, 0.05, length(fract(ray * 220.0) - 0.5));
-        radiance += vec3(star * 0.55) * night * smoothstep(0.02, 0.35, ray.y);
+        radiance += vec3(star * 0.35) * night * smoothstep(0.02, 0.35, ray.y);
         if camera.moon.w > 0.001 {
             // Terminator phase: local disc coordinates with x
             // toward the sun's projection, so the lit limb faces
@@ -155,9 +163,9 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         // covers the ray: dark sea/land average, fading into the
         // path radiance with distance so the limb stays a horizon
         // line instead of a hard edge.
-        let daylight = smoothstep(-0.105, 0.087, sun.y);
+        let daylight = daylight_factor(sun.y);
         let earth_colour = mix(
-            vec3(0.0015, 0.0022, 0.0040),
+            vec3(0.0004, 0.0006, 0.0011),
             vec3(0.040, 0.075, 0.060),
             daylight,
         );
@@ -166,10 +174,21 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     // Light pollution: a warm gradient hugging the horizon at
     // night, brightest where the air is thickest. This is the
     // only thing that should lift a night horizon off black.
-    let pollution = 1.0 - smoothstep(-0.14, -0.02, sun.y);
+    // Twilight arch: deep blue overhead, pale at the horizon,
+    // for as long as the sun is within about 17 degrees below
+    // it. Smooths the earth-shadow band the march leaves.
+    let twilight = smoothstep(-0.30, -0.04, sun.y)
+        * (1.0 - smoothstep(0.0, 0.18, sun.y));
+    if twilight > 0.001 {
+        colour += vec3(0.008, 0.013, 0.026) * twilight
+            * exp(-max(ray.y, 0.0) * 2.5);
+    }
+    let pollution = night_factor(sun.y);
     if pollution > 0.001 {
-        let horizon = exp(-max(ray.y, 0.0) * 9.0) * smoothstep(-0.03, 0.01, ray.y);
-        colour += vec3(0.020, 0.013, 0.007) * horizon * pollution;
+        // Soft on both sides of the horizon line: a hard lower
+        // edge drew a visible band across the airfield.
+        let horizon = exp(-abs(ray.y) * 7.0);
+        colour += vec3(0.007, 0.0045, 0.0022) * horizon * pollution;
     }
     return colour;
 }
@@ -181,7 +200,7 @@ fn finish(color_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>, screen: vec2<f32>
     // makes on a westbound evening arrival. Restrained, and only
     // in the forward lobe.
     let mu = max(dot(ray, sun), 0.0);
-    let daylight = smoothstep(-0.105, 0.087, sun.y);
+    let daylight = daylight_factor(sun.y);
     color += vec3(1.0, 0.82, 0.62) * pow(mu, 10.0) * daylight * 0.10;
     if camera.lighting.y > 0.0 {
         let haze = (1.0 - exp(-5000.0 / max(camera.lighting.y, 1.0))) * exp(-max(ray.y, 0.0) * 6.0) * 0.55;

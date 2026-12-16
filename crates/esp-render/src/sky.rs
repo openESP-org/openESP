@@ -54,6 +54,17 @@ impl Default for PhotoSettings {
     }
 }
 
+/// Twilight light level shared with the shaders (grade.wgsl
+/// daylight_factor): 1 in full day, about 0.48 at sunset, 0.03 at
+/// the end of civil twilight, 0 by nautical night. Illuminance
+/// falls a hundredfold across civil twilight, so the curve is
+/// steep below the horizon and near the old one above it.
+pub fn daylight_factor(sun_y: f32) -> f32 {
+    let t = ((sun_y + 0.21) / 0.30).clamp(0.0, 1.0);
+    let s = t * t * (3.0 - 2.0 * t);
+    s.powf(2.8)
+}
+
 /// Metered exposure in stops for the scene, before the user offset.
 /// Noon seats white paint just under clip; dusk and night open up
 /// like an eye or a camera meter, bounded so night stays night.
@@ -67,7 +78,10 @@ pub fn target_exposure(sun_y: f32, coverage: f32, visibility_m: f32, cockpit: bo
     // and only actual light sources lift anything out of black.
     let night = ((-0.04 - sun_y) / 0.20).clamp(0.0, 1.0);
     let night = night * night * (3.0 - 2.0 * night);
-    let mut ev = -0.1 + 1.35 * dusk - 0.85 * night;
+    // Bounded hard: deep night sits only 0.3 stops above noon.
+    // The old +1.35/-0.85 pair left night half a stop brighter
+    // than noon, lifting every ambient floor with it.
+    let mut ev = -0.1 + 0.85 * dusk - 0.55 * night;
     ev += 0.25 * coverage.clamp(0.0, 1.0) * (1.0 - dusk);
     if visibility_m < 3000.0 {
         ev -= 0.3 * (1.0 - visibility_m.max(0.0) / 3000.0);

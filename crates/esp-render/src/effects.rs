@@ -408,8 +408,7 @@ impl Effects {
         cockpit: bool,
         time: f64,
     ) -> [[[f32; 4]; 4]; 8] {
-        let daylight = ((sun.y + 0.105) / 0.192).clamp(0.0, 1.0);
-        let daylight = daylight * daylight * (3.0 - 2.0 * daylight);
+        let daylight = super::sky::daylight_factor(sun.y);
         let mut result = [[[0.0; 4]; 4]; 8];
         let mut candidates = Vec::new();
         for spot in &self.spotlights {
