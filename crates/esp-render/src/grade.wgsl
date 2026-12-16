@@ -6,7 +6,7 @@
 // camera.photo: exposure compensation in stops (adapted on the CPU,
 // plus the user offset), saturation, contrast, white balance
 // (-1 cool to 1 warm). camera.photo2: gamma trim, dew 0..1,
-// unused, unused.
+// surface width and height in pixels.
 
 fn agx_sigmoid(x: vec3<f32>) -> vec3<f32> {
     let x2 = x * x;

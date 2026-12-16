@@ -1332,11 +1332,14 @@ impl Renderer {
         // Dew: wet ground under a low sun, or a still clear morning
         // after a wet night. Drives droplet sparkle on grass.
         let low_sun = (1.0 - (sun.y / 0.35).clamp(0.0, 1.0)).max(0.0);
+        // photo2.zw carries the surface size in pixels so screen
+        // space effects (windshield rain, wiper arcs) scale with
+        // resolution instead of assuming one.
         camera_uniform.photo2 = [
             self.photo.gamma,
             (self.wetness * low_sun).clamp(0.0, 1.0),
-            0.0,
-            0.0,
+            self.config.width as f32,
+            self.config.height as f32,
         ];
         let speed = self.camera_velocity.length() as f32;
         camera_uniform.interact = [

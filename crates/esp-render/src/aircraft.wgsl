@@ -355,8 +355,8 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
                 let d = length(fract(world_xz / cell_size) - centre) * cell_size;
                 let ring = (1.0 - smoothstep(0.0, 0.035, abs(d - radius))) * (1.0 - phase);
                 let fade = 1.0 - smoothstep(25.0, 80.0, distance);
-                lit += vec3(ring * camera.lighting.z * fade
-                    * mix(0.010, 0.30, daylight));
+                lit += haze_colour(vec3(0.0, 1.0, 0.0)) * ring
+                    * camera.lighting.z * fade * mix(0.03, 0.11, daylight);
             }
         }
     }
