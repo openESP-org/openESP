@@ -39,6 +39,7 @@ pub enum Feature {
     BglPlacedBeacon,
     BglPlacedEffect,
     BglPlacedOther,
+    BglPlacedObjects,
     BglLibrary,
     BglExclusion,
     BglTerrain,
@@ -88,6 +89,7 @@ impl Feature {
             Self::BglPlacedBeacon => "placed beacons".into(),
             Self::BglPlacedEffect => "placed effects".into(),
             Self::BglPlacedOther => "other placed-object records".into(),
+            Self::BglPlacedObjects => "placed-object BGL sections".into(),
             Self::BglLibrary => "model library BGL".into(),
             Self::BglExclusion => "exclusion rectangles".into(),
             Self::BglTerrain => "terrain/landclass BGL sections".into(),
@@ -139,6 +141,7 @@ impl Feature {
             },
             Self::NativeModule | Self::LaunchEntry => [NO; 5],
             Self::BglAirport
+            | Self::BglPlacedObjects
             | Self::BglPlacedLibrary
             | Self::BglPlacedWindsock
             | Self::BglPlacedBeacon
@@ -187,8 +190,8 @@ impl Feature {
                     .into(),
             ),
             Self::BglUnknownSection(kind) => Some(format!(
-                "BGL section kind 0x{kind:02x} is not decoded by esp-check; whatever it \
-                 carries is not validated"
+                "BGL section kind 0x{kind:02x} is not decoded; whatever it carries \
+                 is skipped and counted in the scenery load log"
             )),
             Self::BglUnsupportedHeader => Some(
                 "a BGL file has an unsupported header (for example an FS9 ground BGL); \

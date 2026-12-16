@@ -239,7 +239,10 @@ fn short_name_match(entries: &[(String, PathBuf)], wanted: &str) -> Option<PathB
     let (entry_name, entry_path) = candidates.get(index - 1)?;
     let alias = dos_short_alias(entry_name, index);
     (alias == wanted
-        || alias.rsplit_once('.').map_or(alias.as_str(), |(stem, _)| stem) == wanted)
+        || alias
+            .rsplit_once('.')
+            .map_or(alias.as_str(), |(stem, _)| stem)
+            == wanted)
         .then(|| entry_path.clone())
 }
 

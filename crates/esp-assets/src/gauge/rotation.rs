@@ -855,7 +855,12 @@ mod tests {
     fn rotation(text: &str) -> Result<(Rotation, Vec<Condition>)> {
         let document = roxmltree::Document::parse(text).unwrap();
         let mut conditions = Vec::new();
-        let rotation = Rotation::parse(document.root_element(), DVec2::ZERO, &mut conditions, &esp_script::Macros::default())?;
+        let rotation = Rotation::parse(
+            document.root_element(),
+            DVec2::ZERO,
+            &mut conditions,
+            &esp_script::Macros::default(),
+        )?;
         Ok((rotation, conditions))
     }
 

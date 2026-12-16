@@ -344,8 +344,18 @@ fn check_panel(report: &mut Report, aircraft: &Aircraft) {
                     report.warning(
                         "      ",
                         &format!(
-                            "panel texture {texture}: {} gauge(s) omitted (missing or unsupported gauge XML; the loader exposes the count only)",
+                            "panel texture {texture}: {} gauge(s) omitted (missing or unsupported gauge XML; placeholders shown, panel still loads)",
                             image.omitted_gauges
+                        ),
+                    );
+                }
+                if !image.missing_gauges.is_empty() {
+                    report.warning(
+                        "      ",
+                        &format!(
+                            "panel texture {texture}: {} missing gauge(s) with no XML, DLL or built-in fallback (stock gauges need an FSX root): {}",
+                            image.missing_gauges.len(),
+                            image.missing_gauges.join(", ")
                         ),
                     );
                 }

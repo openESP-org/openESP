@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use esp_assets::{
     Model,
     animation::{Source, Track},
@@ -6,7 +6,7 @@ use esp_assets::{
 use esp_script::{Host, Program, Reference};
 use glam::{Mat4, Quat, Vec3, Vec4};
 use petgraph::{algo::toposort, graphmap::DiGraphMap};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 enum Driver {
     Sim {
@@ -21,13 +21,58 @@ struct Parameter {
     driver: Option<Driver>,
     lag: Option<f64>,
     value: Option<f64>,
+    fallback: Option<f64>,
+    label: String,
+    degraded: &'static str,
     reported: bool,
     failure: Option<String>,
 }
 
 impl Parameter {
-    fn new(source: Option<&Source>) -> Result<Self> {
+    /// A parameter that fails to build degrades on its own: the
+    /// diagnostic is returned for one-time logging and evaluation
+    /// holds the fallback instead of failing the whole model.
+    fn new(
+        source: Option<&Source>,
+        label: String,
+        fallback: Option<f64>,
+        degraded: &'static str,
+    ) -> (Self, Option<String>) {
+        match Self::build(source) {
+            Ok((driver, lag)) => (
+                Self {
+                    driver,
+                    lag,
+                    value: None,
+                    fallback,
+                    label,
+                    degraded,
+                    reported: false,
+                    failure: None,
+                },
+                None,
+            ),
+            Err(error) => (
+                Self {
+                    driver: None,
+                    lag: None,
+                    value: fallback,
+                    fallback,
+                    label: label.clone(),
+                    degraded,
+                    reported: true,
+                    failure: None,
+                },
+                Some(format!("{label} disabled: {error}; {degraded}")),
+            ),
+        }
+    }
+
+    fn build(source: Option<&Source>) -> Result<(Option<Driver>, Option<f64>)> {
         let (driver, lag) = match source {
+            Some(Source::Unavailable(error)) => {
+                anyhow::bail!("parameter unreadable: {error}")
+            }
             Some(Source::Code { expression, lag }) => {
                 (Some(Driver::Code(Program::compile(expression)?)), *lag)
             }
@@ -62,26 +107,7 @@ impl Parameter {
         if let Some(lag) = lag {
             anyhow::ensure!(lag >= 0.0, "negative animation lag");
         }
-        Ok(Self {
-            driver,
-            lag,
-            value: None,
-            reported: false,
-            failure: None,
-        })
-    }
-
-    /// A parameter whose expression does not compile (unsupported token,
-    /// malformed script) holds its bind pose instead of failing the
-    /// whole model load.
-    fn failed(error: anyhow::Error) -> Self {
-        Self {
-            driver: None,
-            lag: None,
-            value: None,
-            reported: false,
-            failure: Some(format!("animation parameter omitted: {error:#}")),
-        }
+        Ok((driver, lag))
     }
 
     fn evaluate(&mut self, host: &mut impl Host, dt: f64) -> Result<Option<f64>> {
@@ -95,7 +121,7 @@ impl Parameter {
                 .evaluate(host)?
                 .context("animation expression has no result")?
                 .number()?,
-            None => return Ok(None),
+            None => return Ok(self.value),
         };
         anyhow::ensure!(target.is_finite(), "non-finite animation target");
         let value = match (self.value, self.lag) {
@@ -121,8 +147,11 @@ impl Parameter {
             Ok(value) => value,
             Err(error) => {
                 if !self.reported {
-                    diagnostics.push(error.to_string());
+                    diagnostics.push(format!("{}: {error}; {}", self.label, self.degraded));
                     self.reported = true;
+                }
+                if self.value.is_none() {
+                    self.value = self.fallback;
                 }
                 self.value
             }
@@ -138,6 +167,7 @@ pub struct ModelState {
     conditions: Vec<Parameter>,
     order: Vec<usize>,
     track_animations: HashMap<usize, Vec<usize>>,
+    reported_kinds: HashSet<(usize, u32)>,
     elapsed: f64,
 }
 
@@ -162,42 +192,89 @@ impl ModelState {
                 }
             }
         }
+        let mut diagnostics = Vec::new();
+        if !model.compat.unknown_sections.is_empty() {
+            let sections: Vec<String> = model
+                .compat
+                .unknown_sections
+                .iter()
+                .map(|id| String::from_utf8_lossy(id).into_owned())
+                .collect();
+            diagnostics.push(format!(
+                "{} undecoded MDL section(s) preserved but not consumed ({}); model loads without them",
+                sections.len(),
+                sections.join(", ")
+            ));
+        }
         let parameters = model
             .animations
             .iter()
-            .map(|a| Parameter::new(a.source.as_ref()).unwrap_or_else(Parameter::failed))
+            .enumerate()
+            .map(|(index, a)| {
+                let (parameter, diagnostic) = Parameter::new(
+                    a.source.as_ref(),
+                    format!("model animation {index} ({})", a.kind),
+                    Some(0.0),
+                    "holding frame 0 or the last good value; other animations continue",
+                );
+                diagnostics.extend(diagnostic);
+                parameter
+            })
             .collect::<Vec<_>>();
         let conditions = model
             .visibility
             .iter()
-            .map(|v| Parameter::new(v.source.as_ref()).unwrap_or_else(Parameter::failed))
+            .enumerate()
+            .map(|(index, v)| {
+                let (parameter, diagnostic) = Parameter::new(
+                    v.source.as_ref(),
+                    format!("model visibility {index}"),
+                    None,
+                    "using the default visibility; other animations continue",
+                );
+                diagnostics.extend(diagnostic);
+                parameter
+            })
             .collect::<Vec<_>>();
-        for node in &model.nodes {
-            anyhow::ensure!(
+        let invalid_animation = model
+            .nodes
+            .iter()
+            .filter(|node| {
                 node.animation
-                    .is_none_or(|index| track_animations.contains_key(&index)),
-                "invalid animation link"
-            );
-            anyhow::ensure!(
-                node.visibility.is_none_or(|index| index < conditions.len()),
-                "invalid visibility link"
-            );
+                    .is_some_and(|index| !track_animations.contains_key(&index))
+            })
+            .count();
+        if invalid_animation > 0 {
+            diagnostics.push(format!(
+                "{invalid_animation} model node(s) link to a missing animation; retaining their bind poses"
+            ));
+        }
+        let invalid_visibility = model
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.visibility
+                    .is_some_and(|index| index >= conditions.len())
+            })
+            .count();
+        if invalid_visibility > 0 {
+            diagnostics.push(format!(
+                "{invalid_visibility} model node(s) link to a missing visibility condition; showing them"
+            ));
         }
         let layered = model
             .nodes
             .iter()
             .filter(|n| {
                 n.animation
-                    .is_some_and(|id| track_animations[&id].len() > 1)
+                    .is_some_and(|id| track_animations.get(&id).is_some_and(|a| a.len() > 1))
             })
             .count();
-        let diagnostics = if layered > 0 {
-            vec![format!(
+        if layered > 0 {
+            diagnostics.push(format!(
                 "{layered} model nodes use unsupported layered animations; retaining their bind poses"
-            )]
-        } else {
-            Vec::new()
-        };
+            ));
+        }
         Ok(Self {
             transforms: model.transforms()?,
             visible: vec![true; model.nodes.len()],
@@ -206,6 +283,7 @@ impl ModelState {
             conditions,
             order,
             track_animations,
+            reported_kinds: HashSet::new(),
             elapsed: 0.0,
         })
     }
@@ -250,7 +328,7 @@ impl ModelState {
             let mut translation = Vec3::ZERO;
             let mut rotation = Quat::IDENTITY;
             if let Some(link) = node.animation
-                && let [animation_index] = self.track_animations[&link].as_slice()
+                && let Some([animation_index]) = self.track_animations.get(&link).map(Vec::as_slice)
             {
                 let animation_index = *animation_index;
                 let animation = &model.animations[animation_index];
@@ -260,7 +338,13 @@ impl ModelState {
                             match track.kind {
                                 0 => rotation = Quat::from_array(value.to_array()).normalize(),
                                 2 => translation = value.truncate(),
-                                kind => bail!("unsupported animation kind {kind}"),
+                                kind => {
+                                    if self.reported_kinds.insert((animation_index, kind)) {
+                                        self.diagnostics.push(format!(
+                                            "model animation {animation_index} track kind {kind} unsupported; track skipped, other animations continue"
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -271,7 +355,9 @@ impl ModelState {
                 .parent
                 .map_or(Mat4::IDENTITY, |parent| self.transforms[parent])
                 * local;
-            self.visible[index] = node.visibility.is_none_or(|link| visibility[link])
+            self.visible[index] = node
+                .visibility
+                .is_none_or(|link| visibility.get(link).copied().unwrap_or(true))
                 && node.parent.is_none_or(|parent| self.visible[parent]);
         }
         Ok(())
@@ -438,11 +524,16 @@ mod tests {
     }
     #[test]
     fn lag_limits_keyframes_per_second() {
-        let mut parameter = Parameter::new(Some(&Source::Code {
-            expression: "100".into(),
-            lag: Some(50.0),
-        }))
-        .unwrap();
+        let (mut parameter, diagnostic) = Parameter::new(
+            Some(&Source::Code {
+                expression: "100".into(),
+                lag: Some(50.0),
+            }),
+            "test".into(),
+            Some(0.0),
+            "holding",
+        );
+        assert!(diagnostic.is_none());
         parameter.value = Some(0.0);
         assert_eq!(
             parameter
@@ -450,5 +541,77 @@ mod tests {
                 .unwrap(),
             Some(5.0)
         );
+    }
+    #[test]
+    fn unsupported_animation_token_degrades_per_animation() {
+        let animation = |expression: &str, id: u32, kind: u32| esp_assets::animation::Animation {
+            length: 10.0,
+            kind: "Sim".into(),
+            parameters: String::new(),
+            source: Some(Source::Code {
+                expression: expression.into(),
+                lag: None,
+            }),
+            tracks: vec![Track {
+                id,
+                kind,
+                keys: vec![
+                    Key {
+                        time: 0.0,
+                        value: Vec4::ZERO,
+                    },
+                    Key {
+                        time: 10.0,
+                        value: Vec4::new(10.0, 0.0, 0.0, 0.0),
+                    },
+                ],
+            }],
+        };
+        let node = |animation: usize| esp_assets::Node {
+            parent: None,
+            transform: Mat4::IDENTITY,
+            animation: Some(animation),
+            visibility: Some(0),
+        };
+        let model = Model {
+            compat: Default::default(),
+            nodes: vec![node(1), node(2), node(3)],
+            materials: vec![],
+            lods: vec![],
+            animations: vec![
+                animation("g3", 1, 2),
+                animation("5", 2, 2),
+                animation("5", 3, 7),
+            ],
+            mouse_rectangles: vec![],
+            effects: vec![],
+            visibility: vec![esp_assets::animation::Visibility {
+                default_visible: true,
+                source: Some(Source::Code {
+                    expression: "g3".into(),
+                    lag: None,
+                }),
+            }],
+        };
+        let mut state = ModelState::new(&model).unwrap();
+        for _ in 0..3 {
+            state
+                .update(&model, &mut crate::variables::Variables::default(), 0.1)
+                .unwrap();
+        }
+        // The broken animation holds frame 0, the good one still moves,
+        // the unsupported track kind is skipped, and broken visibility
+        // falls back to its default. Each failure is reported once.
+        assert_eq!(state.transforms[0].transform_point3(Vec3::ZERO), Vec3::ZERO);
+        assert_eq!(
+            state.transforms[1].transform_point3(Vec3::ZERO),
+            Vec3::new(5.0, 0.0, 0.0)
+        );
+        assert_eq!(state.transforms[2].transform_point3(Vec3::ZERO), Vec3::ZERO);
+        assert_eq!(state.visible, [true, true, true]);
+        assert_eq!(state.diagnostics.len(), 3, "{:?}", state.diagnostics);
+        assert!(state.diagnostics[0].contains("unsupported calculator token g3"));
+        assert!(state.diagnostics[1].contains("model visibility 0"));
+        assert!(state.diagnostics[2].contains("track kind 7"));
     }
 }

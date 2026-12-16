@@ -95,7 +95,7 @@ pub fn turbines(data: &FlightData) -> Result<Turbines> {
         fuel_scalar: config
             .number("GeneralEngineData", "fuel_flow_scalar")?
             .unwrap_or(1.0),
-        consumption: number("TurbineEngineData", "ThrustSpecificFuelConsumption")?,
+        consumption: consumption(config)?,
         gain: number("TurbineEngineData", "fuel_flow_gain")?,
         throttle_lower_limit: config
             .number("GeneralEngineData", "min_throttle_limit")?
@@ -105,4 +105,67 @@ pub fn turbines(data: &FlightData) -> Result<Turbines> {
             .unwrap_or(0.0),
         engines,
     })
+}
+
+/// Thrust specific fuel consumption, pounds per hour per pound of
+/// thrust. The canonical key is
+/// `[TurbineEngineData] ThrustSpecificFuelConsumption` (section and key
+/// case are already ignored by the cfg reader), but real add-ons also
+/// ship underscore spellings or put it in `[jet_engine]`, and some,
+/// like the Project Airbus A320, omit it entirely. FSX then uses its
+/// internal default of 0.5, so absence is not an error here either.
+fn consumption(config: &cfg::Config) -> Result<f64> {
+    for (section, key) in [
+        ("TurbineEngineData", "ThrustSpecificFuelConsumption"),
+        ("TurbineEngineData", "thrust_specific_fuel_consumption"),
+        ("jet_engine", "ThrustSpecificFuelConsumption"),
+        ("jet_engine", "thrust_specific_fuel_consumption"),
+    ] {
+        if let Some(value) = config.number(section, key)? {
+            ensure!(
+                value.is_finite() && value >= 0.0,
+                "invalid [{section}] {key}: {value}"
+            );
+            return Ok(value);
+        }
+    }
+    Ok(0.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consumption_accepts_variants_and_defaults_when_absent() {
+        let read = |text: &str| consumption(&cfg::Config::parse(text).unwrap()).unwrap();
+        assert_eq!(
+            read("[TurbineEngineData]\nThrustSpecificFuelConsumption=0.6"),
+            0.6
+        );
+        assert_eq!(
+            read("[turbineenginedata]\nthrustspecificfuelconsumption=0.4"),
+            0.4
+        );
+        assert_eq!(
+            read("[TurbineEngineData]\nthrust_specific_fuel_consumption=0.55"),
+            0.55
+        );
+        assert_eq!(read("[jet_engine]\nThrustSpecificFuelConsumption=0.7"), 0.7);
+        // The Project Airbus A320 section, verbatim in shape: no
+        // consumption key at all, which used to block cold engines.
+        assert_eq!(
+            read(
+                "[TurbineEngineData]\nfuel_flow_gain=0.00247\ninlet_area=29.3\nrated_N2_rpm=15183\nstatic_thrust=27000\nafterburner_available=0\nreverser_available=1\nbypass_ratio=5.7"
+            ),
+            0.5
+        );
+        assert!(
+            consumption(
+                &cfg::Config::parse("[TurbineEngineData]\nThrustSpecificFuelConsumption=-1")
+                    .unwrap()
+            )
+            .is_err()
+        );
+    }
 }

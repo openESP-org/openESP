@@ -221,9 +221,9 @@ pub(crate) struct Arguments {
     pub(crate) sea_level_temperature: f64,
     #[arg(
         long,
-        default_value_t = 0.0,
+        default_value_t = 50.0,
         requires = "airspeed",
-        help = "Fill usable fuel tanks to this percentage for the airborne test"
+        help = "Fill usable fuel tanks to this percentage (default 50, so a cold start has fuel)"
     )]
     pub(crate) fuel_percent: f64,
     #[arg(
@@ -388,6 +388,7 @@ mod tests {
     fn scenery_radius_defaults_to_50_km_and_is_validated() {
         let args = Arguments::parse_from(["openesp", "--aircraft", "test"]);
         assert_eq!(args.scenery_radius_km, 50.0);
+        assert_eq!(args.fuel_percent, 50.0);
         let args = Arguments::parse_from([
             "openesp",
             "--aircraft",
