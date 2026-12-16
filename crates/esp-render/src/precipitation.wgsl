@@ -423,7 +423,7 @@ fn precipitation(colour: vec3<f32>, screen: vec2<f32>) -> vec3<f32> {
     }
     if cloud_base < 1000000.0 { height_factor = 1.0 - smoothstep(cloud_base, cloud_base + 600.0, camera.sun.w); }
     if height_factor <= 0.0 { return result; }
-    let daylight = smoothstep(-0.105, 0.087, camera.sun.y);
+    let daylight = daylight_factor(camera.sun.y);
     if camera.lighting.z > 0.0 {
         if camera.world.w > 0.5 {
             // Dust and wipe smears on the glass catch low sun and
@@ -451,7 +451,7 @@ fn precipitation(colour: vec3<f32>, screen: vec2<f32>) -> vec3<f32> {
                 + rain_layer(screen, vec2(23.0, 52.0), 5.0 * pace, slant, stretch, vec2(0.0, 0.0)) * 0.22
                 + rain_layer(screen, vec2(36.0, 74.0), 3.4 * pace, slant * 0.88, stretch, vec2(31.0, 7.0)) * 0.20
                 + rain_layer(screen, vec2(58.0, 104.0), 2.2 * pace, slant * 0.76, stretch, vec2(57.0, 13.0)) * 0.13;
-            let rain_colour = mix(vec3(0.030, 0.035, 0.050), vec3(0.34, 0.39, 0.45), daylight);
+            let rain_colour = mix(vec3(0.006, 0.007, 0.010), vec3(0.34, 0.39, 0.45), daylight);
             result = mix(result, rain_colour, clamp(mask, 0.0, 1.0) * height_factor * mix(0.14, 0.30, daylight));
         }
     }
@@ -463,7 +463,7 @@ fn precipitation(colour: vec3<f32>, screen: vec2<f32>) -> vec3<f32> {
         let drift = clamp(motion.x / 1.2, -3.0, 3.0);
         let mask = snow_layer(screen, 26.0, 0.55 * pace, 0.55 * drift, vec2(13.0, 17.0)) * 0.75
             + snow_layer(screen, 44.0, 0.35 * pace, 0.35 * drift, vec2(41.0, 3.0)) * 0.5;
-        let snow_colour = mix(vec3(0.035, 0.040, 0.055), vec3(0.95, 0.97, 1.0), daylight);
+        let snow_colour = mix(vec3(0.008, 0.009, 0.012), vec3(0.95, 0.97, 1.0), daylight);
         result = mix(result, snow_colour, clamp(mask, 0.0, 1.0) * height_factor * mix(0.4, 1.0, daylight));
     }
     return result;

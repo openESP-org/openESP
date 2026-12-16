@@ -297,6 +297,50 @@ fn runway_mesh(markings: bool, length: f32, width: f32) -> (Vec<Vertex>, Vec<u32
     (vertices, indices)
 }
 
+/// Apron floodlight pools around a parked aircraft at night.
+/// Scenery lamp placements carry no light positions yet, so three
+/// mast lights around the stand stand in for them; without this
+/// the aircraft is a black silhouette on a black apron while the
+/// terminal windows burn. Fills only spotlight slots the aircraft
+/// effects left empty, fades out with speed and height so taxi
+/// and flight never carry the pools along.
+fn apron_floodlights(
+    slots: &mut [[[f32; 4]; 4]; 8],
+    camera: DVec3,
+    origin: DVec3,
+    sun_y: f32,
+    speed: f32,
+) {
+    let night = 1.0 - sky::daylight_factor(sun_y);
+    let parked = (1.0 - (speed / 4.0).clamp(0.0, 1.0))
+        * (1.0 - ((origin.y as f32 - 6.0) / 14.0).clamp(0.0, 1.0));
+    let intensity = 2600.0 * night.powf(1.5) * parked;
+    if intensity < 50.0 {
+        return;
+    }
+    let masts = [
+        (DVec3::new(38.0, 17.0, 30.0), [1.0, 0.93, 0.82]),
+        (DVec3::new(-42.0, 17.0, 26.0), [0.92, 0.96, 1.0]),
+        (DVec3::new(6.0, 18.0, -46.0), [1.0, 0.90, 0.78]),
+    ];
+    let mut masts = masts.into_iter();
+    for slot in slots.iter_mut() {
+        if slot[2][3] > 0.0 {
+            continue;
+        }
+        let Some((offset, colour)) = masts.next() else {
+            break;
+        };
+        let position = (origin + offset - camera).as_vec3();
+        *slot = [
+            [position.x, position.y, position.z, 70.0],
+            [0.0, -1.0, 0.0, 1.0],
+            [colour[0], colour[1], colour[2], intensity],
+            [1.0, 1.5, 1.0, 0.0],
+        ];
+    }
+}
+
 /// Camera velocity from the last frame, smoothed. Teleports and
 /// paused or rewound simulation time read as no motion, so rain
 /// does not lurch when the aircraft is repositioned.
@@ -1158,6 +1202,13 @@ impl Renderer {
                 weather.simulation_seconds,
             );
         }
+        apron_floodlights(
+            &mut camera_uniform.spotlights,
+            camera.position,
+            self.aircraft_origin,
+            sun.y,
+            speed,
+        );
         let has_clouds = weather
             .clouds
             .iter()
@@ -1619,6 +1670,36 @@ mod runway_tests {
                     .iter()
                     .all(|v| v.position.iter().all(|x| x.is_finite()))
             );
+        }
+    }
+
+    #[test]
+    fn twilight_curve_and_apron_floodlights_stay_in_bounds() {
+        // Sunset, civil end, nautical night, morning.
+        assert!((sky::daylight_factor(0.0) - 0.48).abs() < 0.03);
+        assert!(sky::daylight_factor(-0.105) < 0.05);
+        assert_eq!(sky::daylight_factor(-0.21), 0.0);
+        assert!(sky::daylight_factor(0.15) > 0.99);
+        let mut slots = [[[0.0; 4]; 4]; 8];
+        apron_floodlights(
+            &mut slots,
+            DVec3::ZERO,
+            DVec3::new(0.0, 3.0, 0.0),
+            -0.3,
+            0.0,
+        );
+        assert_eq!(slots.iter().filter(|slot| slot[2][3] > 0.0).count(), 3);
+        // Day, taxi speed and altitude all switch the pools off.
+        for (sun_y, speed, height) in [(0.5, 0.0, 3.0), (-0.3, 9.0, 3.0), (-0.3, 0.0, 80.0)] {
+            let mut slots = [[[0.0; 4]; 4]; 8];
+            apron_floodlights(
+                &mut slots,
+                DVec3::ZERO,
+                DVec3::new(0.0, height, 0.0),
+                sun_y,
+                speed,
+            );
+            assert!(slots.iter().all(|slot| slot[2][3] == 0.0));
         }
     }
 

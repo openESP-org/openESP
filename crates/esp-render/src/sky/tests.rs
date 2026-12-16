@@ -1868,7 +1868,7 @@ fn exposure_adapts_like_an_eye() {
     let dusk = target_exposure(0.0, 0.0, 50_000.0, false);
     let night = target_exposure(-0.3, 0.0, 50_000.0, false);
     assert!(noon < night && night < dusk, "{noon} {dusk} {night}");
-    assert!(night - noon < 2.6, "night stays night");
+    assert!(night - noon < 0.45, "night stays night: {noon} {night}");
     assert!(target_exposure(0.8, 1.0, 50_000.0, false) > noon);
     assert!(target_exposure(0.8, 0.0, 50_000.0, true) < noon);
     // Closing down into bright light is faster than opening into dark.

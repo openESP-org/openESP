@@ -8,6 +8,29 @@
 // (-1 cool to 1 warm). camera.photo2: gamma trim, dew 0..1,
 // surface width and height in pixels.
 
+// Twilight light level, 1 in full day and 0 at nautical night.
+// Illuminance falls about a hundredfold from sunset (400 lux) to
+// the end of civil twilight (3.4 lux at sun -6 degrees) and to
+// starlight by -18 degrees, so the ambient scale has to fall
+// steeply below the horizon, not linearly across it. The old
+// smoothstep still read 57 percent daylight at sunset and 31
+// percent at sun -2 degrees, which is why night looked like
+// morning. This curve reads about 0.48 at sunset, 0.20 at -3
+// degrees, 0.03 at civil end and 0 by -12 degrees, while staying
+// within a few percent of the old curve once the sun is up, so
+// morning and day do not move.
+fn daylight_factor(sun_y: f32) -> f32 {
+    let t = clamp((sun_y + 0.21) / 0.30, 0.0, 1.0);
+    let s = t * t * (3.0 - 2.0 * t);
+    return pow(s, 2.8);
+}
+
+// Full night for stars and city glow: nothing before civil
+// twilight is well under way, complete by nautical night.
+fn night_factor(sun_y: f32) -> f32 {
+    return 1.0 - smoothstep(-0.21, -0.07, sun_y);
+}
+
 fn agx_sigmoid(x: vec3<f32>) -> vec3<f32> {
     let x2 = x * x;
     let x4 = x2 * x2;
@@ -57,10 +80,14 @@ fn photo_grade(colour_in: vec3<f32>) -> vec3<f32> {
 // grey. That asymmetry is most of what makes fog read as air.
 fn haze_colour(ray: vec3<f32>) -> vec3<f32> {
     let sun = normalize(camera.sun.xyz);
-    let daylight = smoothstep(-0.105, 0.087, sun.y);
-    var colour = mix(vec3(0.0025, 0.0035, 0.0060), vec3(0.44, 0.54, 0.66), daylight);
-    let night = 1.0 - smoothstep(-0.14, -0.02, sun.y);
-    colour += vec3(0.030, 0.017, 0.007) * night * exp(-max(ray.y, 0.0) * 7.0);
+    let daylight = daylight_factor(sun.y);
+    // Fog colour tracks horizon sky radiance, which falls faster
+    // than surface ambient through twilight; the extra power is
+    // what stops the white band behind the tree line at dusk.
+    var colour = mix(vec3(0.0008, 0.0011, 0.0019), vec3(0.50, 0.58, 0.66),
+        pow(daylight, 1.6));
+    let night = night_factor(sun.y);
+    colour += vec3(0.009, 0.0055, 0.0022) * night * exp(-max(ray.y, 0.0) * 6.0);
     let mu = dot(ray, sun);
     // Henyey-Greenstein forward lobe, g 0.65, scaled to a glow
     // rather than a second sun.
@@ -71,10 +98,10 @@ fn haze_colour(ray: vec3<f32>) -> vec3<f32> {
     colour += sun_tint * phase * 0.16 * daylight
         * (0.35 + 0.65 * exp(-max(sun.y, 0.0) * 5.0));
     if camera.moon.w > 0.01 {
-        let night = 1.0 - smoothstep(-0.12, 0.02, sun.y);
+        let night = night_factor(sun.y);
         let moon_mu = max(dot(ray, normalize(camera.moon.xyz)), 0.0);
         colour += vec3(0.55, 0.65, 0.85) * pow(moon_mu, 8.0)
-            * camera.moon.w * night * 0.05;
+            * camera.moon.w * night * 0.02;
     }
     return colour;
 }
