@@ -57,6 +57,16 @@ pub(super) fn render_state(
         },
         moon: [0.0; 4],
         season: 0.0,
+        wiper: read(variables, "OPENESP WIPER", "number").unwrap_or(2.0),
+        repellent: read(variables, "OPENESP RAIN REPELLENT", "number").unwrap_or(0.0),
+        condensation: {
+            let temp = read(variables, "AMBIENT TEMPERATURE", "celsius");
+            let dew = read(variables, "AMBIENT DEWPOINT", "celsius");
+            match (temp, dew) {
+                (Some(temp), Some(dew)) => (1.0 - (temp - dew).max(0.0) / 6.0).clamp(0.0, 1.0),
+                _ => read(variables, "OPENESP CONDENSATION", "number").unwrap_or(0.0),
+            }
+        },
     }
 }
 

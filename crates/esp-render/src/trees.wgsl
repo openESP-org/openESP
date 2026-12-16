@@ -16,6 +16,7 @@ struct Camera {
     photo2: vec4<f32>,
     interact: vec4<f32>,
     interact2: vec4<f32>,
+    rain2: vec4<f32>,
 }
 struct Trees {
     // Snapped centre (x, z), radius in metres, fade 0..1.

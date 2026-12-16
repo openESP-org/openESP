@@ -16,6 +16,7 @@ struct Camera {
     photo2: vec4<f32>,
     interact: vec4<f32>,
     interact2: vec4<f32>,
+    rain2: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 // Reduced-resolution cloud colour (premultiplied) and mean cloud

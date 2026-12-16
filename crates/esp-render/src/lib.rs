@@ -591,6 +591,7 @@ impl Renderer {
                 photo2: [1.0, 0.0, 0.0, 0.0],
                 interact: [0.0; 4],
                 interact2: [0.0; 4],
+                rain2: [2.0, 0.0, 0.0, 0.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
