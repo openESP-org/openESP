@@ -319,6 +319,18 @@ pub enum MouseEvent {
 }
 
 impl MouseEvent {
+    /// MOUSE_* flag bits passed to DLL gauge mouse callbacks.
+    pub fn dll_flags(self) -> u32 {
+        match self {
+            Self::LeftSingle => 0x2000_0000,
+            Self::LeftRelease => 0x0002_0000,
+            Self::LeftDrag => 0x0080_0000,
+            Self::DownRepeat => 0x0020_0000,
+            Self::WheelUp => 0x0000_4000,
+            Self::WheelDown => 0x0000_2000,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::LeftSingle => "LeftSingle",
@@ -564,8 +576,7 @@ impl PanelImage {
     }
 
     /// Forward a click in panel pixels to executing DLL gauges.
-    /// Returns true when a gauge mouse rect handled it; rects are
-    /// not walked yet, so this currently logs and returns false.
+    /// Returns true when a gauge mouse rect handled it.
     pub fn dll_mouse(&mut self, x: f64, y: f64, flags: u32, host: &mut impl Host) -> bool {
         let mut handled = false;
         for slot in &self.dll_slots {

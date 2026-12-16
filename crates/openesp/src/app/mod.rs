@@ -270,6 +270,22 @@ impl App {
             Some(CockpitTarget::Panel(name, x, y)) => Some((name, x, y)),
             _ => None,
         };
+        // DLL gauges get first shot at panel clicks; XML mouse
+        // areas handle whatever they do not claim.
+        if let Some((name, x, y)) = &panel_hit {
+            let handled = self
+                .aircraft
+                .as_mut()
+                .and_then(|aircraft| aircraft.panel_images.get_mut(name))
+                .map(|panel| panel.dll_mouse(*x, *y, event.dll_flags(), &mut self.variables))
+                .unwrap_or(false);
+            if handled {
+                if event == MouseEvent::LeftSingle {
+                    self.pressed_panel = Some((name.clone(), Vec::new(), [*x, *y]));
+                }
+                return Ok(());
+            }
+        }
         let target = if event == MouseEvent::LeftRelease {
             self.repeat_at = None;
             self.pressed_panel.take()
