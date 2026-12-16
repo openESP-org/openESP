@@ -168,7 +168,7 @@ fn merged_value<'a>(config: &'a Config, section: &str, key: &str) -> Option<&'a 
         .filter(|(name, _)| name.is_some_and(|name| name.eq_ignore_ascii_case(section)))
         .flat_map(|(_, properties)| properties.iter())
         .filter_map(|(name, value)| name.eq_ignore_ascii_case(key).then_some(value))
-        .last()
+        .next_back()
 }
 
 fn envelope(

@@ -579,7 +579,7 @@ mod tests {
             materials: vec![],
             lods: vec![],
             animations: vec![
-                animation("g3", 1, 2),
+                animation("q7", 1, 2),
                 animation("5", 2, 2),
                 animation("5", 3, 7),
             ],
@@ -588,7 +588,7 @@ mod tests {
             visibility: vec![esp_assets::animation::Visibility {
                 default_visible: true,
                 source: Some(Source::Code {
-                    expression: "g3".into(),
+                    expression: "q7".into(),
                     lag: None,
                 }),
             }],
@@ -610,7 +610,7 @@ mod tests {
         assert_eq!(state.transforms[2].transform_point3(Vec3::ZERO), Vec3::ZERO);
         assert_eq!(state.visible, [true, true, true]);
         assert_eq!(state.diagnostics.len(), 3, "{:?}", state.diagnostics);
-        assert!(state.diagnostics[0].contains("unsupported calculator token g3"));
+        assert!(state.diagnostics[0].contains("unsupported calculator token q7"));
         assert!(state.diagnostics[1].contains("model visibility 0"));
         assert!(state.diagnostics[2].contains("track kind 7"));
     }

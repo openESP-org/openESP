@@ -850,14 +850,14 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                 Ok(text) => text,
                 Err(error) => {
                     report_once(format!("gauge {}: {error}", gauge.reference));
-                    return Ok((None, None, None));
+                    return Ok((None, None, Some("has unusable gauge XML")));
                 }
             };
             let document = match Gauge::parse(text) {
                 Ok(document) => document,
                 Err(error) => {
                     report_once(format!("gauge {}: {error}", gauge.reference));
-                    return Ok((None, None, None));
+                    return Ok((None, None, Some("has unusable gauge XML")));
                 }
             };
             let macros = gauge_macros(&document);
@@ -872,20 +872,14 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                         .find(|node| node.has_tag_name("Frequency"))
                         .map(esp_formats::gauge::text_content)
                 });
-                let frequency = match frequency
+                // An invalid frequency degrades to updating every
+                // frame instead of dropping the update entirely.
+                let frequency = frequency
                     .map(|text| text.trim().parse::<u32>())
                     .transpose()
-                {
-                    Ok(frequency) if frequency != Some(0) => frequency,
-                    _ => {
-                        report_once(format!(
-                            "gauge update {}: invalid frequency; update skipped, gauge continues",
-                            gauge.reference
-                        ));
-                        omitted_elements += 1;
-                        continue;
-                    }
-                };
+                    .ok()
+                    .flatten()
+                    .filter(|frequency| *frequency != 0);
                 let source = node
                     .children()
                     .find(|node| node.has_tag_name("Script"))

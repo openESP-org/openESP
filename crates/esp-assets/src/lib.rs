@@ -235,7 +235,7 @@ fn short_name_match(entries: &[(String, PathBuf)], wanted: &str) -> Option<PathB
                     .is_none_or(|(_, ext)| alias.rsplit_once('.').map(|(_, e)| e) == Some(ext))
         })
         .collect();
-    candidates.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    candidates.sort_by_key(|a| a.0.to_ascii_uppercase());
     let (entry_name, entry_path) = candidates.get(index - 1)?;
     let alias = dos_short_alias(entry_name, index);
     (alias == wanted
