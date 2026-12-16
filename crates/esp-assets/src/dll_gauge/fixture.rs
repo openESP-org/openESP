@@ -413,3 +413,309 @@ fn assemble(
     bytes[data_raw..data_raw + data.len()].copy_from_slice(&data);
     bytes
 }
+
+fn dib(width: i32, height: i32, pixel: impl Fn(i32, i32) -> [u8; 3]) -> Vec<u8> {
+    let row = (width as usize * 3).div_ceil(4) * 4;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&40u32.to_le_bytes());
+    bytes.extend_from_slice(&width.to_le_bytes());
+    bytes.extend_from_slice(&height.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&24u16.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&((row * height as usize) as u32).to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 16]);
+    for y in (0..height).rev() {
+        let start = bytes.len();
+        for x in 0..width {
+            let [r, g, b] = pixel(x, y);
+            bytes.extend_from_slice(&[b, g, r]);
+        }
+        bytes.resize(start + row, 0);
+    }
+    bytes
+}
+
+/// Element chain gauge: static background, needle driven by an
+/// airspeed calculator callback with a nonlinearity table, a
+/// string callback, an icon frame, and a mouse rect callback.
+pub fn synthetic_element_gauge() -> Vec<u8> {
+    let mut rdata: Vec<u8> = Vec::new();
+    let rva_of = |rdata: &mut Vec<u8>, bytes: &[u8]| -> u32 {
+        let rva = RDATA + rdata.len() as u32;
+        rdata.extend_from_slice(bytes);
+        rva
+    };
+    let str_name = rva_of(&mut rdata, b"elements\0");
+    let str_code = rva_of(&mut rdata, b"(A:AIRSPEED INDICATED,knots)\0");
+    while !rdata.len().is_multiple_of(8) {
+        rdata.push(0);
+    }
+    let one = rva_of(&mut rdata, &1.0f64.to_le_bytes());
+
+    // Bitmap resources 100 background, 101 needle, 102 icon strip.
+    let bitmaps = [
+        dib(8, 8, |_, _| [20, 30, 90]),
+        dib(48, 8, |x, y| {
+            if (3..5).contains(&y) && x > 2 {
+                [255, 0, 0]
+            } else {
+                [0, 0, 0]
+            }
+        }),
+        dib(
+            24,
+            12,
+            |x, _| if x < 12 { [0, 200, 0] } else { [240, 220, 0] },
+        ),
+    ];
+    while !rdata.len().is_multiple_of(4) {
+        rdata.push(0);
+    }
+    let resource_dir = RDATA + rdata.len() as u32;
+    // root(16+8) type dir(16+24) three lang dirs(16+8 each)
+    // three data entries(16 each), then bitmap bytes.
+    let root = rdata.len();
+    rdata.resize(root + 24 + 40 + 3 * 24 + 3 * 16, 0);
+    let mut bitmap_rvas = Vec::new();
+    for bitmap in &bitmaps {
+        bitmap_rvas.push((RDATA + rdata.len() as u32, bitmap.len() as u32));
+        rdata.extend_from_slice(bitmap);
+    }
+    let put = |rdata: &mut Vec<u8>, at: usize, value: u32| {
+        rdata[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let put16 = |rdata: &mut Vec<u8>, at: usize, value: u16| {
+        rdata[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    };
+    put16(&mut rdata, root + 14, 1); // one id entry
+    put(&mut rdata, root + 16, 2); // RT_BITMAP
+    put(&mut rdata, root + 20, 0x8000_0000 | 24);
+    put16(&mut rdata, root + 24 + 14, 3);
+    for index in 0..3 {
+        let entry = root + 24 + 16 + index * 8;
+        put(&mut rdata, entry, 100 + index as u32);
+        put(
+            &mut rdata,
+            entry + 4,
+            0x8000_0000 | (64 + index as u32 * 24),
+        );
+        let lang = root + 64 + index * 24;
+        put16(&mut rdata, lang + 14, 1);
+        put(&mut rdata, lang + 16, 0);
+        put(&mut rdata, lang + 20, 136 + index as u32 * 16);
+        let data_entry = root + 136 + index * 16;
+        put(&mut rdata, data_entry, bitmap_rvas[index].0);
+        put(&mut rdata, data_entry + 4, bitmap_rvas[index].1);
+    }
+    let resource_size = RDATA + rdata.len() as u32 - resource_dir;
+
+    // Exports, same shape as the base fixture.
+    while !rdata.len().is_multiple_of(4) {
+        rdata.push(0);
+    }
+    let export_dir = RDATA + rdata.len() as u32;
+    rdata.resize(rdata.len() + 40, 0);
+    let import_table = DATA;
+    let linkage = DATA + 0x20;
+    let functions_rva = RDATA + rdata.len() as u32;
+    rdata.extend_from_slice(&import_table.to_le_bytes());
+    rdata.extend_from_slice(&linkage.to_le_bytes());
+    let names_rva = RDATA + rdata.len() as u32;
+    rdata.resize(rdata.len() + 8, 0);
+    let ordinals_rva = RDATA + rdata.len() as u32;
+    rdata.extend_from_slice(&0u16.to_le_bytes());
+    rdata.extend_from_slice(&1u16.to_le_bytes());
+    let name_import = rva_of(&mut rdata, b"ImportTable\0");
+    let name_linkage = rva_of(&mut rdata, b"Linkage\0");
+    let dll_name = rva_of(&mut rdata, b"elements.gau\0");
+    let at = (export_dir - RDATA) as usize;
+    rdata[at + 12..at + 16].copy_from_slice(&dll_name.to_le_bytes());
+    rdata[at + 16..at + 20].copy_from_slice(&1u32.to_le_bytes());
+    rdata[at + 20..at + 24].copy_from_slice(&2u32.to_le_bytes());
+    rdata[at + 24..at + 28].copy_from_slice(&2u32.to_le_bytes());
+    rdata[at + 28..at + 32].copy_from_slice(&functions_rva.to_le_bytes());
+    rdata[at + 32..at + 36].copy_from_slice(&names_rva.to_le_bytes());
+    rdata[at + 36..at + 40].copy_from_slice(&ordinals_rva.to_le_bytes());
+    let names_at = (names_rva - RDATA) as usize;
+    rdata[names_at..names_at + 4].copy_from_slice(&name_import.to_le_bytes());
+    rdata[names_at + 4..names_at + 8].copy_from_slice(&name_linkage.to_le_bytes());
+
+    // .data layout.
+    let header = DATA + 0x80;
+    let list_var = DATA + 0x180;
+    let bg = DATA + 0x200;
+    let needle = DATA + 0x400;
+    let string = DATA + 0x600;
+    let icon = DATA + 0x800;
+    let next_bg = DATA + 0xa00;
+    let nonlinearity = DATA + 0xb00;
+    let mouse = DATA + 0xc00;
+
+    // Code.
+    let mut asm = Asm::new();
+    let entry_rva = TEXT;
+    asm.emit(&[0xb8, 1, 0, 0, 0, 0xc3]);
+    let init_rva = TEXT + asm.code.len() as u32;
+    asm.emit(&[0xc3]);
+    let callback_rva = init_rva;
+    // needle callback: calculator airspeed into local, return it
+    let needle_cb = TEXT + asm.code.len() as u32;
+    asm.emit(&[0x48, 0x83, 0xec, 56]);
+    asm.rip(&[0x48, 0x8d, 0x0d], str_code);
+    asm.emit(&[0x48, 0x8d, 0x54, 0x24, 0x20]);
+    asm.emit(&[0x4d, 0x31, 0xc0, 0x4d, 0x31, 0xc9]);
+    panels_call(&mut asm, import_table, 40);
+    asm.emit(&[0xf2, 0x0f, 0x10, 0x44, 0x24, 0x20]);
+    asm.emit(&[0x48, 0x83, 0xc4, 56, 0xc3]);
+    // string callback: write "ELEM" into buffer at element+236
+    let string_cb = TEXT + asm.code.len() as u32;
+    asm.emit(&[0x48, 0x8b, 0x81]);
+    asm.emit(&228u32.to_le_bytes()); // mov rax, [rcx+228]
+    asm.emit(&[0xc7, 0x00]);
+    asm.emit(b"ELEM");
+    asm.emit(&[0xc6, 0x40, 0x04, 0x00]); // mov byte [rax+4], 0
+    asm.emit(&[0x66, 0x0f, 0xef, 0xc0, 0xc3]); // pxor xmm0, xmm0; ret
+    // icon callback: return 1.0
+    let icon_cb = TEXT + asm.code.len() as u32;
+    asm.rip(&[0xf2, 0x0f, 0x10, 0x05], one);
+    asm.emit(&[0xc3]);
+    // mouse callback: trigger_key_event(0x1234, 7), return 1
+    let mouse_cb = TEXT + asm.code.len() as u32;
+    asm.emit(&[0x48, 0x83, 0xec, 40]);
+    asm.emit(&[0xb9]);
+    asm.emit(&0x1234u32.to_le_bytes());
+    asm.emit(&[0xba, 7, 0, 0, 0]);
+    panels_call(&mut asm, import_table, 14);
+    asm.emit(&[0xb8, 1, 0, 0, 0, 0x48, 0x83, 0xc4, 40, 0xc3]);
+    let code = asm.finish();
+
+    // Relocations for every .data pointer slot.
+    let mut reloc_slots: Vec<u32> = vec![
+        linkage + 4,
+        linkage + 12,
+        linkage + 32,
+        header + 4,
+        header + 12,
+        header + 124,
+        header + 132,
+        list_var,
+        bg + 48,
+        next_bg,
+        next_bg + 8,
+        next_bg + 16,
+        next_bg + 24,
+        needle + 76 + 32,
+        needle + 76 + 72,
+        string + 76 + 144,
+        icon + 76 + 32,
+        mouse + 64 + 40,
+    ];
+    reloc_slots.sort_unstable();
+    while !rdata.len().is_multiple_of(4) {
+        rdata.push(0);
+    }
+    let reloc_rva = RDATA + rdata.len() as u32;
+    rdata.extend_from_slice(&DATA.to_le_bytes());
+    rdata.extend_from_slice(&((8 + reloc_slots.len() * 2) as u32).to_le_bytes());
+    for slot in &reloc_slots {
+        rdata.extend_from_slice(&((10u16 << 12) | (slot - DATA) as u16).to_le_bytes());
+    }
+    let reloc_size = RDATA + rdata.len() as u32 - reloc_rva;
+
+    let mut data = vec![0u8; 0x1000];
+    let put32 = |data: &mut Vec<u8>, rva: u32, value: u32| {
+        let at = (rva - DATA) as usize;
+        data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let put64 = |data: &mut Vec<u8>, rva: u32, value: u64| {
+        let at = (rva - DATA) as usize;
+        data[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    };
+    let ptr = |rva: u32| BASE + u64::from(rva);
+    put32(&mut data, import_table, 0x0f);
+    put32(&mut data, linkage, 0x13);
+    put64(&mut data, linkage + 4, ptr(init_rva));
+    put64(&mut data, linkage + 12, ptr(init_rva));
+    put32(&mut data, linkage + 28, 0x0000_0900);
+    put64(&mut data, linkage + 32, ptr(header));
+    put32(&mut data, header, 700);
+    put64(&mut data, header + 4, ptr(str_name));
+    put64(&mut data, header + 12, ptr(list_var));
+    put32(&mut data, header + 80, 80);
+    put64(&mut data, header + 124, ptr(mouse));
+    put64(&mut data, header + 132, ptr(callback_rva));
+    put64(&mut data, list_var, ptr(bg));
+
+    // Background static, next list holds needle, string, icon.
+    put32(&mut data, bg, 0);
+    put32(&mut data, bg + 4, 100);
+    put64(&mut data, bg + 48, ptr(next_bg));
+    put64(&mut data, next_bg, ptr(needle));
+    put64(&mut data, next_bg + 8, ptr(string));
+    put64(&mut data, next_bg + 16, ptr(icon));
+    // Needle pivot 128,128, ofs 8,8, source MODULE_VAR_NONE.
+    put32(&mut data, needle, 1);
+    put32(&mut data, needle + 4, 101);
+    put32(&mut data, needle + 8, 64);
+    put32(&mut data, needle + 12, 64);
+    put32(&mut data, needle + 24, 4);
+    put32(&mut data, needle + 28, 4);
+    put32(&mut data, needle + 64, 1);
+    put32(&mut data, needle + 76, u32::MAX);
+    put64(&mut data, needle + 76 + 32, ptr(needle_cb));
+    put64(&mut data, needle + 76 + 72, ptr(nonlinearity));
+    // Nonlinearity: 0 at top, 100 right, 200 bottom.
+    for (index, (x, y, value)) in [(64, 14, 0.0f64), (114, 64, 100.0), (64, 114, 200.0)]
+        .iter()
+        .enumerate()
+    {
+        let at = nonlinearity + index as u32 * 24;
+        put32(&mut data, at, *x as u32);
+        put32(&mut data, at + 4, *y as u32);
+        put64(&mut data, at + 8, value.to_bits());
+    }
+    // String at 10,220, size 100x24, white on black.
+    put32(&mut data, string, 2);
+    put32(&mut data, string + 8, 5);
+    put32(&mut data, string + 12, 100);
+    put32(&mut data, string + 76, u32::MAX);
+    put32(&mut data, string + 76 + 168, 100);
+    put32(&mut data, string + 76 + 172, 24);
+    put32(&mut data, string + 76 + 192, 0x00ff_ffff);
+    put32(&mut data, string + 76 + 196, 0);
+    put64(&mut data, string + 76 + 144, ptr(string_cb));
+    // Icon strip at 200,10, two frames.
+    put32(&mut data, icon, 4);
+    put32(&mut data, icon + 4, 102);
+    put32(&mut data, icon + 8, 90);
+    put32(&mut data, icon + 12, 5);
+    put32(&mut data, icon + 76, u32::MAX);
+    put64(&mut data, icon + 76 + 32, ptr(icon_cb));
+    put32(&mut data, icon + 76 + 60, 2);
+    // Mouse rect: header entry plus one child. Layout in
+    // element::mouse_rect; child covers the whole gauge.
+    put32(&mut data, mouse, 0);
+    let child = mouse + 64;
+    put32(&mut data, child, 1);
+    put32(&mut data, child + 4, 0);
+    put32(&mut data, child + 8, 0);
+    put32(&mut data, child + 12, 128);
+    put32(&mut data, child + 16, 128);
+    put32(&mut data, child + 20, 0x2000_0000);
+    put64(&mut data, child + 40, ptr(mouse_cb));
+    put32(&mut data, mouse + 128, 3);
+
+    let mut bytes = assemble(
+        code, rdata, data, entry_rva, 0, export_dir, reloc_rva, reloc_size,
+    );
+    // Resource directory is data directory index 2.
+    let optional = 0x84 + 20;
+    let at = optional + 112 + 2 * 8;
+    bytes[at..at + 4].copy_from_slice(&resource_dir.to_le_bytes());
+    bytes[at + 4..at + 8].copy_from_slice(&resource_size.to_le_bytes());
+    // No imports in this fixture.
+    let at = optional + 112 + 8;
+    bytes[at..at + 8].copy_from_slice(&[0u8; 8]);
+    bytes
+}

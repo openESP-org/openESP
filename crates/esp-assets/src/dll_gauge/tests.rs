@@ -1,17 +1,25 @@
-use super::{LoadedModule, analyze, fixture::synthetic_gauge};
+use super::{
+    LoadedModule, analyze,
+    fixture::{synthetic_element_gauge, synthetic_gauge},
+};
 use esp_script::{Error, Host, Reference, Value};
 use std::{collections::HashMap, path::Path};
 
 #[derive(Default)]
 struct TestHost {
     vars: HashMap<String, f64>,
+    airspeed: f64,
 }
 
 impl Host for TestHost {
     fn read(&mut self, reference: &Reference) -> Result<Value, Error> {
         match reference.category {
             'A' if reference.name.eq_ignore_ascii_case("AIRSPEED INDICATED") => {
-                Ok(Value::Number(120.0))
+                Ok(Value::Number(if self.airspeed == 0.0 {
+                    120.0
+                } else {
+                    self.airspeed
+                }))
             }
             'L' => Ok(Value::Number(
                 self.vars
@@ -144,4 +152,68 @@ fn analyze_real_module() {
     let bytes = std::fs::read(&path).unwrap();
     let report = analyze(&bytes).unwrap();
     println!("{path}: {report:#?}");
+}
+
+#[test]
+fn element_chain_draws_and_needle_moves() {
+    let bytes = synthetic_element_gauge();
+    let mut module =
+        LoadedModule::load_bytes(Path::new("elements.gau").to_path_buf(), &bytes).expect("load");
+    assert!(module.has_gauge("elements"), "{:?}", module.log());
+    let mut host = TestHost::default();
+    module.set_canvas_size("elements", 128, 128);
+    module.update_gauge("elements", &mut host);
+    let image = module.canvas("elements").expect("canvas");
+    // Static background.
+    assert_eq!(image.get_pixel(5, 5).0, [20, 30, 90, 255]);
+    // Icon frame 1 is the yellow half of the strip.
+    assert_eq!(image.get_pixel(95, 10).0, [240, 220, 0, 255]);
+    // String callback text on black box.
+    let white = image
+        .pixels()
+        .filter(|pixel| pixel.0 == [255, 255, 255, 255])
+        .count();
+    assert!(white > 10, "string pixels: {white}");
+    // Needle at 120 knots sits past horizontal, red below axis.
+    let red = |image: &image::RgbaImage| {
+        image
+            .enumerate_pixels()
+            .filter(|(_, _, pixel)| pixel.0 == [255, 0, 0, 255])
+            .map(|(x, y, _)| (x as i32, y as i32))
+            .collect::<Vec<_>>()
+    };
+    let before = red(&image);
+    assert!(before.len() > 50, "needle pixels: {}", before.len());
+    let tip_before = before.iter().max_by_key(|(x, y)| x + y).copied();
+
+    // Slower airspeed swings the needle up.
+    host.airspeed = 20.0;
+    module.update_gauge("elements", &mut host);
+    let image = module.canvas("elements").expect("canvas");
+    let after = red(&image);
+    assert!(after.len() > 50, "needle pixels: {}", after.len());
+    let tip_after = after.iter().min_by_key(|(_, y)| *y).copied();
+    assert_ne!(tip_before, tip_after, "needle did not move");
+
+    // Mouse rect callback queues its key event.
+    assert!(module.mouse("elements", 50, 50, 0x2000_0000, &mut host));
+    assert_eq!(module.take_key_events(), [(0x1234, 7)]);
+    // Outside the rect and wrong flags do not hit.
+    assert!(!module.mouse("elements", 200, 50, 0x2000_0000, &mut host));
+    assert!(!module.mouse("elements", 50, 50, 0x8000_0000, &mut host));
+}
+
+#[test]
+fn pre_update_gates_to_18hz() {
+    let bytes = synthetic_gauge();
+    let mut module =
+        LoadedModule::load_bytes(Path::new("synthetic.gau").to_path_buf(), &bytes).expect("load");
+    let mut host = TestHost::default();
+    module.set_canvas_size("synthetic", 256, 256);
+    module.update_gauge_due("synthetic", &mut host, true);
+    module.update_gauge_due("synthetic", &mut host, false);
+    module.update_gauge_due("synthetic", &mut host, false);
+    assert_eq!(host.vars.get("SYNTHETIC COUNT"), Some(&1.0));
+    module.update_gauge_due("synthetic", &mut host, true);
+    assert_eq!(host.vars.get("SYNTHETIC COUNT"), Some(&2.0));
 }

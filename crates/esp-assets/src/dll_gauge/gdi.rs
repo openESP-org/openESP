@@ -123,6 +123,52 @@ fn new_dc(image: Canvas) -> Dc {
 
 /// The DC a gauge draws into: its canvas while a callback runs,
 /// a scratch image otherwise so stray drawing cannot crash.
+pub fn canvas_dc(state: &mut super::ModuleState, canvas: Canvas) -> usize {
+    state.gdi.alloc(Object::Dc(Box::new(new_dc(canvas))))
+}
+
+/// Draw text directly into a canvas for element strings.
+pub fn draw_text(
+    state: &mut super::ModuleState,
+    canvas: &mut RgbaImage,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: [u8; 4],
+    height: i32,
+) {
+    let height = height.abs().clamp(8, 128);
+    if let Some(font) = state.gdi.font() {
+        use ab_glyph::{Font, PxScale, ScaleFont};
+        let scaled = font.as_scaled(PxScale::from(height as f32));
+        let mut pen_x = x as f32;
+        let baseline = y as f32 + scaled.ascent();
+        for ch in text.chars() {
+            let glyph = scaled.scaled_glyph(ch);
+            let advance = scaled.h_advance(glyph.id);
+            if let Some(outlined) = font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                outlined.draw(|gx, gy, coverage| {
+                    if coverage > 0.05 {
+                        put(
+                            canvas,
+                            pen_x as i32 + bounds.min.x as i32 + gx as i32,
+                            baseline as i32 + bounds.min.y as i32 + gy as i32,
+                            color,
+                        );
+                    }
+                });
+            }
+            pen_x += advance;
+        }
+    } else {
+        let cell = (height / 2).max(4);
+        for (index, _) in text.chars().enumerate() {
+            fill_rect(canvas, x + index as i32 * cell, y, cell - 1, height, color);
+        }
+    }
+}
+
 fn gauge_dc() -> usize {
     with_state(|state| {
         let canvas = state
@@ -537,7 +583,7 @@ extern "win64" fn set_bk_mode(dc: usize, mode: i32) -> i32 {
     mode
 }
 
-fn draw_text(dc: usize, x: i32, y: i32, text: &str) -> i32 {
+fn draw_text_dc(dc: usize, x: i32, y: i32, text: &str) -> i32 {
     with_state(|state| {
         let font = state.gdi.font();
         let Some(dc) = state.gdi.dc(dc) else {
@@ -611,7 +657,7 @@ extern "win64" fn text_out_a(dc: usize, x: i32, y: i32, text: *const u8, count: 
     if count >= 0 {
         text.truncate(count as usize);
     }
-    draw_text(dc, x, y, &text)
+    draw_text_dc(dc, x, y, &text)
 }
 
 extern "win64" fn text_out_w(dc: usize, x: i32, y: i32, text: *const u16, count: i32) -> i32 {
@@ -621,7 +667,7 @@ extern "win64" fn text_out_w(dc: usize, x: i32, y: i32, text: *const u16, count:
     if count >= 0 {
         text = text.chars().take(count as usize).collect();
     }
-    draw_text(dc, x, y, &text)
+    draw_text_dc(dc, x, y, &text)
 }
 
 fn text_extent(text: &str, size: *mut i32) -> i32 {

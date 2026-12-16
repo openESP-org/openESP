@@ -3,7 +3,7 @@
 //! get a logging trap stub, so a gauge calling one is named in
 //! the log instead of jumping through a null pointer.
 
-use super::{ModuleState, loader, shim_string, with_state};
+use super::{ModuleState, element, loader, shim_string, with_state};
 use anyhow::Result;
 use esp_script::{Host, Program, Reference, Value};
 
@@ -102,8 +102,17 @@ pub fn fill_panels(state: &mut ModuleState) {
     for (index, slot) in state.panels.iter_mut().enumerate() {
         *slot = match index {
             0 => is_panel_window_visible_ident as *const () as usize,
-            2..=9 => element_list as *const () as usize,
-            10..=12 => mouse_list as *const () as usize,
+            2 => element_list_0 as *const () as usize,
+            3 => element_list_1 as *const () as usize,
+            4 => element_list_2 as *const () as usize,
+            5 => element_list_3 as *const () as usize,
+            6 => element_list_4 as *const () as usize,
+            7 => element_list_5 as *const () as usize,
+            8 => element_list_6 as *const () as usize,
+            9 => element_list_7 as *const () as usize,
+            10 => mouse_list_install as *const () as usize,
+            11 => mouse_list_register as *const () as usize,
+            12 => mouse_list_unregister as *const () as usize,
             13 | 21 | 22 | 35 => panel_window as *const () as usize,
             14 | 48 => trigger_key_event as *const () as usize,
             15 => register_var_by_name as *const () as usize,
@@ -122,7 +131,8 @@ pub fn fill_panels(state: &mut ModuleState) {
             38 => get_gauge_flags as *const () as usize,
             40 => execute_calculator_code as *const () as usize,
             41 => format_calculator_string as *const () as usize,
-            42 | 43 => get_enum as *const () as usize,
+            42 => get_units_enum as *const () as usize,
+            43 => get_aircraft_var_enum as *const () as usize,
             44 => aircraft_varget as *const () as usize,
             49 => register_key_event_handler as *const () as usize,
             50 => unregister_key_event_handler as *const () as usize,
@@ -187,20 +197,40 @@ extern "win64" fn is_panel_window_visible_ident(_panel_id: u32) -> i32 {
 /// strings) is not walked yet. Gauges that draw through elements
 /// get their callback and variables, and draw nothing until the
 /// element layouts are implemented. Logged once per module.
-extern "win64" fn element_list(_element: usize, _extra: usize) {
+macro_rules! element_list_fn {
+    ($name:ident, $action:expr) => {
+        extern "win64" fn $name(element: usize, _extra: usize) {
+            element::list_action($action, element);
+        }
+    };
+}
+element_list_fn!(element_list_0, 0);
+element_list_fn!(element_list_1, 1);
+element_list_fn!(element_list_2, 2);
+element_list_fn!(element_list_3, 3);
+element_list_fn!(element_list_4, 4);
+element_list_fn!(element_list_5, 5);
+element_list_fn!(element_list_6, 6);
+element_list_fn!(element_list_7, 7);
+
+extern "win64" fn mouse_list_install(rect: usize, gauge: usize, _size: usize) {
     with_state(|state| {
-        if state.missing_called.insert("element list".into()) {
-            state.note("element list routines are not implemented yet".into());
+        if gauge != 0 {
+            state.current_gauge_header = gauge;
+        }
+        state.mouse_rects.retain(|(header, _)| *header != gauge);
+        if rect != 0 {
+            state.mouse_rects.push((gauge, rect));
         }
     });
 }
 
-extern "win64" fn mouse_list(_rect: usize, _gauge: usize, _size: usize) {
-    with_state(|state| {
-        if state.missing_called.insert("mouse list".into()) {
-            state.note("mouse list routines are not implemented yet".into());
-        }
-    });
+extern "win64" fn mouse_list_register(rect: usize, gauge: usize, _size: usize) {
+    mouse_list_install(rect, gauge, 0);
+}
+
+extern "win64" fn mouse_list_unregister(_rect: usize, gauge: usize, _size: usize) {
+    with_state(|state| state.mouse_rects.retain(|(header, _)| *header != gauge));
 }
 
 extern "win64" fn panel_window(_id: u32) -> i32 {
@@ -221,16 +251,71 @@ extern "win64" fn register_var_by_name(var: usize, var_type: i32, name: *const u
 }
 
 extern "win64" fn initialize_var(module_var: usize) {
-    // Token id based lookup needs the gauges.h token table, which
-    // is not mapped yet; named variables below cover gauges that
-    // initialize by name.
     if module_var != 0 {
+        with_state(|state| refresh_module_var(state, module_var));
+    }
+}
+
+/// MODULE_VAR packed layout: id at 0, var_ptr at 4, var_type at
+/// 12, var_value at 16, var_old at 24. Token ids map through
+/// the token table; named variables through the L: store;
+/// MODULE_VAR_NONE and unknown ids keep the gauge-set value.
+pub fn refresh_module_var(state: &mut ModuleState, module_var: usize) {
+    if module_var == 0 {
+        return;
+    }
+    let value = if let Some(name) = state.module_var_names.get(&module_var).cloned() {
+        Some(read_named(state, &name))
+    } else {
+        let id = unsafe { std::ptr::read_unaligned(module_var as *const i32) };
+        token_value(state, id)
+    };
+    if let Some(value) = value {
         unsafe {
-            std::ptr::write_unaligned((module_var + 8) as *mut f64, 0.0);
-            std::ptr::write_unaligned((module_var + 16) as *mut f64, 0.0);
-            std::ptr::write_unaligned((module_var + 24) as *mut usize, 0);
+            let old = std::ptr::read_unaligned((module_var + 16) as *const f64);
+            std::ptr::write_unaligned((module_var + 24) as *mut f64, old);
+            std::ptr::write_unaligned((module_var + 16) as *mut f64, value);
         }
     }
+}
+
+/// Token variable ids in gauges.h order for the common flight,
+/// engine and systems variables, mapped to simvar references.
+/// Unknown ids return None and are logged once by lookup_var.
+fn token_reference(id: i32) -> Option<(&'static str, &'static str, f64)> {
+    TOKEN_TABLE
+        .iter()
+        .find(|(token, _, _, _)| *token == id)
+        .map(|(_, name, units, scale)| (*name, *units, *scale))
+}
+
+fn token_value(state: &mut ModuleState, id: i32) -> Option<f64> {
+    if id == 1 {
+        // TICK18 counts at 18 Hz; host elapsed is not tracked
+        // here, so report update count via named store.
+        let count = match state
+            .named_vars
+            .iter_mut()
+            .find(|(name, _)| name == "__tick18")
+        {
+            Some((_, value)) => {
+                *value += 1.0;
+                *value
+            }
+            None => {
+                state.named_vars.push(("__tick18".into(), 1.0));
+                1.0
+            }
+        };
+        return Some(count);
+    }
+    let (name, units, scale) = token_reference(id)?;
+    let host = state.host.map(|host| host.0)?;
+    let reference = Reference::new('A', name, Some(units));
+    unsafe { (*host).read(&reference) }
+        .ok()
+        .and_then(|value| value.number().ok())
+        .map(|value| value * scale)
 }
 
 extern "win64" fn initialize_var_by_name(module_var: usize, name: *const u8) {
@@ -254,15 +339,15 @@ extern "win64" fn lookup_var(module_var: usize) {
         return;
     }
     with_state(|state| {
-        let Some(name) = state.module_var_names.get(&module_var).cloned() else {
-            return;
-        };
-        let value = read_named(state, &name);
-        unsafe {
-            let old = std::ptr::read_unaligned((module_var + 8) as *const f64);
-            std::ptr::write_unaligned((module_var + 16) as *mut f64, old);
-            std::ptr::write_unaligned((module_var + 8) as *mut f64, value);
+        let id = unsafe { std::ptr::read_unaligned(module_var as *const i32) };
+        if !state.module_var_names.contains_key(&module_var)
+            && id >= 0
+            && token_reference(id).is_none()
+            && state.missing_called.insert(format!("token {id}"))
+        {
+            state.note(format!("token variable id {id} is not mapped yet"));
         }
+        refresh_module_var(state, module_var);
     });
 }
 
@@ -514,19 +599,73 @@ extern "win64" fn format_calculator_string(
     1
 }
 
-extern "win64" fn get_enum(_name: *const u8) -> i32 {
-    // Enum tables for units and simvars are not mapped; gauges
-    // using aircraft_varget by enum get zero and a log line.
-    -1
+extern "win64" fn get_units_enum(name: *const u8) -> i32 {
+    let Some(name) = (unsafe { shim_string(name) }) else {
+        return -1;
+    };
+    with_state(|state| {
+        let key = name.trim().to_ascii_lowercase();
+        match state.units.iter().position(|unit| *unit == key) {
+            Some(index) => index as i32,
+            None => {
+                state.units.push(key);
+                state.units.len() as i32 - 1
+            }
+        }
+    })
+    .unwrap_or(-1)
 }
 
-extern "win64" fn aircraft_varget(_simvar: i32, _units: i32, _index: i32) -> f64 {
+extern "win64" fn get_aircraft_var_enum(name: *const u8) -> i32 {
+    let Some(name) = (unsafe { shim_string(name) }) else {
+        return -1;
+    };
     with_state(|state| {
-        if state.missing_called.insert("aircraft_varget".into()) {
-            state.note("aircraft_varget by enum is not mapped yet".into());
+        let key = name.trim().to_ascii_uppercase();
+        match state.aircraft_vars.iter().position(|var| *var == key) {
+            Some(index) => index as i32,
+            None => {
+                state.aircraft_vars.push(key);
+                state.aircraft_vars.len() as i32 - 1
+            }
         }
-    });
-    0.0
+    })
+    .unwrap_or(-1)
+}
+
+extern "win64" fn aircraft_varget(simvar: i32, units: i32, index: i32) -> f64 {
+    with_state(|state| {
+        let Some(name) = state.aircraft_vars.get(simvar as usize).cloned() else {
+            if state
+                .missing_called
+                .insert(format!("aircraft_varget {simvar}"))
+            {
+                state.note(format!(
+                    "aircraft_varget enum {simvar} was never registered by name"
+                ));
+            }
+            return 0.0;
+        };
+        let unit = state
+            .units
+            .get(units as usize)
+            .cloned()
+            .unwrap_or_else(|| "number".into());
+        let name = if index > 0 {
+            format!("{name}:{index}")
+        } else {
+            name
+        };
+        let Some(host) = state.host.map(|host| host.0) else {
+            return 0.0;
+        };
+        let reference = Reference::new('A', &name, Some(&unit));
+        unsafe { (*host).read(&reference) }
+            .ok()
+            .and_then(|value| value.number().ok())
+            .unwrap_or(0.0)
+    })
+    .unwrap_or(0.0)
 }
 
 extern "win64" fn register_key_event_handler(handler: usize, userdata: usize) {
@@ -544,3 +683,58 @@ extern "win64" fn unregister_key_event_handler(handler: usize, userdata: usize) 
 extern "win64" fn is_master() -> i32 {
     1
 }
+
+/// (token id, simvar name, units, scale). Ids count from
+/// MODULE_VAR_NONE in the SDK GAUGE_TOKEN declaration order.
+/// Scales convert simvar units to token units where they
+/// differ, for example flap and gear positions are 0..16383.
+static TOKEN_TABLE: &[(i32, &str, &str, f64)] = &[
+    (60, "SIM ON GROUND", "bool", 1.0),
+    (61, "AIRSPEED INDICATED", "knots", 1.0),
+    (64, "AIRSPEED MACH", "mach", 20480.0),
+    (65, "VERTICAL SPEED", "meters per second", 256.0),
+    (73, "PLANE ALTITUDE", "meters", 1.0),
+    (75, "KOHLSMAN SETTING MB", "millibars", 1.0),
+    (76, "KOHLSMAN SETTING HG", "inHg", 1.0),
+    (77, "PLANE PITCH DEGREES", "degrees", 1.0),
+    (78, "ATTITUDE INDICATOR PITCH DEGREES", "degrees", 1.0),
+    (79, "PLANE BANK DEGREES", "degrees", 1.0),
+    (80, "ATTITUDE INDICATOR BANK DEGREES", "degrees", 1.0),
+    (81, "PLANE HEADING DEGREES MAGNETIC", "degrees", 1.0),
+    (82, "MAGVAR", "degrees", 1.0),
+    (86, "PLANE HEADING DEGREES TRUE", "degrees", 1.0),
+    (103, "AUTOPILOT MASTER", "bool", 1.0),
+    (107, "AUTOPILOT HEADING LOCK DIR", "degrees", 1.0),
+    (109, "AUTOPILOT ALTITUDE LOCK VAR", "feet", 1.0),
+    (116, "AUTOPILOT AIRSPEED HOLD VAR", "knots", 1.0),
+    (135, "ENG N1 RPM:1", "percent", 1.0),
+    (136, "ENG N2 RPM:1", "percent", 1.0),
+    (137, "ENG FUEL FLOW GPH:1", "gallons per hour", 1.0),
+    (138, "ENG FUEL FLOW PPH:1", "pounds per hour", 1.0),
+    (170, "ENG N1 RPM:2", "percent", 1.0),
+    (171, "ENG N2 RPM:2", "percent", 1.0),
+    (267, "NUMBER OF ENGINES", "number", 1.0),
+    (323, "BRAKE PARKING POSITION", "position", 16383.0),
+    (325, "SPOILERS HANDLE POSITION", "position", 16383.0),
+    (328, "FLAPS HANDLE PERCENT", "percent over 100", 16383.0),
+    (331, "GEAR HANDLE POSITION", "position", 16383.0),
+    (332, "GEAR CENTER POSITION", "position", 16383.0),
+    (333, "GEAR LEFT POSITION", "position", 16383.0),
+    (334, "GEAR RIGHT POSITION", "position", 16383.0),
+    (390, "RECIP ENG RPM:1", "rpm", 1.0),
+    (
+        558,
+        "GENERAL ENG THROTTLE LEVER POSITION:1",
+        "position",
+        1.0,
+    ),
+    (614, "RADIO HEIGHT", "feet", 1.0),
+    (624, "TURB ENG N1:1", "percent", 1.0),
+    (625, "TURB ENG N2:1", "percent", 1.0),
+    (630, "TURB ENG EPR:1", "number", 1.0),
+    (631, "TURB ENG ITT:1", "celsius", 1.0),
+    (638, "TURB ENG FUEL FLOW PPH:1", "pounds per hour", 1.0),
+    (643, "TURB ENG N1:2", "percent", 1.0),
+    (644, "TURB ENG N2:2", "percent", 1.0),
+    (700, "PROP RPM:1", "rpm", 1.0),
+];

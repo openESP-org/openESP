@@ -32,6 +32,10 @@ impl Image {
         self.base
     }
 
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
     pub fn contains(&self, address: usize) -> bool {
         address >= self.base && address < self.base.saturating_add(self.size)
     }
