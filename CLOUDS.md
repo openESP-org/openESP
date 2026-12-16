@@ -84,3 +84,60 @@ the showcase folder, no photos in the repo):
 Still missing: authored weather map, time-sliced light volume,
 froxel fog, condensation over the wing, windshield droplets
 in cloud. Cloud shadows remain a per-fragment solar integral.
+
+Third pass (muse-clouds4), after the CB silhouette render was
+rejected as concerning. It was: the convective layer was a
+broken coverage field around the camera, no tower, no anvil,
+crunchy dithered edges. Deeper structure study of the supplied
+files (config hierarchy and changelog only, no values or code
+copied) mapped the pipeline logic worth borrowing:
+
+- Layers overlap by role. Convective cloud sits on its own
+  layer over the main layer, and a storm is split into core
+  and top types, each with its own altitude band. One type
+  cannot be both tower and anvil.
+- Every type carries two altitude curves: a coverage curve
+  (footprint width over height) and a density curve (how
+  opaque the body is over height). Shape comes from the
+  curves first, noise second.
+- Weather maps and painter tiles decide where formations are;
+  base noise shapes the body, detail noise only erodes it.
+  Erosion depth and edge hardness are per type: deep and
+  hard for convective walls, shallow and soft for decks and
+  anvil rims.
+- Lighting separates single scattering (two phase terms) from
+  multiple scattering (two more, plus a per-type brightness
+  cap so thin cloud does not glow), with a light march of
+  bounded distance and a shared light volume, updated in
+  time slices, feeding cloud shadow, ambient and particles
+  from one occlusion field.
+- Stepping is adaptive (base step, max step, growth factor)
+  with signed-distance empty-space skipping, blue-noise
+  jitter, temporal accumulation whose strength grows with
+  distance, and upscaling that rejects pixelation when thin
+  cloud crosses thick cloud.
+- Effects hang off coverage thresholds: particle fields,
+  droplets, lightning and wet surfaces all key on the same
+  coverage field the density uses, so rain, spray and
+  puddles agree with the cloud overhead. Flow maps and curl
+  noise advect detail; upward scroll makes towers boil.
+
+Our implementation of the missing pieces, own WGSL and noise:
+convective cells on a coarse jittered grid with a coverage
+curve (wide base, narrow tower, downwind anvil shelf),
+density curve (denser aloft, thinner anvil), overshooting
+dome, mammatus under the shelf, rain core and virga gated by
+the cell, and the cell gate as empty-space skip. Grain fixes
+are shared, not CB-only: detail octaves filter by pixel
+footprint as well as march step, march jitter decorrelates
+per frame so temporal accumulation averages it instead of
+baking dither into edges, light-march start offset is
+quantised coarsely, the bilateral upsample range widened,
+temporal weight raised with a tighter history clamp, and
+the multi-scatter floor lowered so flanks shade blue-grey
+instead of flat white. Ambient dims under heavy cover.
+
+Still missing: authored weather map and painter tiles, a
+real time-sliced light volume (shadow and ambient still
+integrate per fragment), froxel fog, coverage-gated
+particles and droplets in cloud.

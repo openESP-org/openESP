@@ -555,7 +555,7 @@ impl Sky {
                     previous.position[2],
                     0.0,
                 ];
-                uniform.temporal[2] = 0.72;
+                uniform.temporal[2] = 0.80;
             }
         }
         self.previous = Some(PreviousFrame {

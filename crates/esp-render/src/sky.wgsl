@@ -283,8 +283,8 @@ fn stored_clouds(uv: vec2<f32>) -> StoredCloud {
                 // or dark texel cannot persist at full strength.
                 let clamped = clamp(
                     history.colour,
-                    result - vec4(0.18, 0.18, 0.18, 0.16),
-                    result + vec4(0.18, 0.18, 0.18, 0.16),
+                    result - vec4(0.11, 0.11, 0.11, 0.10),
+                    result + vec4(0.11, 0.11, 0.11, 0.10),
                 );
                 result = mix(result, clamped, camera.temporal.z * agreement);
             }
