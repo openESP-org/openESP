@@ -164,7 +164,9 @@ fn cloud_cell(position: vec3<f32>, local: f32, coverage: f32) -> CloudCell {
 // Octaves finer than the step fade to their mean instead of
 // aliasing: at grazing angles the far steps are kilometres long,
 // and point samples there saturate into hard horizon streaks.
-fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
+// style = (density, edge width, detail, brightness) multipliers
+// from an imported cloud config; all 1 for built-in clouds.
+fn cloud_density(position: vec3<f32>, layer: vec4<f32>, style: vec4<f32>, filter_m: f32) -> f32 {
     let local = (position.y - layer.x) / layer.y;
     let convective = layer.w;
     // Precipitation shafts hang below a convective base; every
@@ -190,6 +192,7 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
     var density_scale = mix(clamp(sqrt(700.0 / layer.y), 0.55, 1.05), 0.30, cirrus);
     density_scale = mix(density_scale, 2.70, convective);
     density_scale = mix(density_scale, 1.10, deck);
+    density_scale *= style.x;
     // Convective cells gate everything below, including the far
     // mean field, so a distant storm stays one tower on the
     // horizon instead of a uniform grey band.
@@ -255,7 +258,7 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
         scale.z *= cell_scale;
         scale.y = mix(scale.y, 0.00095, smoothstep(1800.0, 4200.0, layer.y));
     }
-    var p = position * scale + vec3(17.3, 11.7, 29.1);
+    var p = position * scale * style.z + vec3(17.3, 11.7, 29.1);
     // Detail advects upward through a convective tower so it
     // boils and grows; other types drift with the layer only.
     p.y -= convective * camera.world.z * 0.004;
@@ -333,7 +336,7 @@ fn cloud_density(position: vec3<f32>, layer: vec4<f32>, filter_m: f32) -> f32 {
         + convective * smoothstep(0.72, 0.92, local) * 0.16;
     edge_width = mix(edge_width, 0.16, deck);
     edge_width = mix(edge_width, 0.17, alto);
-    edge_width = mix(edge_width, 0.34, cirrus);
+    edge_width = mix(edge_width, 0.34, cirrus) * style.y;
     var shape = cloud_remap(shape_noise, threshold, threshold + edge_width);
     shape = shape * shape * (3.0 - 2.0 * shape);
     shape = pow(shape, mix(1.30, 0.85, cirrus));
@@ -541,7 +544,7 @@ fn cloud_sunlight(position: vec3<f32>, sun: vec3<f32>) -> f32 {
         let step = (end - start) / 4.0;
         for (var j = 0; j < 4; j += 1) {
             let p = origin + sun * (start + (f32(j) + 0.5) * step);
-            optical_depth += cloud_density(p, layer, max(step * 1.1, 550.0)) * step * CLOUD_EXTINCTION;
+            optical_depth += cloud_density(p, layer, camera.cloud_style[i], max(step * 1.1, 550.0)) * step * CLOUD_EXTINCTION;
             if optical_depth > 4.0 { return exp(-optical_depth); }
         }
     }
@@ -570,7 +573,7 @@ fn cloud_light_depth(position: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, inde
     for (var j = 0; j < 7; j += 1) {
         let step = reach * (0.07 + 0.055 * f32(j));
         let p = position + dir * (travelled + step * 0.5);
-        depth += cloud_density(p, layer, max(step * 1.6, 850.0)) * step * CLOUD_EXTINCTION;
+        depth += cloud_density(p, layer, camera.cloud_style[index], max(step * 1.6, 850.0)) * step * CLOUD_EXTINCTION;
         travelled += step;
         if depth > 5.0 { return depth; }
     }
@@ -584,7 +587,7 @@ fn cloud_light_depth(position: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, inde
         let other_step = (end - start) / 2.0;
         for (var j = 0; j < 2; j += 1) {
             let p = position + dir * (start + (f32(j) + 0.5) * other_step);
-            depth += cloud_density(p, other, max(other_step * 1.6, 850.0)) * other_step * CLOUD_EXTINCTION;
+            depth += cloud_density(p, other, camera.cloud_style[k], max(other_step * 1.6, 850.0)) * other_step * CLOUD_EXTINCTION;
             if depth > 5.0 { return depth; }
         }
     }
@@ -724,7 +727,7 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
         // alias into speckle, whatever the step size is.
         let footprint = distance * 0.0026 * max(camera.temporal.w, 1.0);
         let filter_m = max(step * 0.65, footprint);
-        let density = cloud_density(position, layer, filter_m);
+        let density = cloud_density(position, layer, camera.cloud_style[index], filter_m);
         if density <= 0.001 { continue; }
         // Only the nearest metres fade, so wisps stream past the
         // cockpit and the core whites out instead of a hard wall
@@ -764,7 +767,7 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
                     // Wide, heavily filtered sample: a narrow one
                     // sparkles as the noise crosses the flank.
                     let ahead = cloud_density(
-                        position + sun * 1100.0, layer, 1400.0);
+                        position + sun * 1100.0, layer, camera.cloud_style[index], 1400.0);
                     turret = exp(-ahead * 1.10);
                 }
                 light += cloud_scatter_light(mu, depth, tint, sky_ambient)
@@ -826,6 +829,7 @@ fn cloud_layer(ray: vec3<f32>, sun: vec3<f32>, layer: vec4<f32>, index: i32, max
             // the scene; the old fill made the whole stem pale.
             light *= mix(0.30, 1.0, smoothstep(0.02, 0.58, local));
         }
+        light *= camera.cloud_style[index].w;
         // Soft shoulder on cloud light: a near-sun cumulus core
         // used to blow to a featureless white blob while the
         // storm top stayed dim; compress only the excess.

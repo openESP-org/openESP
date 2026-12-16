@@ -75,6 +75,20 @@ pub(crate) struct Arguments {
     pub(crate) gamma: f64,
     #[arg(long = "cloud-resolution", default_value = "half", value_parser = parse_cloud_resolution, help = "Cloud march resolution: full, half, or quarter")]
     pub(crate) cloud_divisor: u32,
+    #[arg(
+        long = "blackrack-path",
+        help = "Your own Blackrack/EVE volumetric cloud install (KSP root, GameData, or StockVolumetricClouds folder); its cloud layer character maps onto the built-in renderer, nothing is bundled or copied"
+    )]
+    pub(crate) blackrack_path: Option<PathBuf>,
+    #[arg(
+        long = "blackrack-report",
+        requires = "blackrack_path",
+        help = "Print what the Blackrack/EVE import found and mapped, then exit"
+    )]
+    pub(crate) blackrack_report: bool,
+    /// Mapped layers from --blackrack-path, filled in at startup.
+    #[arg(skip)]
+    pub(crate) blackrack_layers: [Option<esp_render::CloudLayer>; 3],
     #[arg(long, value_parser = parse_utc_time, help = "Set starting UTC time as HH:MM or HH:MM:SS")]
     pub(crate) utc_time: Option<f64>,
     #[arg(

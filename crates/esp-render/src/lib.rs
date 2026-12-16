@@ -8,6 +8,7 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 mod autogen;
+pub mod blackrack;
 pub mod camera;
 mod draw;
 mod dynamic;
@@ -44,7 +45,7 @@ const SKY_SHADER: &str = concat!(
 );
 pub use overlay::Overlay;
 pub use placements::{Beacon, EffectParticle, EffectPlacement, Placements, Windsock};
-pub use sky::{CloudLayer, PhotoSettings, Weather, season};
+pub use sky::{CloudLayer, CloudStyle, PhotoSettings, Weather, season};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -578,6 +579,7 @@ impl Renderer {
                 photo2: [1.0, 0.0, 0.0, 0.0],
                 interact: [0.0; 4],
                 interact2: [0.0; 4],
+                cloud_style: [[1.0; 4]; 3],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });

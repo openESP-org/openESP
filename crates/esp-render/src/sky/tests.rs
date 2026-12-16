@@ -280,6 +280,7 @@ fn sky_uniform(
         photo2: [1.0, 0.0, 0.0, 0.0],
         interact: [0.0; 4],
         interact2: [0.0; 4],
+        cloud_style: [[1.0; 4]; 3],
     }
 }
 
@@ -2268,6 +2269,96 @@ fn cloud_showcase_offscreen() {
             "cloud {set} {name}: mean {mean:.1} blacks {blacks:.3} p5 {p5} p95 {p95} clip {clipped:.4} divisor {divisor} {:.1}s",
             started.elapsed().as_secs_f32()
         );
+        assert!(mean > 2.0 && mean < 245.0, "{name} mean {mean}");
+        image::save_buffer(
+            dir.join(format!("{name}.png")),
+            &image,
+            1280,
+            640,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
+}
+
+/// Built-in clouds against the same framing with style mapped
+/// from a user's own Blackrack/EVE install. Set
+/// OPENESP_BLACKRACK_PATH to the install; renders land in
+/// openesp-showcase/blackrack/. Nothing from the install is
+/// copied into the repo; the images are our renderer.
+#[test]
+#[ignore = "requires a GPU adapter and OPENESP_BLACKRACK_PATH"]
+fn blackrack_mapped_comparison() {
+    let path = std::env::var("OPENESP_BLACKRACK_PATH").expect("OPENESP_BLACKRACK_PATH");
+    let imported = crate::blackrack::import(std::path::Path::new(&path)).expect("import");
+    eprintln!("{}", imported.report);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../openesp-showcase/blackrack");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut offscreen = Offscreen::new(1280, 640);
+    offscreen.set_divisor(2);
+    // Same framing as the cb-airliner showcase scene.
+    let camera = glam::DVec3::new(0.0, 10200.0, 0.0);
+    let target = glam::DVec3::new(0.0, 9850.0, 1000.0);
+    let sun = [-0.70, 0.42, -0.58, 10200.0];
+    let builtin = [
+        [900.0, 9800.0, 0.35, 1.0],
+        [1200.0, 4200.0, 0.50, 0.0],
+        [8600.0, 1100.0, 0.15, 0.0],
+    ];
+    // In flight with live weather, weather decides base and
+    // coverage and the import only carries layer character, so
+    // that combination is rendered too.
+    let mapped_style = imported.layers.map(|layer| {
+        layer.map_or([1.0; 4], |layer| {
+            [
+                layer.style.density,
+                layer.style.edge,
+                layer.style.detail,
+                layer.style.brightness,
+            ]
+        })
+    });
+    for (name, layers, style) in [
+        ("cb-airliner-builtin", builtin, [[1.0; 4]; 3]),
+        ("cb-airliner-mapped-style", builtin, mapped_style),
+        (
+            "cb-airliner-mapped",
+            imported.layers.map(|layer| {
+                layer.map_or([0.0; 4], |layer| {
+                    [
+                        layer.base_msl as f32,
+                        layer.style.thickness_m,
+                        layer.coverage as f32,
+                        f32::from(layer.convective),
+                    ]
+                })
+            }),
+            imported.layers.map(|layer| {
+                layer.map_or([1.0; 4], |layer| {
+                    [
+                        layer.style.density,
+                        layer.style.edge,
+                        layer.style.detail,
+                        layer.style.brightness,
+                    ]
+                })
+            }),
+        ),
+    ] {
+        let mut uniform = sky_uniform(camera, target, sun, layers);
+        uniform.cloud_style = style;
+        uniform.world[0] = 8195.0;
+        uniform.world[1] = 143.0;
+        let coverage = layers.iter().map(|c| c[2]).fold(0.0, f32::max);
+        uniform.photo[0] = target_exposure(sun[1], coverage, 60_000.0, false);
+        let mut image = offscreen.render_temporal(&uniform);
+        for _ in 0..7 {
+            uniform.world[2] += 0.016;
+            image = offscreen.render_temporal(&uniform);
+        }
+        let mean = luminance(&image);
+        eprintln!("blackrack {name}: mean {mean:.1}");
         assert!(mean > 2.0 && mean < 245.0, "{name} mean {mean}");
         image::save_buffer(
             dir.join(format!("{name}.png")),
