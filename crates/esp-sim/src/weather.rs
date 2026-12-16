@@ -63,8 +63,10 @@ pub fn precipitation(variables: &mut Variables) -> [f64; 2] {
     })
 }
 
-/// Approximate visible liquid moisture from the reported cloud layer and rain.
-pub fn icing_moisture(variables: &mut Variables, altitude_msl: f64, origin_msl: f64) -> f64 {
+/// Reported cloud layers as (base MSL, top MSL, coverage,
+/// convective). Depth follows the renderer: a convective cell
+/// towers, a scattered layer has cumulus depth, overcast is a deck.
+fn cloud_layers(variables: &mut Variables) -> Vec<(f64, f64, f64, bool)> {
     let read = |variables: &mut Variables, name: &str, unit: &str| {
         variables
             .read(&Reference::new('A', name, Some(unit)))
@@ -72,24 +74,61 @@ pub fn icing_moisture(variables: &mut Variables, altitude_msl: f64, origin_msl: 
             .and_then(|value| value.number().ok())
             .filter(|value| value.is_finite())
     };
-    let mut moisture = 0.0f64;
-    let mut lowest_base = None::<f64>;
-    for (base_name, cover_name) in [
-        ("OPENESP CLOUD BASE:1", "OPENESP CLOUD COVER:1"),
-        ("OPENESP CLOUD BASE:2", "OPENESP CLOUD COVER:2"),
-        ("OPENESP CLOUD BASE:3", "OPENESP CLOUD COVER:3"),
-    ] {
-        let base = read(variables, base_name, "meters");
-        let coverage = read(variables, cover_name, "number");
+    let mut layers = Vec::new();
+    for index in 1..=3 {
+        let base = read(variables, &format!("OPENESP CLOUD BASE:{index}"), "meters");
+        let coverage = read(variables, &format!("OPENESP CLOUD COVER:{index}"), "number");
+        let convective = read(
+            variables,
+            &format!("OPENESP CLOUD CONVECTIVE:{index}"),
+            "number",
+        )
+        .is_some_and(|value| value > 0.5);
         if let (Some(base), Some(coverage)) = (base, coverage)
             && coverage > 0.0
         {
-            lowest_base = Some(lowest_base.map_or(base, |old| old.min(base)));
-            if (base..=base + 600.0).contains(&altitude_msl) {
-                moisture = moisture.max(coverage.clamp(0.0, 1.0));
-            }
+            let depth = if convective {
+                4200.0
+            } else if base > 5500.0 {
+                600.0
+            } else if coverage > 0.9 {
+                650.0
+            } else {
+                1400.0
+            };
+            layers.push((base, base + depth, coverage.clamp(0.0, 1.0), convective));
         }
     }
+    layers
+}
+
+/// How deep in cloud the aircraft is, 0 clear to 1 in a convective
+/// core. Drives the in-cloud turbulence bump and icing moisture:
+/// entering cloud should be felt, not just seen.
+pub fn in_cloud(variables: &mut Variables, altitude_msl: f64) -> f64 {
+    cloud_layers(variables)
+        .into_iter()
+        .filter(|(base, top, _, _)| (*base..=*top).contains(&altitude_msl))
+        .map(|(_, _, coverage, convective)| {
+            if convective {
+                coverage.max(0.9)
+            } else {
+                coverage
+            }
+        })
+        .fold(0.0, f64::max)
+}
+
+/// Approximate visible liquid moisture from the reported cloud layer and rain.
+pub fn icing_moisture(variables: &mut Variables, altitude_msl: f64, origin_msl: f64) -> f64 {
+    let layers = cloud_layers(variables);
+    let lowest_base = layers
+        .iter()
+        .map(|layer| layer.0)
+        .fold(None, |old: Option<f64>, base| {
+            Some(old.map_or(base, |old| old.min(base)))
+        });
+    let mut moisture = in_cloud(variables, altitude_msl);
     if altitude_msl <= lowest_base.unwrap_or(origin_msl + 2000.0) {
         moisture = moisture.max(precipitation(variables)[0]);
     }
@@ -243,13 +282,22 @@ pub fn wind(variables: &mut Variables) -> Result<DVec3> {
         let blend = blend * blend * (3.0 - 2.0 * blend);
         wind = wind * (1.0 - blend) + aloft * blend;
     }
-    let turbulence = variables
+    let reported = variables
         .read(&Reference::new('A', "OPENESP TURBULENCE", Some("number")))
         .ok()
         .and_then(|value| value.number().ok())
         .filter(|value| value.is_finite())
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
+    // Inside cloud the air is working: cumulus bumps, a convective
+    // core throws the aircraft around. Felt on entry, gone on exit.
+    let altitude = variables
+        .read(&Reference::new('A', "PLANE ALTITUDE", Some("meters")))
+        .ok()
+        .and_then(|value| value.number().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+    let turbulence = reported.max(in_cloud(variables, altitude) * 0.75);
     if turbulence > 0.0 {
         // Mechanical turbulence fades with height above the surface;
         // a floor remains for convective conditions aloft.
@@ -357,9 +405,15 @@ mod tests {
         variables.set_number("OPENESP CLOUD BASE:1", "meters", 1000.0);
         variables.set_number("OPENESP CLOUD COVER:1", "number", 0.75);
         assert_eq!(icing_moisture(&mut variables, 1200.0, 0.0), 0.75);
-        assert_eq!(icing_moisture(&mut variables, 2000.0, 0.0), 0.0);
+        assert_eq!(icing_moisture(&mut variables, 2500.0, 0.0), 0.0);
         variables.set_number("OPENESP PRECIPITATION RAIN", "number", 0.6);
         assert_eq!(icing_moisture(&mut variables, 500.0, 0.0), 0.6);
+        // Cumulus depth is 1400 m, so 2000 m is inside, 2500 above.
+        assert_eq!(in_cloud(&mut variables, 2000.0), 0.75);
+        assert_eq!(in_cloud(&mut variables, 2500.0), 0.0);
+        variables.set_number("OPENESP CLOUD CONVECTIVE:1", "number", 1.0);
+        assert_eq!(in_cloud(&mut variables, 4000.0), 0.9);
+        assert_eq!(in_cloud(&mut variables, 6000.0), 0.0);
     }
 
     #[test]

@@ -174,7 +174,7 @@ fn grass_hash(p: vec2<f32>) -> f32 {
     let backlit = pow(max(dot(input.ray, sun), 0.0), 3.0);
     colour += vec3(0.20, 0.26, 0.06) * backlit * input.height * daylight
         * exp(-max(sun.y, 0.0) * 2.5);
-    colour *= mix(0.05, 1.0, daylight) * (0.40 + 0.60 * daylight);
+    colour *= mix(0.012, 1.0, daylight) * (0.40 + 0.60 * daylight);
     // Wet grass darkens and saturates; flattened blades read
     // darker still where the aircraft pressed them.
     colour *= 1.0 - 0.35 * camera.rain.w;
@@ -190,7 +190,7 @@ fn grass_hash(p: vec2<f32>) -> f32 {
     }
     if camera.moon.w > 0.01 {
         let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
-        colour += colour * vec3(0.55, 0.65, 0.85) * camera.moon.w * night * 0.6;
+        colour += colour * vec3(0.55, 0.65, 0.85) * camera.moon.w * night * 0.25;
     }
     let fade = grass.centre.w * (1.0 - smoothstep(grass.centre.z * 0.65, grass.centre.z, input.distance));
     if fade <= 0.01 { discard; }

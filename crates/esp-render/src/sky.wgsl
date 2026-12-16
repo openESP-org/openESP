@@ -114,7 +114,7 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         let star_hash = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
         let star = smoothstep(0.9975, 0.9995, star_hash)
             * smoothstep(0.45, 0.05, length(fract(ray * 220.0) - 0.5));
-        radiance += vec3(star * 0.55) * night * smoothstep(-0.05, 0.25, ray.y);
+        radiance += vec3(star * 0.55) * night * smoothstep(0.02, 0.35, ray.y);
         if camera.moon.w > 0.001 {
             // Terminator phase: local disc coordinates with x
             // toward the sun's projection, so the lit limb faces
@@ -157,11 +157,19 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         // line instead of a hard edge.
         let daylight = smoothstep(-0.105, 0.087, sun.y);
         let earth_colour = mix(
-            vec3(0.008, 0.012, 0.022),
+            vec3(0.0015, 0.0022, 0.0040),
             vec3(0.040, 0.075, 0.060),
             daylight,
         );
         colour = mix(colour, earth_colour, exp(-ground_distance / 90000.0) * 0.85);
+    }
+    // Light pollution: a warm gradient hugging the horizon at
+    // night, brightest where the air is thickest. This is the
+    // only thing that should lift a night horizon off black.
+    let pollution = 1.0 - smoothstep(-0.14, -0.02, sun.y);
+    if pollution > 0.001 {
+        let horizon = exp(-max(ray.y, 0.0) * 9.0) * smoothstep(-0.03, 0.01, ray.y);
+        colour += vec3(0.020, 0.013, 0.007) * horizon * pollution;
     }
     return colour;
 }
@@ -275,8 +283,8 @@ fn stored_clouds(uv: vec2<f32>) -> StoredCloud {
                 // or dark texel cannot persist at full strength.
                 let clamped = clamp(
                     history.colour,
-                    result - vec4(0.50, 0.50, 0.50, 0.45),
-                    result + vec4(0.50, 0.50, 0.50, 0.45),
+                    result - vec4(0.18, 0.18, 0.18, 0.16),
+                    result + vec4(0.18, 0.18, 0.18, 0.16),
                 );
                 result = mix(result, clamped, camera.temporal.z * agreement);
             }

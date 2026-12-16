@@ -216,10 +216,10 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
         let f = f0 + (vec3(1.0) - f0) * pow(1.0 - vh, 5.0);
         let specular = d * g * f / max(4.0 * nl * nv, 0.001);
         let diffuse = (vec3(1.0) - f) * (1.0 - metal) * colour.rgb / 3.14159265;
-        lit = colour.rgb * mix(0.025, 0.2, daylight) + (diffuse + specular) * sun_transmittance * nl * 2.0 * daylight * cloud_light;
+        lit = colour.rgb * mix(0.006, 0.2, daylight) + (diffuse + specular) * sun_transmittance * nl * 2.0 * daylight * cloud_light;
     } else {
         let diffuse_light = 0.65 * max(dot(n, normalize(camera.sun.xyz)),0.0) * daylight * cloud_light;
-        lit = colour.rgb * (mix(0.025, 0.35, daylight) + diffuse_light * sun_transmittance);
+        lit = colour.rgb * (mix(0.006, 0.35, daylight) + diffuse_light * sun_transmittance);
     }
     if camera.moon.w > 0.01 {
         let night = 1.0 - smoothstep(-0.12, 0.02, camera.sun.y);
@@ -356,7 +356,7 @@ fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec
                 let ring = (1.0 - smoothstep(0.0, 0.035, abs(d - radius))) * (1.0 - phase);
                 let fade = 1.0 - smoothstep(25.0, 80.0, distance);
                 lit += vec3(ring * camera.lighting.z * fade
-                    * mix(0.05, 0.30, daylight));
+                    * mix(0.010, 0.30, daylight));
             }
         }
     }

@@ -24,9 +24,16 @@ pub(super) fn render_state(
             &format!("OPENESP CLOUD COVER:{}", index + 1),
             "number",
         )?;
+        let convective = read(
+            variables,
+            &format!("OPENESP CLOUD CONVECTIVE:{}", index + 1),
+            "number",
+        )
+        .is_some_and(|value| value > 0.5);
         (coverage > 0.0).then_some(esp_render::CloudLayer {
             base_msl: base,
             coverage,
+            convective,
         })
     });
     esp_render::Weather {
@@ -132,10 +139,22 @@ pub(super) fn apply(variables: &mut Variables, report: &esp_weather::Observation
         variables.set_number("AMBIENT DEW POINT", "celsius", dewpoint);
     }
     if let Some(clouds) = &report.clouds {
-        for (index, (base_name, cover_name)) in [
-            ("OPENESP CLOUD BASE:1", "OPENESP CLOUD COVER:1"),
-            ("OPENESP CLOUD BASE:2", "OPENESP CLOUD COVER:2"),
-            ("OPENESP CLOUD BASE:3", "OPENESP CLOUD COVER:3"),
+        for (index, (base_name, cover_name, convective_name)) in [
+            (
+                "OPENESP CLOUD BASE:1",
+                "OPENESP CLOUD COVER:1",
+                "OPENESP CLOUD CONVECTIVE:1",
+            ),
+            (
+                "OPENESP CLOUD BASE:2",
+                "OPENESP CLOUD COVER:2",
+                "OPENESP CLOUD CONVECTIVE:2",
+            ),
+            (
+                "OPENESP CLOUD BASE:3",
+                "OPENESP CLOUD COVER:3",
+                "OPENESP CLOUD CONVECTIVE:3",
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -150,6 +169,11 @@ pub(super) fn apply(variables: &mut Variables, report: &esp_weather::Observation
                 cover_name,
                 "number",
                 layer.map_or(0.0, |layer| layer.coverage),
+            );
+            variables.set_number(
+                convective_name,
+                "number",
+                layer.map_or(0.0, |layer| f64::from(layer.convective)),
             );
         }
     }

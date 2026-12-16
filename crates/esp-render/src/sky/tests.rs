@@ -802,12 +802,14 @@ fn high_cloud_layer_is_thin_and_streaked_offscreen() {
 fn layer_thickness_towers_only_for_scattered_low_layers() {
     // FEW, SCT and BKN low layers get the full cumulus slab.
     for coverage in [0.19, 0.44, 0.75] {
-        assert_eq!(layer_thickness(660.0, coverage), 1400.0);
+        assert_eq!(layer_thickness(660.0, coverage, false), 1400.0);
     }
-    assert_eq!(layer_thickness(660.0, 1.0), 650.0);
-    assert_eq!(layer_thickness(8000.0, 0.44), 600.0);
-    let near_overcast = layer_thickness(660.0, 0.9);
+    assert_eq!(layer_thickness(660.0, 1.0, false), 650.0);
+    assert_eq!(layer_thickness(8000.0, 0.44, false), 600.0);
+    let near_overcast = layer_thickness(660.0, 0.9, false);
     assert!((650.0..1400.0).contains(&near_overcast));
+    // A reported CB towers regardless of coverage.
+    assert_eq!(layer_thickness(900.0, 0.44, true), 4200.0);
 }
 
 #[test]
@@ -1841,7 +1843,7 @@ fn exposure_adapts_like_an_eye() {
     let noon = target_exposure(0.8, 0.0, 50_000.0, false);
     let dusk = target_exposure(0.0, 0.0, 50_000.0, false);
     let night = target_exposure(-0.3, 0.0, 50_000.0, false);
-    assert!(noon < dusk && dusk < night, "{noon} {dusk} {night}");
+    assert!(noon < night && night < dusk, "{noon} {dusk} {night}");
     assert!(night - noon < 2.6, "night stays night");
     assert!(target_exposure(0.8, 1.0, 50_000.0, false) > noon);
     assert!(target_exposure(0.8, 0.0, 50_000.0, true) < noon);
@@ -1909,6 +1911,9 @@ fn photo_grade_showcase_offscreen() {
         uniform.lighting[1] = visibility;
         uniform.lighting[2] = rain;
         uniform.rain = [3.0, -9.0, 1.0, rain];
+        if name.starts_with("night") {
+            uniform.moon = [0.45, 0.62, 0.55, 0.95];
+        }
         let coverage = clouds.iter().map(|c| c[2]).fold(0.0, f32::max);
         uniform.photo[0] = target_exposure(sun[1], coverage, visibility, false);
         let image = offscreen.render(&uniform);
@@ -1931,6 +1936,277 @@ fn photo_grade_showcase_offscreen() {
             &image,
             1024,
             512,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn cloud_showcase_offscreen() {
+    // Before/after tuning renders. OPENESP_CLOUD_SET names the set
+    // folder under openesp-showcase/clouds (default "after").
+    let set = std::env::var("OPENESP_CLOUD_SET").unwrap_or_else(|_| "after".into());
+    let root = std::env::var("OPENESP_CLOUD_ROOT").unwrap_or_else(|_| "clouds".into());
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../openesp-showcase")
+        .join(&root)
+        .join(&set);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut offscreen = Offscreen::new(1280, 640);
+    let divisor: u32 = std::env::var("OPENESP_CLOUD_DIVISOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    offscreen.set_divisor(divisor);
+    let only = std::env::var("OPENESP_CLOUD_ONLY").unwrap_or_default();
+    // name, camera, target, sun dir + altitude, rain, layers, world offset
+    type Scene = (
+        &'static str,
+        [f64; 3],
+        [f64; 3],
+        [f32; 4],
+        f32,
+        [[f32; 4]; 3],
+        [f32; 2],
+    );
+    let scenes: [Scene; 18] = [
+        (
+            "cumulus-broken",
+            [0.0, 900.0, 0.0],
+            [300.0, 1250.0, 1000.0],
+            [0.72, 0.58, 0.38, 900.0],
+            0.0,
+            [[1200.0, 1400.0, 0.45, 0.0], [0.0; 4], [0.0; 4]],
+            [1800.0, -1200.0],
+        ),
+        (
+            "deck-above",
+            [0.0, 3200.0, 0.0],
+            [500.0, 1750.0, 1000.0],
+            [0.85, 0.38, 0.36, 3200.0],
+            0.0,
+            [[1200.0, 900.0, 0.97, 0.0], [0.0; 4], [0.0; 4]],
+            [0.0, 0.0],
+        ),
+        (
+            "sunset-layers",
+            [0.0, 1180.0, 0.0],
+            [920.0, 1250.0, 380.0],
+            [0.92, 0.10, 0.38, 1180.0],
+            0.0,
+            [
+                [900.0, 1100.0, 0.50, 0.0],
+                [7000.0, 600.0, 0.45, 0.0],
+                [0.0; 4],
+            ],
+            [0.0, 0.0],
+        ),
+        (
+            "cb-storm",
+            [0.0, 1500.0, 0.0],
+            [250.0, 2100.0, 1000.0],
+            [0.78, 0.45, 0.44, 1500.0],
+            0.6,
+            [[900.0, 4200.0, 0.55, 1.0], [0.0; 4], [0.0; 4]],
+            [0.0, 0.0],
+        ),
+        (
+            "cirrus-high",
+            [0.0, 6000.0, 0.0],
+            [500.0, 6800.0, 1000.0],
+            [0.80, 0.35, 0.48, 6000.0],
+            0.0,
+            [[7500.0, 600.0, 0.50, 0.0], [0.0; 4], [0.0; 4]],
+            [0.0, 0.0],
+        ),
+        (
+            "godrays-broken",
+            [0.0, 700.0, 0.0],
+            [900.0, 1050.0, 350.0],
+            [0.90, 0.22, 0.37, 700.0],
+            0.0,
+            [[1100.0, 1200.0, 0.62, 0.0], [0.0; 4], [0.0; 4]],
+            [0.0, 0.0],
+        ),
+        (
+            "fly-1-approach",
+            [0.0, 1050.0, 0.0],
+            [200.0, 1400.0, 1000.0],
+            [0.72, 0.58, 0.38, 1050.0],
+            0.0,
+            [[1200.0, 1400.0, 0.55, 0.0], [0.0; 4], [0.0; 4]],
+            [0.0, 0.0],
+        ),
+        (
+            "fly-2-edge",
+            [0.0, 1500.0, 0.0],
+            [200.0, 1550.0, 1000.0],
+            [0.72, 0.58, 0.38, 1500.0],
+            0.0,
+            [[1200.0, 1400.0, 0.55, 0.0], [0.0; 4], [0.0; 4]],
+            [-1400.0, 0.0],
+        ),
+        (
+            "fly-3-inside",
+            [0.0, 1700.0, 0.0],
+            [200.0, 1720.0, 1000.0],
+            [0.72, 0.58, 0.38, 1700.0],
+            0.0,
+            [[1200.0, 1400.0, 0.55, 0.0], [0.0; 4], [0.0; 4]],
+            [-2600.0, 0.0],
+        ),
+        (
+            "fly-4-core",
+            [0.0, 1850.0, 0.0],
+            [200.0, 1860.0, 1000.0],
+            [0.72, 0.58, 0.38, 1850.0],
+            0.0,
+            [[1200.0, 1400.0, 0.75, 0.0], [0.0; 4], [0.0; 4]],
+            [-3900.0, 0.0],
+        ),
+        (
+            "overcast-below",
+            [0.0, 300.0, 0.0],
+            [300.0, 650.0, 1000.0],
+            [0.60, 0.65, 0.47, 300.0],
+            0.3,
+            [[800.0, 900.0, 0.97, 0.0], [0.0; 4], [0.0; 4]],
+            [0.0, 0.0],
+        ),
+        (
+            "night-airfield-sky",
+            [0.0, 130.0, 0.0],
+            [300.0, 220.0, 1000.0],
+            [-0.40, -0.28, 0.60, 130.0],
+            0.0,
+            [[1800.0, 900.0, 0.30, 0.0], [0.0; 4], [0.0; 4]],
+            [0.0, 0.0],
+        ),
+        (
+            "night-overcast-glow",
+            [0.0, 300.0, 0.0],
+            [300.0, 520.0, 1000.0],
+            [-0.40, -0.35, 0.60, 300.0],
+            0.0,
+            [[900.0, 800.0, 0.95, 0.0], [0.0; 4], [0.0; 4]],
+            [0.0, 0.0],
+        ),
+        // Isolated convective tower seen from clear air, so the
+        // silhouette, anvil and virga are framed, not the core.
+        (
+            "cb-silhouette",
+            [0.0, 1500.0, 0.0],
+            [200.0, 1950.0, 1000.0],
+            [0.78, 0.42, 0.46, 1500.0],
+            0.0,
+            [[1000.0, 4600.0, 0.18, 1.0], [0.0; 4], [0.0; 4]],
+            [6000.0, 0.0],
+        ),
+        (
+            "cb-lightning",
+            [0.0, 1500.0, 0.0],
+            [200.0, 1950.0, 1000.0],
+            [0.30, -0.06, 0.95, 1500.0],
+            0.4,
+            [[1000.0, 4600.0, 0.30, 1.0], [0.0; 4], [0.0; 4]],
+            [6000.0, 0.0],
+        ),
+        (
+            "altocumulus",
+            [0.0, 2900.0, 0.0],
+            [350.0, 3400.0, 1000.0],
+            [0.72, 0.55, 0.42, 2900.0],
+            0.0,
+            [[3400.0, 500.0, 0.55, 0.0], [0.0; 4], [0.0; 4]],
+            [0.0, 0.0],
+        ),
+        (
+            "deck-below-mammatus",
+            [0.0, 500.0, 0.0],
+            [300.0, 950.0, 1000.0],
+            [0.85, 0.18, 0.49, 500.0],
+            0.0,
+            [[1100.0, 1600.0, 0.85, 1.0], [0.0; 4], [0.0; 4]],
+            [0.0, 0.0],
+        ),
+        (
+            "cumulus-window",
+            [0.0, 2100.0, 0.0],
+            [300.0, 1750.0, 1000.0],
+            [-0.55, 0.62, 0.56, 2100.0],
+            0.0,
+            [[1300.0, 1500.0, 0.42, 0.0], [0.0; 4], [0.0; 4]],
+            [0.0, 0.0],
+        ),
+    ];
+    for (name, camera, target, sun, rain, clouds, offset) in scenes {
+        if !only.is_empty() && !only.split(',').any(|wanted| wanted == name) {
+            continue;
+        }
+        let started = std::time::Instant::now();
+        let mut uniform = sky_uniform(
+            glam::DVec3::from_array(camera),
+            glam::DVec3::from_array(target),
+            sun,
+            clouds,
+        );
+        uniform.world[0] = offset[0];
+        uniform.world[1] = offset[1];
+        if let Ok(extra) = std::env::var("OPENESP_CLOUD_OFFSET") {
+            let parts: Vec<f32> = extra.split(',').filter_map(|v| v.parse().ok()).collect();
+            if parts.len() == 2 {
+                uniform.world[0] += parts[0];
+                uniform.world[1] += parts[1];
+            }
+        }
+        uniform.lighting[2] = rain;
+        uniform.rain = [3.0, -9.0, 1.0, rain];
+        if name.starts_with("night") {
+            uniform.moon = [0.45, 0.62, 0.55, 0.95];
+        }
+        if name == "cb-lightning" {
+            // Just after a strike in the flash cycle.
+            uniform.world[2] = 5.43;
+        }
+        let coverage = clouds.iter().map(|c| c[2]).fold(0.0, f32::max);
+        uniform.photo[0] = target_exposure(sun[1], coverage, 60_000.0, false);
+        // Several frames so temporal accumulation settles like
+        // flight, not like the first frame after a teleport.
+        let mut image = offscreen.render_temporal(&uniform);
+        for _ in 0..7 {
+            uniform.world[2] += 0.016;
+            image = offscreen.render_temporal(&uniform);
+        }
+        let mean = luminance(&image);
+        let blacks = image
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] < 8 && p[1] < 8 && p[2] < 8)
+            .count() as f64
+            / (image.len() / 4) as f64;
+        let mut sorted: Vec<u8> = image
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| ((u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])) / 3) as u8)
+            .collect();
+        sorted.sort_unstable();
+        let p5 = sorted[sorted.len() / 20];
+        let p95 = sorted[19 * sorted.len() / 20];
+        let clipped = sorted.iter().filter(|v| **v >= 254).count() as f64 / sorted.len() as f64;
+        eprintln!(
+            "cloud {set} {name}: mean {mean:.1} blacks {blacks:.3} p5 {p5} p95 {p95} clip {clipped:.4} divisor {divisor} {:.1}s",
+            started.elapsed().as_secs_f32()
+        );
+        assert!(mean > 2.0 && mean < 245.0, "{name} mean {mean}");
+        image::save_buffer(
+            dir.join(format!("{name}.png")),
+            &image,
+            1280,
+            640,
             image::ColorType::Rgba8,
         )
         .unwrap();
