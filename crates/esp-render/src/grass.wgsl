@@ -17,6 +17,7 @@ struct Camera {
     interact: vec4<f32>,
     interact2: vec4<f32>,
     cloud_style: array<vec4<f32>, 3>,
+    rain2: vec4<f32>,
 }
 struct Grass {
     // Snapped centre (x, z), radius in metres, fade 0..1.

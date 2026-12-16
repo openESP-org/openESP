@@ -32,6 +32,8 @@ pub(super) struct CameraUniform {
     /// Per-layer cloud style: density, edge width, detail and
     /// brightness multipliers, all 1 for built-in clouds.
     pub cloud_style: [[f32; 4]; 3],
+    /// Wiper mode 0..3, rain repellent 0..1, condensation 0..1, unused.
+    pub rain2: [f32; 4],
 }
 
 /// User photographic trims. Defaults are the calibrated look; the
@@ -143,6 +145,12 @@ pub struct Weather {
     pub moon: [f32; 4],
     /// Season -1 winter to 1 summer at the aircraft latitude.
     pub season: f32,
+    /// Wiper mode: 0 off, 1 intermittent, 2 low, 3 high.
+    pub wiper: f64,
+    /// Rain repellent coating 0..1: beading and fast runoff.
+    pub repellent: f64,
+    /// Interior condensation 0..1 from dewpoint spread.
+    pub condensation: f64,
 }
 
 /// Season factor for vegetation colour: -1 midwinter, 1 midsummer,
@@ -258,6 +266,12 @@ pub(super) fn uniform(
                 ]
             })
         }),
+        rain2: [
+            weather.wiper.clamp(0.0, 3.0) as f32,
+            weather.repellent.clamp(0.0, 1.0) as f32,
+            weather.condensation.clamp(0.0, 1.0) as f32,
+            0.0,
+        ],
     }
 }
 

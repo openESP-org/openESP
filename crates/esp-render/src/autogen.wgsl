@@ -17,6 +17,7 @@ struct Camera {
     interact: vec4<f32>,
     interact2: vec4<f32>,
     cloud_style: array<vec4<f32>, 3>,
+    rain2: vec4<f32>,
 }
 struct AutogenUniform {
     // Camera position in the local frame, unused w.

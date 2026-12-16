@@ -16,6 +16,9 @@ fn camera_samples_clouds_relative_to_advected_world() {
         wind: [0.0; 2],
         moon: [0.0; 4],
         season: 0.0,
+        wiper: 2.0,
+        repellent: 0.0,
+        condensation: 0.0,
     };
     let uniforms = uniform(
         &camera,
@@ -281,6 +284,7 @@ fn sky_uniform(
         interact: [0.0; 4],
         interact2: [0.0; 4],
         cloud_style: [[1.0; 4]; 3],
+        rain2: [2.0, 0.0, 0.0, 0.0],
     }
 }
 

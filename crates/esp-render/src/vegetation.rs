@@ -761,6 +761,9 @@ mod tests {
             wind: [3.0, 0.0],
             moon: [0.0; 4],
             season: 0.0,
+            wiper: 2.0,
+            repellent: 0.0,
+            condensation: 0.0,
         };
         let uniform = crate::sky::uniform(
             &camera,

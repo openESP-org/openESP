@@ -17,6 +17,7 @@ struct Camera {
     interact: vec4<f32>,
     interact2: vec4<f32>,
     cloud_style: array<vec4<f32>, 3>,
+    rain2: vec4<f32>,
 }
 struct Draw {
     model: mat4x4<f32>,
@@ -415,8 +416,8 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
                 let d = length(fract(world_xz / cell_size) - centre) * cell_size;
                 let ring = (1.0 - smoothstep(0.0, 0.035, abs(d - radius))) * (1.0 - phase);
                 let fade = 1.0 - smoothstep(25.0, 80.0, distance);
-                lit += vec3(ring * camera.lighting.z * fade
-                    * mix(0.010, 0.30, daylight));
+                lit += haze_colour(vec3(0.0, 1.0, 0.0)) * ring
+                    * camera.lighting.z * fade * mix(0.03, 0.11, daylight);
             }
         }
     }
