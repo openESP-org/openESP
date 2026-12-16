@@ -45,6 +45,10 @@ exists today:
   Ray-marched volumetric clouds have per-cell cumulus towers, cirrus
   high layers, cloud shadows and temporal reprojection; they march at
   half resolution by default (`--cloud-resolution full|half|quarter`).
+  Owners of Blackrack / EVE volumetric clouds can point
+  `--blackrack-path` at their own install; its layer character maps
+  onto the built-in renderer locally, nothing is bundled. See
+  `BLACKRACK.md`.
   Rain, snow, windshield droplets, sun and moon discs, stars, aerial
   perspective haze and instanced grass near the ground are rendered.
 - Navigation: airports, VOR, ILS and DME facilities, magnetic variation.

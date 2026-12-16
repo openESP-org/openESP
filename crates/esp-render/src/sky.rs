@@ -29,6 +29,9 @@ pub(super) struct CameraUniform {
     pub interact: [f32; 4],
     /// Aircraft velocity east/north, wash strength, height above ground.
     pub interact2: [f32; 4],
+    /// Per-layer cloud style: density, edge width, detail and
+    /// brightness multipliers, all 1 for built-in clouds.
+    pub cloud_style: [[f32; 4]; 3],
 }
 
 /// User photographic trims. Defaults are the calibrated look; the
@@ -89,12 +92,40 @@ pub fn adapt_exposure(current: f32, target: f32, dt: f64) -> f32 {
     current + (target - current) * blend as f32
 }
 
+/// Per-layer cloud style multipliers. Neutral by default; an
+/// imported cloud config (see blackrack.rs) fills these from the
+/// user's own install so their layer character carries over.
+#[derive(Clone, Copy, Debug)]
+pub struct CloudStyle {
+    /// Layer thickness in metres; 0 derives it from the report.
+    pub thickness_m: f32,
+    pub density: f32,
+    /// Edge turnover width multiplier; below 1 is harder edges.
+    pub edge: f32,
+    /// Detail noise scale and erosion strength multiplier.
+    pub detail: f32,
+    pub brightness: f32,
+}
+
+impl Default for CloudStyle {
+    fn default() -> Self {
+        Self {
+            thickness_m: 0.0,
+            density: 1.0,
+            edge: 1.0,
+            detail: 1.0,
+            brightness: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct CloudLayer {
     pub base_msl: f64,
     pub coverage: f64,
     /// Cumulonimbus or towering cumulus reported for this layer.
     pub convective: bool,
+    pub style: CloudStyle,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -176,11 +207,15 @@ pub(super) fn uniform(
                 .map_or([0.0; 4], |layer| {
                     [
                         layer.base_msl as f32,
-                        layer_thickness(
-                            layer.base_msl,
-                            layer.coverage.clamp(0.0, 1.0),
-                            layer.convective,
-                        ),
+                        if layer.style.thickness_m > 0.0 {
+                            layer.style.thickness_m
+                        } else {
+                            layer_thickness(
+                                layer.base_msl,
+                                layer.coverage.clamp(0.0, 1.0),
+                                layer.convective,
+                            )
+                        },
                         layer.coverage.clamp(0.0, 1.0) as f32,
                         f32::from(layer.convective),
                     ]
@@ -213,6 +248,16 @@ pub(super) fn uniform(
         photo2: [1.0, 0.0, 0.0, 0.0],
         interact: [0.0; 4],
         interact2: [0.0; 4],
+        cloud_style: weather.clouds.map(|layer| {
+            layer.map_or([1.0; 4], |layer| {
+                [
+                    layer.style.density,
+                    layer.style.edge,
+                    layer.style.detail,
+                    layer.style.brightness,
+                ]
+            })
+        }),
     }
 }
 

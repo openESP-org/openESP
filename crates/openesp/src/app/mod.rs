@@ -898,6 +898,23 @@ impl App {
                 .and_then(|value| value.number().ok())
                 .is_some_and(|value| value != 0.0);
             let mut weather = live_weather::render_state(&mut self.variables, &self.cloud_drift);
+            if self.arguments.blackrack_layers.iter().any(Option::is_some) {
+                if weather.clouds.iter().all(Option::is_none) {
+                    weather.clouds = self.arguments.blackrack_layers;
+                } else {
+                    // Weather still decides base and coverage; the
+                    // imported install decides layer character.
+                    for (layer, imported) in weather
+                        .clouds
+                        .iter_mut()
+                        .zip(self.arguments.blackrack_layers.iter())
+                    {
+                        if let (Some(layer), Some(imported)) = (layer, imported) {
+                            layer.style = imported.style;
+                        }
+                    }
+                }
+            }
             weather.season = esp_render::season(self.sim_time.utc_month(), latitude);
             if let Ok((moon, illumination)) =
                 esp_physics::solar::moon(latitude, longitude, self.sim_time.unix_seconds())
@@ -1704,7 +1721,24 @@ impl ApplicationHandler for Shell {
 }
 
 pub(crate) fn run() -> Result<()> {
-    let arguments = Arguments::parse();
+    let mut arguments = Arguments::parse();
+    if let Some(path) = &arguments.blackrack_path {
+        match esp_render::blackrack::import(path) {
+            Ok(imported) => {
+                eprintln!("{}", imported.report);
+                if arguments.blackrack_report {
+                    return Ok(());
+                }
+                arguments.blackrack_layers = imported.layers;
+            }
+            Err(reason) => {
+                if arguments.blackrack_report {
+                    anyhow::bail!(reason);
+                }
+                eprintln!("blackrack import skipped, built-in clouds: {reason}");
+            }
+        }
+    }
     let inner = if arguments.aircraft.is_some() {
         Inner::Flight(Box::new(start_flight(arguments, None)?))
     } else {

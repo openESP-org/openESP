@@ -34,6 +34,7 @@ pub(super) fn render_state(
             base_msl: base,
             coverage,
             convective,
+            style: esp_render::CloudStyle::default(),
         })
     });
     esp_render::Weather {
