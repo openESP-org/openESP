@@ -156,11 +156,32 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         // path radiance with distance so the limb stays a horizon
         // line instead of a hard edge.
         let daylight = smoothstep(-0.105, 0.087, sun.y);
-        let earth_colour = mix(
+        // Sea and land patches at system scale, not one flat teal:
+        // the uniform colour was half of why the storm looked
+        // alone in an empty scene.
+        let ground_xz = vec2(camera.world.x, camera.world.y)
+            + ray.xz * ground_distance;
+        let land_patch = cloud_noise(vec3(
+            ground_xz.x * 0.000028 + 4.4, 6.6, ground_xz.y * 0.000028 - 1.8));
+        let detail = cloud_noise(vec3(
+            ground_xz.x * 0.00021 - 7.1, 2.2, ground_xz.y * 0.00021 + 9.3));
+        let surface = mix(vec3(0.010, 0.026, 0.042),
+            vec3(0.034, 0.042, 0.026),
+            smoothstep(0.42, 0.62, land_patch))
+            * (0.75 + 0.55 * detail);
+        var earth_colour = mix(
             vec3(0.0015, 0.0022, 0.0040),
-            vec3(0.040, 0.075, 0.060),
+            surface,
             daylight,
         );
+        if daylight > 0.01 && ground_distance < 75000.0 {
+            // Cloud shadows on the surface give the field scale
+            // and tie the storm to the ground under it.
+            let shadow = cloud_sunlight(
+                vec3(ray.x * ground_distance, -camera.sun.w,
+                    ray.z * ground_distance), sun);
+            earth_colour *= 0.52 + 0.48 * shadow;
+        }
         colour = mix(colour, earth_colour, exp(-ground_distance / 90000.0) * 0.85);
     }
     // Light pollution: a warm gradient hugging the horizon at

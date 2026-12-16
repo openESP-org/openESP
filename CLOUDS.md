@@ -176,3 +176,44 @@ reference images: tower turrets read smoother than
 cauliflower, the anvil top is a smooth shelf from above, the
 base is brighter than storm photos, and fine sparkle remains
 on the flank at half resolution.
+
+Fifth pass (muse-clouds6), after the fourth-pass CB was
+rejected as a mushroom, and as too big and too alone. It was:
+a flat pancake anvil about four times the width of a narrow
+smooth translucent stem, sparkly flank, no turrets, no dark
+base or rain shaft, over flat cumulus patches and uniform
+teal ground, one monument in an empty scene.
+
+Changes, own WGSL: the cell is smaller relative to the scene
+and the tower is most of the storm mass, about 7 km across
+against an 11 km anvil, cap to stem under 1.5 instead of 4.
+Six updraft columns at offset positions with their own top
+heights, lean and convergence merge into the tower; the shape
+noise field forms the cauliflower surface (its threshold was
+too high, which is why the old flank was translucent) and the
+turret union only floors the deep interior so the body never
+opens holes. The anvil is a lens, thick over the overshooting
+dome, underside rising and top falling toward a fibre-warped
+rim, turret tops poking into it, instead of a flat sheet with
+a sharp horizontal underside. Cells carry a maturity from
+their grid hash: young towers have no anvil, mature cells
+spread one, decaying cells keep debris while the tower fades,
+and anvil debris drifts between cells. Relief shading moved
+after the sun term, where it can actually shade the flank;
+multi-scatter octaves are stronger so the sunlit side is
+white instead of ambient grey. The surface under the sky is
+sea and land patches with cloud shadows, not flat teal, and
+the showcase CB scenes embed the cell in congestus and high
+debris layers. Thick cumulus cells scale with layer depth.
+
+Measured, 1280x640 half resolution, six render loops: CB
+airliner cap about 340 px over a 270 px tower (was about
+1050 over 260), mean 137.7 to 138.0, p95 179 to 187, grain
+1.71 to 2.21, no clipping; deck mean 152.1 to 157.6, p95 188
+to 190; cumulus morning mean 136.1 to 135.3, p95 181 to 183.
+Still short: the tower is whiter and sparklier than storm
+photos and its base is not dark enough, the rain shaft reads
+as grey columns, the anvil top is still flattish, congestus
+from above is beige patches rather than domed tops with blue
+valleys, a beige haze band sits on the horizon, and the
+neighbouring decaying cell fragments at its top.
