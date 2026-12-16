@@ -274,6 +274,22 @@ impl App {
             Some(CockpitTarget::Panel(name, x, y)) => Some((name, x, y)),
             _ => None,
         };
+        // DLL gauges get first shot at panel clicks; XML mouse
+        // areas handle whatever they do not claim.
+        if let Some((name, x, y)) = &panel_hit {
+            let handled = self
+                .aircraft
+                .as_mut()
+                .and_then(|aircraft| aircraft.panel_images.get_mut(name))
+                .map(|panel| panel.dll_mouse(*x, *y, event.dll_flags(), &mut self.variables))
+                .unwrap_or(false);
+            if handled {
+                if event == MouseEvent::LeftSingle {
+                    self.pressed_panel = Some((name.clone(), Vec::new(), [*x, *y]));
+                }
+                return Ok(());
+            }
+        }
         let target = if event == MouseEvent::LeftRelease {
             self.repeat_at = None;
             self.pressed_panel.take()
@@ -846,6 +862,14 @@ impl App {
         if let Some(aircraft) = &mut self.aircraft {
             for (name, panel) in &mut aircraft.panel_images {
                 let changed = panel.update(&mut self.variables);
+                for (id, value) in panel.take_dll_key_events() {
+                    if let Err(error) = self
+                        .variables
+                        .dispatch_key_event(id, esp_script::Value::Number(f64::from(value)))
+                    {
+                        eprintln!("dll gauge key event {id:#x}: {error}");
+                    }
+                }
                 if changed && let Some(renderer) = &self.renderer {
                     renderer.update_panel(
                         name,
@@ -1518,6 +1542,7 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
     );
     let path = arguments.aircraft.clone().context("aircraft is required")?;
     let variant = arguments.variant;
+    let dll_gauges = arguments.dll_gauges;
     let fsx_root = arguments.fsx_root.clone();
     let airspeed = arguments.airspeed;
     let engines_running = arguments.engines_running;
@@ -1590,7 +1615,8 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         .name("aircraft loader".into())
         .spawn(move || {
             let loaded = (|| {
-                let aircraft = Aircraft::load_with_root(&path, variant, fsx_root.as_deref())?;
+                let aircraft =
+                    Aircraft::load_with_options(&path, variant, fsx_root.as_deref(), dll_gauges)?;
                 let content_root = fsx_root.clone().or_else(|| esp_installs::discover().into_iter().next().map(|install| install.root));
                 let mut models = vec![(false, &aircraft.exterior)];
                 if let Some(interior) = &aircraft.interior { models.push((true, interior)); }

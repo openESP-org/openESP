@@ -68,11 +68,21 @@ pub struct PanelImage {
     /// slot and one counted log line; the panel loads without them.
     pub missing_gauges: Vec<String>,
     pub mouse_areas: Vec<PanelMouseArea>,
+    dll_modules: Vec<crate::dll_gauge::LoadedModule>,
+    dll_slots: Vec<DllSlot>,
+    dll_key_events: Vec<(u32, u32)>,
+    dll_update_elapsed: f64,
     gauges: Vec<Canvas>,
     conditions: Vec<Condition>,
     updates: Vec<Update>,
     motion_elapsed: f64,
     background: Rgba<u8>,
+}
+
+struct DllSlot {
+    module: usize,
+    gauge: String,
+    canvas: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +99,9 @@ pub struct DllGaugeReport {
     pub relocation_count: Option<usize>,
     pub tls_callback_count: Option<usize>,
     pub loader_error: Option<String>,
+    /// Whether this module can execute here and which imports
+    /// would trap, from static analysis. Nothing runs to fill it.
+    pub loadability: Option<crate::dll_gauge::Loadability>,
     pub outcome: DllGaugeOutcome,
 }
 
@@ -110,6 +123,12 @@ pub enum DllGaugeOutcome {
         bitmap_count: Option<usize>,
         background: Option<StaticBackground>,
     },
+    /// The gauge module was loaded and executes on update. Only
+    /// with the explicit --dll-gauges opt-in.
+    Executing {
+        header: esp_formats::gau::GaugeHeader,
+        missing_imports: Vec<String>,
+    },
     GaugeMissing {
         available: Vec<String>,
     },
@@ -118,6 +137,12 @@ pub enum DllGaugeOutcome {
     },
 }
 
+type DllGaugeLoad = (
+    Option<Canvas>,
+    Option<DllGaugeReport>,
+    Option<(crate::dll_gauge::LoadedModule, String)>,
+);
+
 fn dll_gauge(
     panel: &Panel,
     gauge: &PanelGauge<'_>,
@@ -125,17 +150,22 @@ fn dll_gauge(
     height: u32,
     layout_width: f64,
     layout_height: f64,
-) -> Result<(Option<Canvas>, Option<DllGaugeReport>)> {
+    execute: bool,
+) -> Result<DllGaugeLoad> {
     let reference = gauge.reference;
     match panel.inspect_dll_gauge(reference) {
-        Ok(None) => Ok((None, None)),
+        Ok(None) => Ok((None, None, None)),
         Ok(Some(dll)) => {
             let module_file = dll
                 .path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let loadability = std::fs::read(&dll.path)
+                .ok()
+                .and_then(|bytes| crate::dll_gauge::analyze(&bytes).ok());
             let mut canvas = None;
+            let mut executing = None;
             let outcome = match dll.gauge {
                 Some(header) => {
                     let background = dll.background.as_ref().map(|background| StaticBackground {
@@ -144,54 +174,118 @@ fn dll_gauge(
                         width: background.image.width(),
                         height: background.image.height(),
                     });
-                    eprintln!(
-                        "dll gauge {reference}: present in {module_file} ({:?}), not executed{}",
-                        dll.module.architecture,
-                        if background.is_some() {
-                            ", static bitmap background drawn"
-                        } else {
-                            ""
+                    if execute && loadability.as_ref().is_some_and(|report| report.executable) {
+                        match crate::dll_gauge::LoadedModule::load(&dll.path) {
+                            Ok(mut module) => {
+                                let native = dll
+                                    .background
+                                    .as_ref()
+                                    .map_or((256, 256), |bg| (bg.image.width(), bg.image.height()));
+                                module.set_canvas_size(&header.name, native.0, native.1);
+                                let aspect = f64::from(native.1) / f64::from(native.0);
+                                let width_mm = gauge
+                                    .width
+                                    .or_else(|| {
+                                        (header.size_x_mm > 0).then(|| f64::from(header.size_x_mm))
+                                    })
+                                    .unwrap_or_else(|| {
+                                        gauge.height.map_or(f64::from(native.0), |h| h / aspect)
+                                    });
+                                let height_mm = gauge.height.unwrap_or(width_mm * aspect);
+                                canvas = Some(Canvas {
+                                    size: native,
+                                    target: (
+                                        dimension(width_mm * f64::from(width) / layout_width)?,
+                                        dimension(height_mm * f64::from(height) / layout_height)?,
+                                    ),
+                                    position: (
+                                        (gauge.x * f64::from(width) / layout_width).round() as i64,
+                                        (gauge.y * f64::from(height) / layout_height).round()
+                                            as i64,
+                                    ),
+                                    layers: vec![Layer {
+                                        image: RgbaImage::new(native.0, native.1),
+                                        text: None,
+                                        masks: Vec::new(),
+                                        motion: Vec::new(),
+                                        transform: DAffine2::IDENTITY,
+                                        visible: true,
+                                        conditions: Vec::new(),
+                                    }],
+                                    cached: None,
+                                    fallback: None,
+                                });
+                                eprintln!(
+                                    "dll gauge {reference}: executing from {module_file} ({} imports trap if called)",
+                                    module.missing_imports.len()
+                                );
+                                executing = Some((module, header.name.clone()));
+                            }
+                            Err(error) => {
+                                eprintln!("dll gauge {reference}: load failed: {error:#}");
+                            }
                         }
-                    );
-                    if let Some(background) = &dll.background {
-                        let image = &background.image;
-                        let aspect = f64::from(image.height()) / f64::from(image.width());
-                        let width_mm = gauge
-                            .width
-                            .or_else(|| (header.size_x_mm > 0).then(|| f64::from(header.size_x_mm)))
-                            .unwrap_or_else(|| {
-                                gauge
-                                    .height
-                                    .map_or(f64::from(image.width()), |height| height / aspect)
-                            });
-                        let height_mm = gauge.height.unwrap_or(width_mm * aspect);
-                        canvas = Some(Canvas {
-                            size: (image.width(), image.height()),
-                            target: (
-                                dimension(width_mm * f64::from(width) / layout_width)?,
-                                dimension(height_mm * f64::from(height) / layout_height)?,
-                            ),
-                            position: (
-                                (gauge.x * f64::from(width) / layout_width).round() as i64,
-                                (gauge.y * f64::from(height) / layout_height).round() as i64,
-                            ),
-                            layers: vec![Layer {
-                                image: (**image).clone(),
-                                text: None,
-                                masks: Vec::new(),
-                                motion: Vec::new(),
-                                transform: DAffine2::IDENTITY,
-                                visible: true,
-                                conditions: Vec::new(),
-                            }],
-                            cached: None,
-                            fallback: None,
-                        });
                     }
-                    DllGaugeOutcome::PresentNotExecuted {
-                        header,
-                        bitmap_count: dll.bitmap_count,
-                        background,
+                    if executing.is_some() {
+                        DllGaugeOutcome::Executing {
+                            header,
+                            missing_imports: executing
+                                .as_ref()
+                                .map(|(module, _)| module.missing_imports.clone())
+                                .unwrap_or_default(),
+                        }
+                    } else {
+                        eprintln!(
+                            "dll gauge {reference}: present in {module_file} ({:?}), not executed{}",
+                            dll.module.architecture,
+                            if background.is_some() {
+                                ", static bitmap background drawn"
+                            } else {
+                                ""
+                            }
+                        );
+                        if let Some(background) = &dll.background {
+                            let image = &background.image;
+                            let aspect = f64::from(image.height()) / f64::from(image.width());
+                            let width_mm = gauge
+                                .width
+                                .or_else(|| {
+                                    (header.size_x_mm > 0).then(|| f64::from(header.size_x_mm))
+                                })
+                                .unwrap_or_else(|| {
+                                    gauge
+                                        .height
+                                        .map_or(f64::from(image.width()), |height| height / aspect)
+                                });
+                            let height_mm = gauge.height.unwrap_or(width_mm * aspect);
+                            canvas = Some(Canvas {
+                                size: (image.width(), image.height()),
+                                target: (
+                                    dimension(width_mm * f64::from(width) / layout_width)?,
+                                    dimension(height_mm * f64::from(height) / layout_height)?,
+                                ),
+                                position: (
+                                    (gauge.x * f64::from(width) / layout_width).round() as i64,
+                                    (gauge.y * f64::from(height) / layout_height).round() as i64,
+                                ),
+                                layers: vec![Layer {
+                                    image: (**image).clone(),
+                                    text: None,
+                                    masks: Vec::new(),
+                                    motion: Vec::new(),
+                                    transform: DAffine2::IDENTITY,
+                                    visible: true,
+                                    conditions: Vec::new(),
+                                }],
+                                cached: None,
+                                fallback: None,
+                            });
+                        }
+                        DllGaugeOutcome::PresentNotExecuted {
+                            header,
+                            bitmap_count: dll.bitmap_count,
+                            background,
+                        }
                     }
                 }
                 None => {
@@ -219,8 +313,10 @@ fn dll_gauge(
                     relocation_count: dll.module.relocation_count,
                     tls_callback_count: dll.module.tls_callback_count,
                     loader_error: dll.module.loader_error.clone(),
+                    loadability,
                     outcome,
                 }),
+                executing,
             ))
         }
         Err(error) => {
@@ -235,10 +331,12 @@ fn dll_gauge(
                     relocation_count: None,
                     tls_callback_count: None,
                     loader_error: None,
+                    loadability: None,
                     outcome: DllGaugeOutcome::Unreadable {
                         error: format!("{error:#}"),
                     },
                 }),
+                None,
             ))
         }
     }
@@ -258,6 +356,18 @@ pub enum MouseEvent {
 }
 
 impl MouseEvent {
+    /// MOUSE_* flag bits passed to DLL gauge mouse callbacks.
+    pub fn dll_flags(self) -> u32 {
+        match self {
+            Self::LeftSingle => 0x2000_0000,
+            Self::LeftRelease => 0x0002_0000,
+            Self::LeftDrag => 0x0080_0000,
+            Self::DownRepeat => 0x0020_0000,
+            Self::WheelUp => 0x0000_4000,
+            Self::WheelDown => 0x0000_2000,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::LeftSingle => "LeftSingle",
@@ -463,6 +573,7 @@ impl PanelImage {
     pub fn update_scripts(&mut self, dt: f64, host: &mut impl Host) -> Result<()> {
         anyhow::ensure!(dt.is_finite() && dt >= 0.0, "invalid gauge timestep");
         self.motion_elapsed += dt;
+        self.dll_update_elapsed += dt;
         for update in &mut self.updates {
             let elapsed = update
                 .interval
@@ -500,7 +611,57 @@ impl PanelImage {
         Ok(())
     }
 
+    pub fn take_dll_key_events(&mut self) -> Vec<(u32, u32)> {
+        std::mem::take(&mut self.dll_key_events)
+    }
+
+    /// Forward a click in panel pixels to executing DLL gauges.
+    /// Returns true when a gauge mouse rect handled it.
+    pub fn dll_mouse(&mut self, x: f64, y: f64, flags: u32, host: &mut impl Host) -> bool {
+        let mut handled = false;
+        for slot in &self.dll_slots {
+            let canvas = &self.gauges[slot.canvas];
+            let (cx, cy) = (canvas.position.0 as f64, canvas.position.1 as f64);
+            if x >= cx
+                && y >= cy
+                && x < cx + f64::from(canvas.target.0)
+                && y < cy + f64::from(canvas.target.1)
+            {
+                let local_x = (x - cx) * f64::from(canvas.size.0) / f64::from(canvas.target.0);
+                let local_y = (y - cy) * f64::from(canvas.size.1) / f64::from(canvas.target.1);
+                handled |= self.dll_modules[slot.module].mouse(
+                    &slot.gauge,
+                    local_x as i32,
+                    local_y as i32,
+                    flags,
+                    host,
+                );
+            }
+        }
+        handled
+    }
+
     pub fn update(&mut self, host: &mut impl Host) -> bool {
+        // FSX drives gauge PRE_UPDATE at 18 Hz, draw per frame.
+        let update_due = self.dll_update_elapsed >= 1.0 / 18.0;
+        if update_due {
+            self.dll_update_elapsed %= 1.0 / 18.0;
+        }
+        let mut dll_changed = false;
+        for slot in &self.dll_slots {
+            let module = &mut self.dll_modules[slot.module];
+            module.update_gauge_due(&slot.gauge, host, update_due);
+            self.dll_key_events.extend(module.take_key_events());
+            if let Some(canvas) = module.canvas(&slot.gauge) {
+                let drawn = canvas;
+                let layer = &mut self.gauges[slot.canvas].layers[0];
+                if layer.image.as_raw() != drawn.as_raw() {
+                    layer.image = drawn;
+                    self.gauges[slot.canvas].cached = None;
+                    dll_changed = true;
+                }
+            }
+        }
         for condition in &mut self.conditions {
             let result = condition
                 .program
@@ -566,10 +727,10 @@ impl PanelImage {
                 changed = true;
             }
         }
-        if changed {
+        if changed || dll_changed {
             self.compose();
         }
-        changed
+        changed || dll_changed
     }
 
     fn compose(&mut self) {
@@ -699,6 +860,17 @@ fn placeholder(
 }
 
 pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
+    load_panel_with(panel, texture, false)
+}
+
+/// With execute_dll_gauges, 64-bit .gau/.dll gauges found in the
+/// panel or Gauges folder are loaded and run. Native code in
+/// process: only enable for aircraft the user trusts.
+pub fn load_panel_with(
+    panel: &Panel,
+    texture: &str,
+    execute_dll_gauges: bool,
+) -> Result<Option<PanelImage>> {
     let layout = panel.layout()?;
     let Some(window) = layout.windows.iter().find(|w| {
         w.kind == WindowKind::VirtualCockpit
@@ -735,17 +907,20 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
             let mut omitted_elements = 0;
             let Some(xml) = panel.read_xml_gauge(gauge.reference, 8 * 1024 * 1024)? else {
                 let Some(instrument) = fallback::Instrument::new(gauge.reference) else {
-                    let (canvas, report) = dll_gauge(
+                    let (canvas, report, executing) = dll_gauge(
                         panel,
                         gauge,
                         width,
                         height,
                         dimensions.width,
                         layout_height,
+                        execute_dll_gauges,
                     )?;
                     let missing = canvas.is_none() && report.is_none();
                     return Ok((
-                        canvas.map(|canvas| (canvas, Vec::new(), 0, Vec::new(), Vec::new())),
+                        canvas.map(|canvas| {
+                            (canvas, Vec::new(), 0, Vec::new(), Vec::new(), executing)
+                        }),
                         report,
                         missing.then_some(
                             "not found (no XML gauge, DLL gauge or built-in fallback; stock gauges need an FSX root)",
@@ -844,6 +1019,7 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                     omitted_elements,
                     raw_areas,
                     Vec::new(),
+                    None,
                 )), None, None));
             };
             let text = match std::str::from_utf8(&xml) {
@@ -1245,6 +1421,7 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                     omitted_elements,
                     raw_areas,
                     updates,
+                    None,
                 )),
                 None,
                 None,
@@ -1258,6 +1435,8 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
     let mut omitted_gauges = 0;
     let mut omitted_elements = 0;
     let mut dll_gauges = Vec::new();
+    let mut dll_modules = Vec::new();
+    let mut dll_slots = Vec::new();
     let mut missing_gauges: Vec<String> = Vec::new();
     // One counted log line per distinct missing or failed gauge, so
     // ten SimIcons1024 slots report once, not ten times.
@@ -1295,8 +1474,14 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
         if let Some(report) = dll_report {
             dll_gauges.push(report);
         }
-        let Some((mut canvas, mut gauge_conditions, omitted, raw_areas, mut gauge_updates)) =
-            loaded
+        let Some((
+            mut canvas,
+            mut gauge_conditions,
+            omitted,
+            raw_areas,
+            mut gauge_updates,
+            executing,
+        )) = loaded
         else {
             if !present_not_executed {
                 omitted_gauges += 1;
@@ -1358,6 +1543,26 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
                 Err(error) => report_once(format!("mouse script: {error}")),
             }
         }
+        if let Some((module, gauge_name)) = executing {
+            // One module instance per DLL file, shared across
+            // every gauge reference, as in FSX/P3D. Duplicate
+            // loads from the parallel pass are dropped here.
+            let module_index = match dll_modules
+                .iter()
+                .position(|loaded: &crate::dll_gauge::LoadedModule| loaded.path() == module.path())
+            {
+                Some(index) => index,
+                None => {
+                    dll_modules.push(module);
+                    dll_modules.len() - 1
+                }
+            };
+            dll_slots.push(DllSlot {
+                module: module_index,
+                gauge: gauge_name,
+                canvas: gauges.len(),
+            });
+        }
         gauges.push(canvas);
     }
     for ((reference, reason), slots) in reported {
@@ -1372,6 +1577,10 @@ pub fn load_panel(panel: &Panel, texture: &str) -> Result<Option<PanelImage>> {
         dll_gauges,
         missing_gauges,
         mouse_areas,
+        dll_modules,
+        dll_slots,
+        dll_key_events: Vec::new(),
+        dll_update_elapsed: 1.0,
         gauges,
         conditions,
         updates,
@@ -2860,6 +3069,10 @@ mod tests {
                     visibility: raw.visibility,
                 })
                 .collect(),
+            dll_modules: Vec::new(),
+            dll_slots: Vec::new(),
+            dll_key_events: Vec::new(),
+            dll_update_elapsed: 1.0,
             gauges: vec![],
             conditions: vec![],
             updates: vec![],
@@ -2953,6 +3166,9 @@ mod tests {
                 gauge_scale: (1.0, 1.0),
                 visibility: vec![],
             }],
+            dll_modules: Vec::new(),
+            dll_slots: Vec::new(),
+            dll_key_events: Vec::new(), dll_update_elapsed: 1.0,
             gauges: vec![], conditions: vec![], background: Rgba([0; 4]),
             updates: vec![], motion_elapsed: 0.0,
         };
@@ -3023,6 +3239,10 @@ mod tests {
                     visibility: area.visibility,
                 })
                 .collect(),
+            dll_modules: Vec::new(),
+            dll_slots: Vec::new(),
+            dll_key_events: Vec::new(),
+            dll_update_elapsed: 1.0,
             gauges: vec![],
             conditions: vec![],
             updates: vec![],
@@ -3075,6 +3295,10 @@ mod tests {
                     visibility: area.visibility,
                 })
                 .collect(),
+            dll_modules: Vec::new(),
+            dll_slots: Vec::new(),
+            dll_key_events: Vec::new(),
+            dll_update_elapsed: 1.0,
             gauges: vec![],
             conditions: vec![],
             updates: vec![],
@@ -3244,6 +3468,10 @@ mod tests {
             dll_gauges: Vec::new(),
             missing_gauges: Vec::new(),
             mouse_areas: vec![],
+            dll_modules: Vec::new(),
+            dll_slots: Vec::new(),
+            dll_key_events: Vec::new(),
+            dll_update_elapsed: 1.0,
             gauges: vec![],
             conditions: vec![],
             background: Rgba([0; 4]),

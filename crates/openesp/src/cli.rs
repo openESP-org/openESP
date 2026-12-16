@@ -76,6 +76,11 @@ pub(crate) struct Arguments {
     pub(crate) variant: u32,
     #[arg(long)]
     pub(crate) cockpit: bool,
+    #[arg(
+        long = "dll-gauges",
+        help = "Execute 64-bit .gau/.dll gauges from the aircraft panel folder; native code runs in process, only for aircraft you trust"
+    )]
+    pub(crate) dll_gauges: bool,
     #[arg(long, default_value_t = 4, value_parser = parse_msaa, help = "MSAA samples: 1 (off), 2, 4, or 8")]
     pub(crate) msaa: u32,
     #[arg(

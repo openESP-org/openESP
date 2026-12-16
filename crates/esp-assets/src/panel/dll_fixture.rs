@@ -75,7 +75,7 @@ pub(crate) fn build_with_bitmaps(is_64: bool, gauge_names: &[&str], bitmaps: &[&
     let dll_name = rdata.c_string("example.gau");
     let linkage_name = rdata.c_string("Linkage");
     let (name_off, elements_off, size_x_off, mouse_off, callback_off, header_size) = if is_64 {
-        (8, 16, 84, 128, 136, 184)
+        (4, 12, 80, 124, 132, 176)
     } else {
         (4, 8, 44, 88, 92, 124)
     };
@@ -109,7 +109,7 @@ pub(crate) fn build_with_bitmaps(is_64: bool, gauge_names: &[&str], bitmaps: &[&
     let export_size = ordinals_rva + 2 - export_directory_rva;
 
     let (init_off, deinit_off, fs9link_off, gauges_off) = if is_64 {
-        (8, 16, 32, 40)
+        (4, 12, 28, 32)
     } else {
         (4, 8, 20, 24)
     };

@@ -187,12 +187,14 @@ impl Feature {
             )),
             Self::DllGaugeX86 => Some(
                 "32-bit DLL gauges cannot load in Prepar3D v4.5, v5 or v6 (64-bit) and \
-                 are not executed here; only a static background may draw"
+                 are not executed here (a 32-bit helper process is still missing); \
+                 only a static background may draw"
                     .into(),
             ),
             Self::DllGaugeX64 => Some(
-                "64-bit DLL gauges cannot load in FSX or Prepar3D v3 (32-bit) and are \
-                 not executed here; only a static background may draw"
+                "64-bit DLL gauges cannot load in FSX or Prepar3D v3 (32-bit); here \
+                 they execute only with the explicit --dll-gauges opt-in, and the \
+                 per-gauge line lists imports that would trap"
                     .into(),
             ),
             Self::BglUnknownSection(kind) => Some(format!(

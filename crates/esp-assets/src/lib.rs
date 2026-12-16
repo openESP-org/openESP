@@ -8,6 +8,7 @@ use std::{
 };
 
 pub mod animation;
+pub mod dll_gauge;
 pub mod effects;
 pub mod flight;
 pub mod gauge;
@@ -498,6 +499,17 @@ impl Aircraft {
     }
 
     pub fn load_with_root(root: &Path, variant: u32, fsx_root: Option<&Path>) -> Result<Self> {
+        Self::load_with_options(root, variant, fsx_root, false)
+    }
+
+    /// execute_dll_gauges runs 64-bit .gau/.dll gauge code from
+    /// the aircraft panel folder in process. Opt-in only.
+    pub fn load_with_options(
+        root: &Path,
+        variant: u32,
+        fsx_root: Option<&Path>,
+        execute_dll_gauges: bool,
+    ) -> Result<Self> {
         let aircraft = config(&aircraft_config_path(root)?)?;
         let variants = cfg::aircraft::configurations(&aircraft)?;
         let variant = variants
@@ -521,7 +533,7 @@ impl Aircraft {
             {
                 let key = name.to_ascii_uppercase();
                 if let std::collections::hash_map::Entry::Vacant(entry) = panel_images.entry(key) {
-                    match gauge::load_panel(panel, name) {
+                    match gauge::load_panel_with(panel, name, execute_dll_gauges) {
                         Ok(Some(image)) => {
                             entry.insert(image);
                         }

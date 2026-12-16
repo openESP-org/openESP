@@ -34,9 +34,11 @@ exists today:
   are not modelled.
 - XML gauges from panel folders and `.cab` cabinets, rendered live with
   mouse areas, plus fallback instruments for some missing stock gauges.
-  DLL gauges (`.gau` / `.dll`) are inspected and reported; a module with a
-  single gauge and a single bitmap draws that bitmap as a static background,
-  but DLL code does not execute yet.
+  DLL gauges (`.gau` / `.dll`) are inspected and reported. With the
+  explicit `--dll-gauges` opt-in, 64-bit modules execute: callbacks,
+  named variables, calculator code, key events and GDI drawing into the
+  panel texture. Without it, a module with a single gauge and a single
+  bitmap draws that bitmap as a static background. See `GAUGE_DLL.md`.
 - Add-on scenery BGL loading: airports, runways, parking, placed library
   objects, windsocks, rotating beacons and static effect placements,
   discovered through `scenery.cfg` areas and Prepar3D `add-on.xml`
@@ -75,8 +77,10 @@ exists today:
 
 What is missing, in roughly the order it hurts:
 
-- DLL gauges (`.gau` / `.dll`) are inspected, not executed. Running them
-  needs a Windows PE host with the panel interface.
+- DLL gauge element chains (static images, needles, strings) and mouse
+  rects are not walked yet, 32-bit gauges need a helper process, and
+  study-level modules still miss host functions. `esp-check` lists what
+  would trap per gauge. See `GAUGE_DLL.md`.
 - Placed effects render only their static particles; moving particle
   systems are reported during scenery loading, not approximated.
 - Plenty of simulator variables, events and model features are still
@@ -136,6 +140,8 @@ Useful options:
 - `--addon <path>` load a Prepar3D add-on package (an `add-on.xml` file
   or its folder); may be repeated and combined with `--scenery-cfg`.
 - `--live-weather` fetch METAR weather for the selected airport.
+- `--dll-gauges` execute 64-bit `.gau` / `.dll` gauges from the aircraft
+  panel folder. Native code runs in process; only for aircraft you trust.
 - `--scenery-radius-km <km>` scenery cull radius, default 50. Folder scans
   are cached in a persistent index, see `SCENERY.md`.
 - `--utc-time 14:30` set the starting time of day.
