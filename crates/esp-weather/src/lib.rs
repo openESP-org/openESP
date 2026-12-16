@@ -3,6 +3,25 @@ use anyhow::{Context, Result, ensure};
 use std::time::Duration;
 
 pub mod aloft;
+pub mod cache;
+pub mod model;
+pub mod sky;
+pub mod taf;
+
+/// HTTP agent verifying certificates against the OS trust store.
+/// Bundled webpki roots reject some real issuers behind local
+/// proxies; the platform verifier matches what a browser trusts.
+pub(crate) fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Observation {
@@ -28,6 +47,13 @@ pub struct Observation {
     pub precipitation: [f64; 2],
     /// None means the report did not specify sky conditions; an empty list is clear sky.
     pub clouds: Option<Vec<CloudLayer>>,
+    /// Raw report text, for the weather dump and provenance.
+    pub raw: String,
+    /// Observation time when the source provides it (AWC JSON).
+    pub observed_unix: Option<i64>,
+    /// Present weather: fog, mist/haze, smoke or dust reported.
+    pub fog: bool,
+    pub haze: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -120,6 +146,10 @@ pub fn parse(raw: &str, station: &str) -> Result<Observation> {
         turbulence: 0.0,
         precipitation: [0.0; 2],
         clouds: None,
+        raw: raw.trim().to_string(),
+        observed_unix: None,
+        fog: false,
+        haze: false,
     };
     let words: Vec<_> = words.collect();
     for (index, &word) in words.iter().enumerate() {
@@ -131,6 +161,13 @@ pub fn parse(raw: &str, station: &str) -> Result<Observation> {
         }
         if word == "WS" {
             result.windshear = true;
+        }
+        if word.contains("FG") {
+            result.fog = true;
+        }
+        if word.contains("BR") || word.contains("HZ") || word.contains("FU") || word.contains("DU")
+        {
+            result.haze = true;
         }
         if word.contains("TS") && !word.starts_with("VC") {
             result.convective = true;
@@ -289,10 +326,7 @@ pub fn fetch(station: &str) -> Result<Observation> {
         station.len() == 4 && station.bytes().all(|b| b.is_ascii_alphanumeric()),
         "invalid METAR station"
     );
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(10)))
-        .build()
-        .into();
+    let agent = agent(Duration::from_secs(30));
     let text = agent
         .get("https://aviationweather.gov/api/data/metar")
         .query("ids", station)
@@ -304,6 +338,30 @@ pub fn fetch(station: &str) -> Result<Observation> {
         .read_to_string()
         .context("reading METAR")?;
     parse(text.lines().next().context("no METAR available")?, station)
+}
+
+/// Fetch one station with its position, for resolving an ICAO
+/// location to coordinates from the station record itself.
+pub fn fetch_station(station: &str) -> Result<StationObservation> {
+    ensure!(
+        station.len() == 4 && station.bytes().all(|b| b.is_ascii_alphanumeric()),
+        "invalid METAR station"
+    );
+    let agent = agent(Duration::from_secs(30));
+    let text = agent
+        .get("https://aviationweather.gov/api/data/metar")
+        .query("ids", station)
+        .query("format", "json")
+        .header("User-Agent", "openESP/0.1 (flight simulator)")
+        .call()
+        .context("fetching station record")?
+        .body_mut()
+        .read_to_string()
+        .context("reading station record")?;
+    parse_area_json(&text)?
+        .into_iter()
+        .next()
+        .context("station not reporting")
 }
 
 fn distance_km(latitude: f64, longitude: f64, other_lat: f64, other_lon: f64) -> f64 {
@@ -484,7 +542,8 @@ pub fn parse_area_json(text: &str) -> Result<Vec<StationObservation>> {
         else {
             continue;
         };
-        if let Ok(observation) = parse(raw, &station) {
+        if let Ok(mut observation) = parse(raw, &station) {
+            observation.observed_unix = entry.get("obsTime").and_then(|v| v.as_i64());
             stations.push(StationObservation {
                 observation,
                 latitude,
@@ -530,10 +589,7 @@ pub fn fetch_area(
             && radius_degrees > 0.0,
         "invalid METAR area"
     );
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .build()
-        .into();
+    let agent = agent(Duration::from_secs(30));
     let mut stations: Vec<StationObservation> = Vec::new();
     let mut last_error = None;
     for bbox in area_boxes(latitude, longitude, radius_degrees) {

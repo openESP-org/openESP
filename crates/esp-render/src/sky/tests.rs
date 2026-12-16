@@ -2141,6 +2141,35 @@ fn cloud_showcase_offscreen() {
             [0.0, 0.0],
         ),
     ];
+    // Live-weather proof scene from the environment, so a render
+    // can be driven by synthesized real data without editing code:
+    // OPENESP_WEATHER_SCENE=name;sun_elev_sin;visibility_m;rain;
+    // base,depth,cover,convective[;base,depth,cover,convective...]
+    let scenes: Vec<Scene> = match std::env::var("OPENESP_WEATHER_SCENE") {
+        Ok(spec) => {
+            let parts: Vec<&str> = spec.split(';').collect();
+            let name: &'static str = Box::leak(parts[0].to_string().into_boxed_str());
+            let sun_y: f32 = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0.4);
+            let rain: f32 = parts.get(3).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let mut clouds = [[0.0f32; 4]; 3];
+            for (slot, layer) in parts.iter().skip(4).take(3).enumerate() {
+                let values: Vec<f32> = layer.split(',').filter_map(|v| v.parse().ok()).collect();
+                if values.len() == 4 {
+                    clouds[slot] = [values[0], values[1], values[2], values[3]];
+                }
+            }
+            vec![(
+                name,
+                [0.0, 120.0, 0.0],
+                [250.0, 420.0, 1000.0],
+                [0.75, sun_y, 0.45, 120.0],
+                rain,
+                clouds,
+                [0.0, 0.0],
+            )]
+        }
+        Err(_) => scenes.into_iter().collect(),
+    };
     for (name, camera, target, sun, rain, clouds, offset) in scenes {
         if !only.is_empty() && !only.split(',').any(|wanted| wanted == name) {
             continue;
@@ -2162,6 +2191,11 @@ fn cloud_showcase_offscreen() {
             }
         }
         uniform.lighting[2] = rain;
+        if let Ok(visibility) = std::env::var("OPENESP_WEATHER_VISIBILITY")
+            && let Ok(visibility) = visibility.parse::<f32>()
+        {
+            uniform.lighting[1] = visibility;
+        }
         uniform.rain = [3.0, -9.0, 1.0, rain];
         if name.starts_with("night") {
             uniform.moon = [0.45, 0.62, 0.55, 0.95];

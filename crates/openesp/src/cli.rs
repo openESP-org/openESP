@@ -26,8 +26,33 @@ pub(crate) struct Arguments {
         help = "Select an airport by ICAO code from scenery or the installed simulator"
     )]
     pub(crate) airport: Option<String>,
-    #[arg(long, help = "Use live METAR weather from the selected airport")]
+    #[arg(
+        long,
+        help = "Use live real weather: METAR area, Open-Meteo model and TAF"
+    )]
     pub(crate) live_weather: bool,
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        help = "Weather and start location: lat,lon or ICAO code, for example 36.299,32.300 or LTFG; implies live weather"
+    )]
+    pub(crate) location: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "utc_time",
+        help = "Sim time follows real UTC now (the default without --utc-time)"
+    )]
+    pub(crate) real_time: bool,
+    #[arg(
+        long,
+        help = "Fetch live weather for --location or --airport, print every field with source and timestamp plus the synthesized sky, then exit"
+    )]
+    pub(crate) weather_report: bool,
+    #[arg(
+        long,
+        help = "Directory for cached raw weather responses, used and labelled by age when offline"
+    )]
+    pub(crate) weather_cache: Option<PathBuf>,
     #[arg(long, requires = "airport", conflicts_with_all = ["parking", "heading", "start_north", "start_east", "approach_distance"], help = "Spawn at a runway end, for example 06 or 24L")]
     pub(crate) runway: Option<String>,
     #[arg(long, requires = "airport", conflicts_with_all = ["runway", "heading", "start_north", "start_east", "approach_distance"], help = "Spawn at a zero-based parking stand index from the airport BGL")]

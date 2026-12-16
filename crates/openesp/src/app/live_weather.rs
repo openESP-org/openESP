@@ -179,6 +179,71 @@ pub(super) fn apply(variables: &mut Variables, report: &esp_weather::Observation
     }
 }
 
+/// Overlay the synthesized sky: model-filled layers, fog, rates
+/// and lightning on top of the METAR application.
+pub(super) fn apply_sky(variables: &mut Variables, state: &esp_weather::sky::SkyState) {
+    let altitude = weather::origin_elevation(variables);
+    for (index, (base_name, cover_name, convective_name)) in [
+        (
+            "OPENESP CLOUD BASE:1",
+            "OPENESP CLOUD COVER:1",
+            "OPENESP CLOUD CONVECTIVE:1",
+        ),
+        (
+            "OPENESP CLOUD BASE:2",
+            "OPENESP CLOUD COVER:2",
+            "OPENESP CLOUD CONVECTIVE:2",
+        ),
+        (
+            "OPENESP CLOUD BASE:3",
+            "OPENESP CLOUD COVER:3",
+            "OPENESP CLOUD CONVECTIVE:3",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let layer = state.layers.get(index);
+        variables.set_number(
+            base_name,
+            "meters",
+            layer.map_or(0.0, |l| altitude + l.base_agl_m),
+        );
+        variables.set_number(cover_name, "number", layer.map_or(0.0, |l| l.coverage));
+        variables.set_number(
+            convective_name,
+            "number",
+            layer.map_or(0.0, |l| f64::from(l.convective)),
+        );
+    }
+    variables.set_number("AMBIENT VISIBILITY", "meters", state.visibility_m);
+    variables.set_number(
+        "OPENESP PRECIPITATION RAIN",
+        "number",
+        state.precipitation[0],
+    );
+    variables.set_number(
+        "OPENESP PRECIPITATION SNOW",
+        "number",
+        state.precipitation[1],
+    );
+    variables.set_number(
+        "AMBIENT PRECIP RATE",
+        "millimeters per hour",
+        state.rain_mm_h + state.snow_cm_h * 1.0,
+    );
+    variables.set_number("OPENESP FOG", "number", state.fog);
+    variables.set_number("OPENESP HAZE", "number", state.haze);
+    variables.set_number("OPENESP LIGHTNING", "number", state.lightning_probability);
+    variables.set_number("OPENESP ICING", "number", state.icing);
+    variables.set_number("OPENESP TURBULENCE", "number", state.turbulence);
+    variables.set_number(
+        "OPENESP WEATHER SEED",
+        "number",
+        (state.seed % 1_000_000) as f64,
+    );
+}
+
 pub(super) fn apply_aloft(variables: &mut Variables, profile: &esp_weather::aloft::WindProfile) {
     for index in 1..=9 {
         let level = profile.levels.get(index - 1);

@@ -170,10 +170,7 @@ pub fn fetch(latitude: f64, longitude: f64) -> Result<WindProfile> {
         })
         .collect::<Vec<_>>()
         .join(",");
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .build()
-        .into();
+    let agent = crate::agent(Duration::from_secs(15));
     let text = agent
         .get("https://api.open-meteo.com/v1/forecast")
         .query("latitude", format!("{latitude:.4}"))

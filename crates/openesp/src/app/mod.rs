@@ -29,6 +29,8 @@ type LiveWeatherReceiver = mpsc::Receiver<
     anyhow::Result<(
         Vec<esp_weather::StationObservation>,
         Option<esp_weather::aloft::WindProfile>,
+        Option<esp_weather::model::ModelWeather>,
+        Option<esp_weather::taf::Taf>,
     )>,
 >;
 
@@ -60,6 +62,8 @@ struct App {
     live_weather: Option<LiveWeatherReceiver>,
     weather_position: Option<Arc<std::sync::Mutex<(f64, f64)>>>,
     weather_stations: Vec<esp_weather::StationObservation>,
+    weather_model: Option<esp_weather::model::ModelWeather>,
+    weather_taf: Option<esp_weather::taf::Taf>,
     weather_applied_at: Option<(f64, f64)>,
     cloud_drift: esp_weather::CloudDrift,
     clock: Clock,
@@ -316,9 +320,11 @@ impl App {
         if self.aircraft.is_some() {
             if let Some(receiver) = &self.live_weather {
                 match receiver.try_recv() {
-                    Ok(Ok((stations, aloft))) => {
+                    Ok(Ok((stations, aloft, model, taf))) => {
                         eprintln!("weather: {} METAR station(s) in area", stations.len());
                         self.weather_stations = stations;
+                        self.weather_model = model;
+                        self.weather_taf = taf;
                         self.weather_applied_at = None;
                         if let Some(profile) = &aloft {
                             eprintln!(
@@ -371,6 +377,30 @@ impl App {
                         esp_weather::interpolate(&self.weather_stations, latitude, longitude)
                 {
                     live_weather::apply(&mut self.variables, &report);
+                    let distance = self
+                        .weather_stations
+                        .iter()
+                        .map(|s| {
+                            let lat = (latitude - s.latitude).to_radians();
+                            let lon = (longitude - s.longitude).to_radians()
+                                * latitude.to_radians().cos();
+                            (lat * lat + lon * lon).sqrt() * 6371.0
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    let state = esp_weather::sky::synthesize(
+                        latitude,
+                        longitude,
+                        esp_weather::cache::now_unix(),
+                        Some(&report),
+                        if distance.is_finite() {
+                            distance
+                        } else {
+                            999.0
+                        },
+                        self.weather_model.as_ref(),
+                        self.weather_taf.as_ref(),
+                    );
+                    live_weather::apply_sky(&mut self.variables, &state);
                     self.weather_applied_at = Some((latitude, longitude));
                 }
             }
@@ -1197,6 +1227,7 @@ mod scenery_discovery;
 mod scenery_folder;
 mod spawn;
 mod terrain;
+mod weather_report;
 
 /// Scan stock and scenery-layer BGLs for airports within 200 km
 /// of a centre on a background thread, for SimConnect facilities
@@ -1236,9 +1267,18 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
     scenery_discovery::configure(&mut arguments)?;
     installed_airport::configure(&mut arguments)?;
     spawn::configure(&mut arguments)?;
+    if let Some(location) = arguments.location.clone() {
+        let (latitude, longitude, station) = weather_report::resolve(&location)?;
+        arguments.latitude = latitude;
+        arguments.longitude = longitude;
+        if arguments.airport.is_none() {
+            arguments.airport = station;
+        }
+        arguments.live_weather = true;
+    }
     anyhow::ensure!(
         !arguments.live_weather || arguments.airport.is_some(),
-        "live weather requires a selected airport"
+        "live weather requires a selected airport or --location ICAO"
     );
     let path = arguments.aircraft.clone().context("aircraft is required")?;
     let variant = arguments.variant;
@@ -1493,7 +1533,19 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
                                     eprintln!("weather: winds aloft unavailable: {error:#}")
                                 })
                                 .ok();
-                            (stations, aloft)
+                            let model = esp_weather::model::fetch(
+                                latitude,
+                                longitude,
+                                esp_weather::cache::now_unix(),
+                            )
+                            .inspect_err(|error| eprintln!("weather: model unavailable: {error:#}"))
+                            .ok();
+                            let taf = esp_weather::taf::fetch(&station)
+                                .inspect_err(|error| {
+                                    eprintln!("weather: TAF unavailable: {error:#}")
+                                })
+                                .ok();
+                            (stations, aloft, model, taf)
                         });
                         if sender.send(report).is_err() {
                             break;
@@ -1574,6 +1626,8 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         live_weather,
         weather_position,
         weather_stations: Vec::new(),
+        weather_model: None,
+        weather_taf: None,
         weather_applied_at: None,
         cloud_drift: esp_weather::CloudDrift::default(),
         clock: Clock::default(),
@@ -1705,6 +1759,9 @@ impl ApplicationHandler for Shell {
 
 pub(crate) fn run() -> Result<()> {
     let arguments = Arguments::parse();
+    if arguments.weather_report {
+        return weather_report::run(&arguments);
+    }
     let inner = if arguments.aircraft.is_some() {
         Inner::Flight(Box::new(start_flight(arguments, None)?))
     } else {
@@ -2005,6 +2062,8 @@ mod tests {
             live_weather: None,
             weather_position: None,
             weather_stations: Vec::new(),
+            weather_model: None,
+            weather_taf: None,
             weather_applied_at: None,
             cloud_drift: esp_weather::CloudDrift::default(),
             clock: Clock::default(),
