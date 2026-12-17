@@ -117,7 +117,7 @@ fn optics(colour_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
             let falloff = exp(-theta * theta / 14.0);
             let tint = mix(vec3(0.15, 0.45, 0.95), vec3(0.95, 0.35, 0.20),
                 0.5 + 0.5 * sin(theta * 2.6 + 1.2));
-            colour += tint * rings * falloff * cover * daylight * 0.16;
+            colour += mix(tint, vec3(0.85), 0.62) * rings * falloff * cover * daylight * 0.085;
         }
     }
     // 22 degree halo and sun dogs from hexagonal ice prisms in
@@ -189,27 +189,34 @@ fn optics(colour_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
                 camera.interact.y - camera.ground.y,
             );
             let back = vec3(-velocity.x, 0.0, -velocity.y) / speed;
-            // Closest approach between ray (from origin of view)
-            // and the trail segment, sampled coarsely along age.
+            // Analytic closest approach between the view ray and
+            // each twin trail segment; sampling beads the trail.
             var trail = 0.0;
-            for (var i = 0; i < 12; i += 1) {
-                let age = f32(i) / 11.0;
-                let along = 60.0 + age * 4200.0;
-                let side = vec3(back.z, 0.0, -back.x);
-                let radius = 5.0 + age * 95.0;
-                let fade = (1.0 - age * 0.85) * smoothstep(0.0, 0.05, age);
-                for (var twin = -1; twin <= 1; twin += 2) {
-                    let centre = origin + back * along
-                        + side * f32(twin) * (7.0 + age * 26.0)
-                        + vec3(0.0, -age * 55.0, 0.0);
-                    let to_centre = centre - ray * dot(centre, ray);
-                    let dist = length(to_centre);
-                    trail = max(trail,
-                        exp(-dist * dist / (radius * radius)) * fade);
+            let side = vec3(back.z, 0.0, -back.x);
+            for (var twin = -1; twin <= 1; twin += 2) {
+                let p0 = origin + back * 60.0 + side * f32(twin) * 7.0;
+                let p1 = origin + back * 4260.0 + side * f32(twin) * 33.0
+                    + vec3(0.0, -55.0, 0.0);
+                let d2 = p1 - p0;
+                let b = dot(ray, d2);
+                let c = dot(d2, d2);
+                let d = dot(ray, -p0);
+                let e = dot(d2, -p0);
+                let denom = c - b * b;
+                var t = 0.0;
+                if denom > 0.001 {
+                    t = clamp((e - b * d) / denom, 0.0, 1.0);
                 }
+                let centre = p0 + d2 * t;
+                let along_ray = max(dot(ray, centre), 0.0);
+                let dist = length(ray * along_ray - centre);
+                let radius = 4.0 + t * 52.0;
+                let fade = (1.0 - t * 0.85) * smoothstep(0.0, 0.04, t);
+                trail = max(trail,
+                    exp(-dist * dist / (radius * radius)) * fade);
             }
             let lit = mix(vec3(0.55, 0.60, 0.70), vec3(1.05, 1.02, 0.98), daylight);
-            colour = mix(colour, lit, trail * humidity * 0.70);
+            colour = mix(colour, lit, trail * humidity * 0.52);
         }
     }
     return colour;
