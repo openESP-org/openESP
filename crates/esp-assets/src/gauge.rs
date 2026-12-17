@@ -77,6 +77,8 @@ pub struct PanelImage {
     updates: Vec<Update>,
     motion_elapsed: f64,
     background: Rgba<u8>,
+    /// 2D panel window background bitmap, sized to the window.
+    background_image: Option<RgbaImage>,
 }
 
 struct DllSlot {
@@ -786,7 +788,12 @@ impl PanelImage {
         };
         for y in top..bottom {
             for x in left..right {
-                self.image.put_pixel(x as u32, y as u32, self.background);
+                let pixel = self
+                    .background_image
+                    .as_ref()
+                    .and_then(|image| image.get_pixel_checked(x as u32, y as u32).copied())
+                    .unwrap_or(self.background);
+                self.image.put_pixel(x as u32, y as u32, pixel);
             }
         }
         for gauge in &self.gauges {
@@ -895,12 +902,86 @@ pub fn load_panel_with(
     let layout_height = dimensions
         .height
         .context("cockpit panel has no layout height")?;
+    build_panel_image(
+        panel,
+        window,
+        width,
+        height,
+        dimensions.width,
+        layout_height,
+        None,
+        execute_dll_gauges,
+    )
+    .map(Some)
+}
+
+/// Load a 2D panel window (Window00, Window16, ...) as a live
+/// image with mouse areas, for popup instruments such as an FMC
+/// that never appear on a VC texture.
+pub fn load_panel_window(
+    panel: &Panel,
+    index: u32,
+    execute_dll_gauges: bool,
+) -> Result<Option<PanelImage>> {
+    let layout = panel.layout()?;
+    let Some(window) = layout
+        .windows
+        .iter()
+        .find(|w| w.kind == WindowKind::Window && w.index == index)
+    else {
+        return Ok(None);
+    };
+    let dimensions = window
+        .size_mm
+        .as_ref()
+        .context("panel window has no size_mm")?;
+    let width = dimension(dimensions.width)?;
+    let layout_height = dimensions.height.unwrap_or(dimensions.width * 0.75);
+    let height = dimension(layout_height)?;
+    let background_image = window.file_1024.or(window.file).and_then(|name| {
+        let path = panel.directory.join(name);
+        let bytes = std::fs::read(&path).ok()?;
+        let image = gauge_bitmap(&bytes, false, false).ok()?;
+        Some(image::imageops::resize(
+            &image,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        ))
+    });
+    build_panel_image(
+        panel,
+        window,
+        width,
+        height,
+        dimensions.width,
+        layout_height,
+        background_image,
+        execute_dll_gauges,
+    )
+    .map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_panel_image(
+    panel: &Panel,
+    window: &esp_formats::cfg::panel::Window<'_>,
+    width: u32,
+    height: u32,
+    layout_width: f64,
+    layout_height: f64,
+    background_image: Option<RgbaImage>,
+    execute_dll_gauges: bool,
+) -> Result<PanelImage> {
+    let dimensions_width = layout_width;
     anyhow::ensure!(
-        dimensions.width > 0.0 && layout_height > 0.0,
+        dimensions_width > 0.0 && layout_height > 0.0,
         "invalid panel layout size"
     );
     let background = Rgba(panel.background(window.section)?);
-    let output = RgbaImage::from_pixel(width, height, background);
+    let output = background_image
+        .clone()
+        .unwrap_or_else(|| RgbaImage::from_pixel(width, height, background));
     let fonts = text::FontResolver::default();
     let loaded: Vec<Result<_>> = window
         .gauges
@@ -915,7 +996,7 @@ pub fn load_panel_with(
                         gauge,
                         width,
                         height,
-                        dimensions.width,
+                        dimensions_width,
                         layout_height,
                         execute_dll_gauges,
                     )?;
@@ -931,7 +1012,7 @@ pub fn load_panel_with(
                     ));
                 };
                 let (native_width, native_height) = instrument.size();
-                let target_width = dimension(gauge.width.unwrap_or(f64::from(native_width)) * f64::from(width) / dimensions.width)?;
+                let target_width = dimension(gauge.width.unwrap_or(f64::from(native_width)) * f64::from(width) / dimensions_width)?;
                 let target_height = dimension(gauge.height.unwrap_or(f64::from(native_height)) * f64::from(height) / layout_height)?;
                 let mut raw_areas = Vec::new();
                 if let Some(index) = instrument.obs_index() {
@@ -1011,7 +1092,7 @@ pub fn load_panel_with(
                         size: (native_width, native_height),
                         target: (target_width, target_height),
                         position: (
-                            (gauge.x * f64::from(width) / dimensions.width).round() as i64,
+                            (gauge.x * f64::from(width) / dimensions_width).round() as i64,
                             (gauge.y * f64::from(height) / layout_height).round() as i64,
                         ),
                         layers: Vec::new(),
@@ -1393,7 +1474,7 @@ pub fn load_panel_with(
                 }
             }
             let target_width = dimension(
-                gauge.width.unwrap_or(f64::from(w)) * f64::from(width) / dimensions.width,
+                gauge.width.unwrap_or(f64::from(w)) * f64::from(width) / dimensions_width,
             )?;
             let target_height = dimension(
                 gauge.height.unwrap_or(f64::from(h)) * f64::from(height) / layout_height,
@@ -1402,7 +1483,7 @@ pub fn load_panel_with(
                 size: (w, h),
                 target: (target_width, target_height),
                 position: (
-                    (gauge.x * f64::from(width) / dimensions.width).round() as i64,
+                    (gauge.x * f64::from(width) / dimensions_width).round() as i64,
                     (gauge.y * f64::from(height) / layout_height).round() as i64,
                 ),
                 layers,
@@ -1458,7 +1539,7 @@ pub fn load_panel_with(
                     .or_default() += 1;
                 omitted_gauges += 1;
                 if let Some(canvas) =
-                    placeholder(gauge, width, height, dimensions.width, layout_height)
+                    placeholder(gauge, width, height, dimensions_width, layout_height)
                 {
                     gauges.push(canvas);
                 }
@@ -1498,7 +1579,7 @@ pub fn load_panel_with(
                         missing_gauges.push(gauge.reference.to_owned());
                     }
                     if let Some(canvas) =
-                        placeholder(gauge, width, height, dimensions.width, layout_height)
+                        placeholder(gauge, width, height, dimensions_width, layout_height)
                     {
                         gauges.push(canvas);
                     }
@@ -1589,9 +1670,10 @@ pub fn load_panel_with(
         updates,
         motion_elapsed: 0.0,
         background,
+        background_image,
     };
     result.compose();
-    Ok(Some(result))
+    Ok(result)
 }
 
 fn compile_mouse_script(source: &str) -> std::result::Result<Program, esp_script::Error> {
@@ -1664,6 +1746,52 @@ fn collect_mouse_areas(
     out: &mut Vec<MouseAreaSource>,
     macros: &Macros,
 ) -> Result<()> {
+    // Legacy FS9 gauges use <Mouse><Area Left Top Width Height>
+    // with <Visible> and <Click> children instead of the FSX
+    // MouseArea/MouseClick form.
+    for mouse in node.descendants().filter(|n| n.has_tag_name("Mouse")) {
+        for area in mouse.children().filter(|n| n.has_tag_name("Area")) {
+            let attribute = |name: &str| {
+                area.attribute(name)
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .filter(|value| value.is_finite())
+            };
+            let (Some(x), Some(y), Some(w), Some(h)) = (
+                attribute("Left"),
+                attribute("Top"),
+                attribute("Width"),
+                attribute("Height"),
+            ) else {
+                continue;
+            };
+            if w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            let Some(click) = area.children().find(|n| n.has_tag_name("Click")) else {
+                continue;
+            };
+            let source = esp_formats::gauge::text_content(click);
+            if source.trim().is_empty() {
+                continue;
+            }
+            let mut visibility = Vec::new();
+            if let Some(visible) = area.children().find(|n| n.has_tag_name("Visible")) {
+                let text = esp_formats::gauge::text_content(visible);
+                match Program::compile_with_macros(text.trim(), macros) {
+                    Ok(program) if !text.trim().is_empty() => visibility.push(Arc::new(program)),
+                    _ => continue,
+                }
+            }
+            let source = macros.expand(&source).unwrap_or(source);
+            out.push(MouseAreaSource {
+                bounds: (offset_x + x, offset_y + y, w, h),
+                source,
+                events: vec![MouseEvent::LeftSingle],
+                repeat: false,
+                visibility,
+            });
+        }
+    }
     let mut stack = vec![(
         node,
         offset_x,
@@ -3081,6 +3209,7 @@ mod tests {
             updates: vec![],
             motion_elapsed: 0.0,
             background: Rgba([0; 4]),
+            background_image: None,
         };
         #[derive(Default)]
         struct Events(Vec<(String, Value)>);
@@ -3172,7 +3301,7 @@ mod tests {
             dll_modules: Vec::new(),
             dll_slots: Vec::new(),
             dll_key_events: Vec::new(), dll_update_elapsed: 1.0,
-            gauges: vec![], conditions: vec![], background: Rgba([0; 4]),
+            gauges: vec![], conditions: vec![], background: Rgba([0; 4]), background_image: None,
             updates: vec![], motion_elapsed: 0.0,
         };
         let captured = panel.mouse_areas_at(2.0, 2.0);
@@ -3251,6 +3380,7 @@ mod tests {
             updates: vec![],
             motion_elapsed: 0.0,
             background: Rgba([0; 4]),
+            background_image: None,
         };
         let mut host = Writes(Vec::new());
         panel
@@ -3307,6 +3437,7 @@ mod tests {
             updates: vec![],
             motion_elapsed: 0.0,
             background: Rgba([0; 4]),
+            background_image: None,
         };
         struct State {
             visible: f64,
@@ -3478,6 +3609,7 @@ mod tests {
             gauges: vec![],
             conditions: vec![],
             background: Rgba([0; 4]),
+            background_image: None,
             motion_elapsed: 0.0,
             updates: ["(A:MISSING,bool)", "(>K:TEST)"]
                 .into_iter()

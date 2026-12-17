@@ -77,6 +77,28 @@ pub(crate) struct Arguments {
     #[arg(long)]
     pub(crate) cockpit: bool,
     #[arg(
+        long = "camera-pitch",
+        allow_negative_numbers = true,
+        help = "Initial camera pitch in degrees, negative looks down at the panel"
+    )]
+    pub(crate) camera_pitch: Option<f64>,
+    #[arg(
+        long = "camera-yaw",
+        allow_negative_numbers = true,
+        help = "Initial camera yaw in degrees relative to the aircraft nose"
+    )]
+    pub(crate) camera_yaw: Option<f64>,
+    #[arg(
+        long = "panel-window",
+        help = "Show this 2D panel window index (for example 16 for an FMC popup) as an overlay"
+    )]
+    pub(crate) panel_window: Option<u32>,
+    #[arg(
+        long,
+        help = "Timed systems script: lines of '<sim-seconds> event NAME[=VALUE]', '<t> click X Y', '<t> log'; each rendered frame advances one sim second"
+    )]
+    pub(crate) script: Option<PathBuf>,
+    #[arg(
         long = "dll-gauges",
         help = "Execute 64-bit .gau/.dll gauges from the aircraft panel folder; native code runs in process, only for aircraft you trust"
     )]

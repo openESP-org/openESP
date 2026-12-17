@@ -160,3 +160,29 @@ fn selected_values_are_bounded() {
     assert!(selected_altitude_meters(f64::NAN).is_err());
     assert!(selected_vertical_speed_meters_per_second(f64::NAN).is_err());
 }
+
+#[test]
+fn autothrottle_holds_selected_speed_without_autopilot_master() {
+    let mut variables = variables();
+    variables.set_number("AUTOPILOT THROTTLE ARM", "bool", 1.0);
+    variables.set_number("AUTOPILOT AIRSPEED HOLD", "bool", 1.0);
+    variables.set_number("AUTOPILOT AIRSPEED HOLD VAR", "knots", 250.0);
+    let mut autopilot = Autopilot::default();
+    let slow = Inputs {
+        indicated_airspeed_knots: 200.0,
+        ..inputs()
+    };
+    let output = autopilot.update(0.1, slow, &mut variables).unwrap();
+    assert!(output.throttle.unwrap() > 0.8);
+    assert!(output.elevator.is_none());
+    let fast = Inputs {
+        indicated_airspeed_knots: 300.0,
+        ..inputs()
+    };
+    let mut autopilot = Autopilot::default();
+    let output = autopilot.update(0.1, fast, &mut variables).unwrap();
+    assert!(output.throttle.unwrap() < 0.3);
+    variables.set_number("AUTOPILOT THROTTLE ARM", "bool", 0.0);
+    let output = autopilot.update(0.1, slow, &mut variables).unwrap();
+    assert!(output.throttle.is_none());
+}

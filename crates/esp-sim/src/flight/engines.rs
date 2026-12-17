@@ -140,9 +140,35 @@ impl Flight {
             let output = engines.output(index, &air, self.current.air_velocity(wind))?;
             match output {
                 EngineOutput::Turbine(output) => {
+                    // Indications the spool model does not carry are
+                    // derived from N1/N2 so ECAM and model fan
+                    // animations read live values instead of zeros:
+                    // EGT rises with N1, oil pressure with N2, fuel
+                    // pressure needs combustion or a boost pump.
+                    let egt = if output.combustion {
+                        380.0 + output.n1 * 6.5
+                    } else {
+                        15.0
+                    };
+                    let oil_pressure = (output.n2 * 1.1).min(95.0);
+                    let fuel_pressure = if output.combustion { 45.0 } else { 0.0 };
                     for (name, unit, value) in [
                         ("TURB ENG N1", "percent", output.n1),
+                        ("TURB ENG CORRECTED N1", "percent", output.n1),
+                        ("ENG N1 RPM", "percent", output.n1),
                         ("TURB ENG N2", "percent", output.n2),
+                        ("TURB ENG CORRECTED N2", "percent", output.n2),
+                        // Fan speed for animations, about 52 rpm
+                        // per percent N1 on a CFM56-class fan.
+                        ("GENERAL ENG RPM", "rpm", output.n1 * 52.0),
+                        ("GENERAL ENG PCT MAX RPM", "percent", output.n2),
+                        ("TURB ENG ITT", "rankine", (egt + 273.15) * 1.8),
+                        ("GENERAL ENG EXHAUST GAS TEMPERATURE", "celsius", egt),
+                        ("ENG EXHAUST GAS TEMPERATURE", "celsius", egt),
+                        ("GENERAL ENG OIL PRESSURE", "psi", oil_pressure),
+                        ("ENG OIL PRESSURE", "psi", oil_pressure),
+                        ("GENERAL ENG FUEL PRESSURE", "psi", fuel_pressure),
+                        ("TURB ENG BLEED AIR", "psi", output.n2 * 0.55),
                         ("TURB ENG JET THRUST", "newtons", output.net_thrust),
                         (
                             "TURB ENG REVERSE NOZZLE PERCENT",
