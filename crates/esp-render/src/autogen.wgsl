@@ -20,6 +20,8 @@ struct Camera {
     rain2: vec4<f32>,
     gi_sky: vec4<f32>,
     gi_ground: vec4<f32>,
+    shadow_view_projection: mat4x4<f32>,
+    shadow: vec4<f32>,
 }
 struct AutogenUniform {
     // Camera position in the local frame, unused w.

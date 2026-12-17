@@ -287,6 +287,8 @@ fn sky_uniform(
         rain2: [2.0, 0.0, 0.0, 0.0],
         gi_sky: [0.24, 0.32, 0.46, 0.0],
         gi_ground: [0.23, 0.20, 0.16, 0.0],
+        shadow_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        shadow: [0.0; 4],
     }
 }
 

@@ -20,6 +20,8 @@ struct Camera {
     rain2: vec4<f32>,
     gi_sky: vec4<f32>,
     gi_ground: vec4<f32>,
+    shadow_view_projection: mat4x4<f32>,
+    shadow: vec4<f32>,
 }
 struct Draw {
     model: mat4x4<f32>,
@@ -268,6 +270,7 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
         n = normalize(t * xy.x + b * xy.y + n * z);
     }
     n *= select(-1.0, 1.0, front_facing);
+    let sun_shadow = shadow_factor(input.camera_relative_position, n);
     if draw.pbr.z > 0.5 {
         let l = normalize(camera.sun.xyz);
         let v = normalize(-input.camera_relative_position);
@@ -293,9 +296,9 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
         let specular = d * g * f / max(4.0 * nl * nv, 0.001);
         let diffuse = (vec3(1.0) - f) * (1.0 - metal) * colour.rgb / 3.14159265;
         lit = colour.rgb * (night_ambient(n, daylight) + hemisphere_ambient(n) * 0.57)
-            + (diffuse + specular) * sun_transmittance * nl * 2.0 * daylight * cloud_light;
+            + (diffuse + specular) * sun_transmittance * nl * 2.0 * daylight * cloud_light * sun_shadow;
     } else {
-        let diffuse_light = 0.65 * max(dot(n, normalize(camera.sun.xyz)),0.0) * daylight * cloud_light;
+        let diffuse_light = 0.65 * max(dot(n, normalize(camera.sun.xyz)),0.0) * daylight * cloud_light * sun_shadow;
         lit = colour.rgb * (night_ambient(n, daylight) + hemisphere_ambient(n)
             + diffuse_light * sun_transmittance);
     }
@@ -374,6 +377,36 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
         // makes pavement read as soaked even away from the sun.
         let reflected = reflect(-view, surface_n);
         lit += haze_colour(reflected) * fresnel * reflectivity * mix(0.55, 0.95, puddle);
+        // Lamp streaks: rough wet asphalt smears a floodlight
+        // toward the camera. Anisotropic specular with the
+        // half-vector stretched along the view azimuth gives the
+        // long vertical streak in every night apron photo,
+        // without a planar reflection pass.
+        for (var i = 0; i < 8; i += 1) {
+            let light = camera.spotlights[i];
+            if light[2].w <= 0.0 { continue; }
+            let offset = light[0].xyz - input.camera_relative_position;
+            let distance = length(offset);
+            if distance < 1.0 || distance >= light[0].w { continue; }
+            let direction = offset / distance;
+            if direction.y < 0.02 { continue; }
+            let cone = select(
+                smoothstep(light[1].w, light[3].x, dot(-direction, light[1].xyz)),
+                1.0, light[3].z > 0.5);
+            let half_vector = normalize(direction + view);
+            // Stretch: penalise sideways deviation far more than
+            // elevation deviation, so the glint elongates toward
+            // the viewer instead of staying a round spot.
+            let side = normalize(cross(vec3(0.0, 1.0, 0.0), view));
+            let along = dot(half_vector, view);
+            let across = dot(half_vector, side);
+            let streak = exp(-across * across * mix(900.0, 260.0, puddle))
+                * pow(max(along, 0.0), mix(24.0, 90.0, puddle));
+            let falloff = pow(max(1.0 - distance / light[0].w, 0.0), 2.0)
+                / max(distance, 4.0);
+            lit += light[2].rgb * light[2].w * streak * cone * falloff
+                * fresnel * reflectivity * 24.0;
+        }
     }
     // Contact shadow: the aircraft's shadow projected along the
     // sun onto flat ground, soft-edged and fading with height and
@@ -388,9 +421,15 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
             let offset = (world_xz - centre) / radius;
             let ellipse = length(offset * vec2(1.0, 1.35));
             let soft = mix(0.25, 0.75, clamp(height_above / 30.0, 0.0, 1.0));
-            let shadow = (1.0 - smoothstep(1.0 - soft, 1.0 + soft * 0.4, ellipse))
+            var shadow = (1.0 - smoothstep(1.0 - soft, 1.0 + soft * 0.4, ellipse))
                 * daylight * cloud_light
                 * (1.0 - clamp(height_above / 55.0, 0.0, 1.0) * 0.75);
+            // With a real shadow map the ellipse only darkens the
+            // contact patch under the gear; at full strength it
+            // double-shadows and stretches into a triangle at low
+            // sun. Without the map it carries the whole shadow.
+            let map_live = clamp(camera.shadow.x * 4.0, 0.0, 1.0);
+            shadow *= mix(1.0, 0.30, map_live);
             lit *= 1.0 - shadow * 0.55;
         }
     }

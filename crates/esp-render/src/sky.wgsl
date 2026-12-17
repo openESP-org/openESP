@@ -20,6 +20,8 @@ struct Camera {
     rain2: vec4<f32>,
     gi_sky: vec4<f32>,
     gi_ground: vec4<f32>,
+    shadow_view_projection: mat4x4<f32>,
+    shadow: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 // Reduced-resolution cloud colour (premultiplied) and mean cloud

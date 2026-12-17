@@ -39,6 +39,10 @@ pub(super) struct CameraUniform {
     pub gi_sky: [f32; 4],
     /// Ground-bounce hemisphere irradiance, rgb.
     pub gi_ground: [f32; 4],
+    /// Sun shadow map view-projection, camera-relative space.
+    pub shadow_view_projection: [[f32; 4]; 4],
+    /// Shadow strength, texel size in metres, depth range, unused.
+    pub shadow: [f32; 4],
 }
 
 /// Hemispheric sky and ground irradiance for the ambient probe,
@@ -339,6 +343,8 @@ pub(super) fn uniform(
         ],
         gi_sky,
         gi_ground,
+        shadow_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        shadow: [0.0; 4],
     }
 }
 

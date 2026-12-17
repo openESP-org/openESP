@@ -20,6 +20,8 @@ struct Camera {
     rain2: vec4<f32>,
     gi_sky: vec4<f32>,
     gi_ground: vec4<f32>,
+    shadow_view_projection: mat4x4<f32>,
+    shadow: vec4<f32>,
 }
 struct Sprite {
     position: vec4<f32>,
@@ -49,5 +51,17 @@ struct VertexOutput {
 @fragment fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let texel = textureSample(image, image_sampler, input.uv);
     let alpha = select(texel.a * sprite.colour.a, sprite.colour.a, sprite.right.w > 0.5);
-    return vec4(texel.rgb * sprite.colour.rgb, alpha);
+    var colour = texel.rgb * sprite.colour.rgb;
+    // Analytic glare halo: a real lamp at dusk or night blooms
+    // in the eye and in a camera long before it blooms in a
+    // renderer with no HDR target. Radial falloff around the
+    // sprite centre, gated by darkness so noon stays clean.
+    // This is the placeholder for pyramid bloom over HDR.
+    let night = 1.0 - smoothstep(-0.10, 0.18, camera.sun.y);
+    if night > 0.01 {
+        let d = length(input.uv - vec2(0.5)) * 2.0;
+        let halo = exp(-d * d * 5.5) * 0.55 + exp(-d * d * 1.6) * 0.16;
+        colour += sprite.colour.rgb * halo * night * sprite.colour.a;
+    }
+    return vec4(colour, alpha);
 }
