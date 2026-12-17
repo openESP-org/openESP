@@ -18,6 +18,8 @@ struct Camera {
     interact2: vec4<f32>,
     cloud_style: array<vec4<f32>, 3>,
     rain2: vec4<f32>,
+    gi_sky: vec4<f32>,
+    gi_ground: vec4<f32>,
 }
 struct Draw {
     model: mat4x4<f32>,
@@ -290,11 +292,11 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
         let f = f0 + (vec3(1.0) - f0) * pow(1.0 - vh, 5.0);
         let specular = d * g * f / max(4.0 * nl * nv, 0.001);
         let diffuse = (vec3(1.0) - f) * (1.0 - metal) * colour.rgb / 3.14159265;
-        lit = colour.rgb * (night_ambient(n, daylight) + 0.2 * daylight)
+        lit = colour.rgb * (night_ambient(n, daylight) + hemisphere_ambient(n) * 0.57)
             + (diffuse + specular) * sun_transmittance * nl * 2.0 * daylight * cloud_light;
     } else {
         let diffuse_light = 0.65 * max(dot(n, normalize(camera.sun.xyz)),0.0) * daylight * cloud_light;
-        lit = colour.rgb * (night_ambient(n, daylight) + 0.35 * daylight
+        lit = colour.rgb * (night_ambient(n, daylight) + hemisphere_ambient(n)
             + diffuse_light * sun_transmittance);
     }
     if camera.moon.w > 0.01 {

@@ -18,6 +18,7 @@ mod ground;
 mod material;
 mod overlay;
 mod placements;
+mod post;
 mod sky;
 mod tangent;
 mod vegetation;
@@ -138,6 +139,7 @@ pub struct Renderer {
     pub aircraft_rotation: Mat4,
     pub cockpit_eye: Option<DVec3>,
     scene_overlay: overlay::SceneOverlay,
+    post: post::Post,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -442,7 +444,9 @@ impl Renderer {
         {
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
-        let color_flags = adapter.get_texture_format_features(config.format).flags;
+        let color_flags = adapter
+            .get_texture_format_features(post::SCENE_FORMAT)
+            .flags;
         let depth_flags = adapter
             .get_texture_format_features(wgpu::TextureFormat::Depth32Float)
             .flags;
@@ -537,7 +541,7 @@ impl Renderer {
         let sky = sky::Sky::new(
             &device,
             &camera_layout,
-            config.format,
+            post::SCENE_FORMAT,
             sample_count,
             cloud_divisor,
             config.width,
@@ -556,14 +560,14 @@ impl Renderer {
             &device,
             &camera_layout,
             field.layout(),
-            config.format,
+            post::SCENE_FORMAT,
             sample_count,
             vegetation::exclusions(runways, taxiways, aprons, false),
         );
         let autogen = autogen::AutogenDraw::new(
             &device,
             &camera_layout,
-            config.format,
+            post::SCENE_FORMAT,
             sample_count,
             autogen,
         );
@@ -571,7 +575,7 @@ impl Renderer {
             &device,
             &camera_layout,
             field.layout(),
-            config.format,
+            post::SCENE_FORMAT,
             sample_count,
             vegetation::exclusions(runways, taxiways, aprons, true),
         );
@@ -598,7 +602,7 @@ impl Renderer {
             &device,
             layout,
             shader,
-            config.format,
+            post::SCENE_FORMAT,
             sample_count,
             compressed,
             ground_key,
@@ -625,6 +629,8 @@ impl Renderer {
                 interact2: [0.0; 4],
                 cloud_style: [[1.0; 4]; 3],
                 rain2: [2.0, 0.0, 0.0, 0.0],
+                gi_sky: [0.28, 0.37, 0.53, 0.0],
+                gi_ground: [0.26, 0.23, 0.18, 0.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -971,6 +977,13 @@ impl Renderer {
             .eyepoint
             .map(|eye| aircraft_origin + eye.as_dvec3());
         let scene_overlay = overlay::SceneOverlay::new(&device, config.format);
+        let post = post::Post::new(
+            &device,
+            &sky.camera_layout(),
+            config.format,
+            config.width,
+            config.height,
+        );
         let depth = depth_target(&device, &config, sample_count);
         let multisampled_color = color_target(&device, &config, sample_count);
         Ok(Self {
@@ -1016,6 +1029,7 @@ impl Renderer {
             aircraft_rotation: Mat4::IDENTITY,
             cockpit_eye,
             scene_overlay,
+            post,
         })
     }
 
@@ -1033,6 +1047,7 @@ impl Renderer {
         self.depth = depth_target(&self.device, &self.config, self.sample_count);
         self.multisampled_color = color_target(&self.device, &self.config, self.sample_count);
         self.sky.resize(&self.device, width, height);
+        self.post.resize(&self.device, width, height);
     }
 
     pub fn update_panel(&self, name: &str, width: u32, height: u32, pixels: &[u8]) -> Result<()> {
@@ -1124,7 +1139,21 @@ impl Renderer {
             }
             error => anyhow::bail!("surface acquisition failed: {error:?}"),
         };
-        let matrix = camera.view_projection(self.config.width as f32 / self.config.height as f32);
+        // Temporal AA jitter: shift the projection by a sub-pixel
+        // Halton offset each frame; the post pass blends history
+        // so edges supersample over time.
+        let jitter = self.post.jitter();
+        let matrix = Mat4::from_translation(Vec3::new(
+            2.0 * jitter[0] / self.config.width.max(1) as f32,
+            2.0 * jitter[1] / self.config.height.max(1) as f32,
+            0.0,
+        )) * camera
+            .view_projection(self.config.width as f32 / self.config.height as f32);
+        if let Some((previous, _)) = self.previous_camera
+            && (camera.position - previous).length() > 100.0
+        {
+            self.post.invalidate();
+        }
         anyhow::ensure!(
             sun.is_finite() && sun.length_squared() > 0.0,
             "invalid sun direction"
@@ -1294,8 +1323,14 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("aircraft scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: self.multisampled_color.as_ref().unwrap_or(&view),
-                    resolve_target: self.multisampled_color.as_ref().map(|_| &view),
+                    view: self
+                        .multisampled_color
+                        .as_ref()
+                        .unwrap_or_else(|| self.post.scene_view()),
+                    resolve_target: self
+                        .multisampled_color
+                        .as_ref()
+                        .map(|_| self.post.scene_view()),
                     depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -1405,6 +1440,15 @@ impl Renderer {
                 effects.draw(&mut pass, weather.simulation_seconds, cockpit);
             }
         }
+        self.post.draw(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &self.camera_bind,
+            &view,
+            self.config.width,
+            self.config.height,
+        );
         self.scene_overlay.draw(&mut encoder, &view);
         let capture = if screenshot.is_some() {
             anyhow::ensure!(
@@ -1524,7 +1568,7 @@ fn color_target(
     Some(
         device
             .create_texture(&wgpu::TextureDescriptor {
-                label: Some("multisampled scene color"),
+                label: Some("multisampled hdr scene"),
                 size: wgpu::Extent3d {
                     width: config.width,
                     height: config.height,
@@ -1533,7 +1577,7 @@ fn color_target(
                 mip_level_count: 1,
                 sample_count,
                 dimension: wgpu::TextureDimension::D2,
-                format: config.format,
+                format: post::SCENE_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             })

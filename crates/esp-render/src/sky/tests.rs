@@ -285,6 +285,8 @@ fn sky_uniform(
         interact2: [0.0; 4],
         cloud_style: [[1.0; 4]; 3],
         rain2: [2.0, 0.0, 0.0, 0.0],
+        gi_sky: [0.24, 0.32, 0.46, 0.0],
+        gi_ground: [0.23, 0.20, 0.16, 0.0],
     }
 }
 
@@ -2407,4 +2409,23 @@ fn blackrack_mapped_comparison() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn sky_probe_is_blue_clear_grey_overcast_dark_night() {
+    let (sky, ground) = sky_irradiance(0.85, 0.0, 60_000.0);
+    assert!(sky[2] > sky[1] && sky[1] > sky[0], "clear sky {sky:?}");
+    assert!(ground[0] > ground[2], "warm bounce {ground:?}");
+    let mean = (sky[0] + sky[1] + sky[2]) / 3.0;
+    assert!((0.28..0.42).contains(&mean), "noon mean {mean}");
+    let (overcast, _) = sky_irradiance(0.85, 1.0, 60_000.0);
+    assert!(
+        (overcast[2] - overcast[0]).abs() < (sky[2] - sky[0]) * 0.3,
+        "overcast greys {overcast:?} vs {sky:?}"
+    );
+    let (night, night_ground) = sky_irradiance(-0.3, 0.0, 60_000.0);
+    assert!(night.iter().all(|v| *v < 0.001), "night {night:?}");
+    assert!(night_ground.iter().all(|v| *v < 0.001));
+    let (dusk, _) = sky_irradiance(0.02, 0.0, 60_000.0);
+    assert!(dusk[1] < sky[1] * 0.6, "dusk dims {dusk:?}");
 }

@@ -38,7 +38,26 @@ fn agx_sigmoid(x: vec3<f32>) -> vec3<f32> {
         - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
 }
 
+// Hemisphere irradiance from the sky probe the CPU integrates
+// each frame (camera.gi_sky up, camera.gi_ground down). This
+// replaces flat grey ambient: shadow sides take sky blue,
+// undersides take warm ground bounce, overcast goes grey. One
+// probe at the aircraft, no occlusion, the degenerate DDGI case.
+fn hemisphere_ambient(n: vec3<f32>) -> vec3<f32> {
+    let up = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    return mix(camera.gi_ground.rgb, camera.gi_sky.rgb, up * up);
+}
+
+// Scene shaders call photo_grade; in the HDR pipeline
+// (camera.rain2.w set) it is identity and the post pass grades
+// the whole frame once via photo_grade_apply. Offscreen harnesses
+// rendering a shader straight to an LDR target keep grading here.
 fn photo_grade(colour_in: vec3<f32>) -> vec3<f32> {
+    if camera.rain2.w > 0.5 { return colour_in; }
+    return photo_grade_apply(colour_in);
+}
+
+fn photo_grade_apply(colour_in: vec3<f32>) -> vec3<f32> {
     var colour = max(colour_in, vec3(0.0)) * exp2(camera.photo.x);
     // White balance before the curve, like a camera: warm keeps the
     // golden hour gold, cool keeps overcast honest. The adapted

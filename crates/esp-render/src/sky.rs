@@ -32,8 +32,52 @@ pub(super) struct CameraUniform {
     /// Per-layer cloud style: density, edge width, detail and
     /// brightness multipliers, all 1 for built-in clouds.
     pub cloud_style: [[f32; 4]; 3],
-    /// Wiper mode 0..3, rain repellent 0..1, condensation 0..1, unused.
+    /// Wiper mode 0..3, rain repellent 0..1, condensation 0..1,
+    /// HDR pipeline flag (scene shaders skip their own grade).
     pub rain2: [f32; 4],
+    /// Sky hemisphere irradiance from the CPU probe, rgb.
+    pub gi_sky: [f32; 4],
+    /// Ground-bounce hemisphere irradiance, rgb.
+    pub gi_ground: [f32; 4],
+}
+
+/// Hemispheric sky and ground irradiance for the ambient probe,
+/// in the renderer's linear units where white paint in noon sun
+/// sits near 1.0. Clear noon sky ambient averages the old flat
+/// 0.35 but blue-weighted; ground bounce is warmer and dimmer.
+/// Overcast collapses both toward grey diffuse, low sun dims and
+/// cools the sky term, night falls to near zero so the existing
+/// night ambient floors carry it. This is an analytic stand-in
+/// for integrating the sky; when atmosphere LUTs land, the probe
+/// should sample the sky-view LUT instead.
+pub fn sky_irradiance(sun_y: f32, coverage: f32, visibility_m: f32) -> ([f32; 4], [f32; 4]) {
+    let daylight = daylight_factor(sun_y);
+    let cover = coverage.clamp(0.0, 1.0);
+    // Haze whitens the sky dome and lifts ambient a little.
+    let haze = (1.0 - (visibility_m / 40_000.0).clamp(0.0, 1.0)) * 0.5;
+    let clear_sky = [0.28, 0.37, 0.53];
+    let overcast_sky = [0.46, 0.48, 0.51];
+    let mut sky = [0.0; 4];
+    for i in 0..3 {
+        let base = clear_sky[i] + (overcast_sky[i] - clear_sky[i]) * cover;
+        sky[i] = base * daylight * (1.0 + haze * 0.3);
+    }
+    // Low sun: the dome cools and dims faster than the daylight
+    // curve, the warm part is near the horizon where a hemisphere
+    // probe cannot put it.
+    let low = (1.0 - (sun_y / 0.35).clamp(0.0, 1.0)).max(0.0);
+    sky[0] *= 1.0 - 0.25 * low;
+    sky[1] *= 1.0 - 0.35 * low;
+    sky[2] *= 1.0 - 0.30 * low;
+    let ground_albedo = [0.34, 0.31, 0.24];
+    let mut ground = [0.0; 4];
+    for i in 0..3 {
+        // Bounce is sun and sky light off the surface below,
+        // greyed by overcast like the sky term.
+        let tint = ground_albedo[i] + (0.27 - ground_albedo[i]) * cover;
+        ground[i] = tint * daylight * (0.75 + 0.25 * cover);
+    }
+    (sky, ground)
 }
 
 /// User photographic trims. Defaults are the calibrated look; the
@@ -204,6 +248,13 @@ pub(super) fn uniform(
     weather: Weather,
     cockpit: bool,
 ) -> CameraUniform {
+    let coverage = weather
+        .clouds
+        .iter()
+        .flatten()
+        .map(|layer| layer.coverage)
+        .fold(0.0, f64::max) as f32;
+    let (gi_sky, gi_ground) = sky_irradiance(sun.y, coverage, weather.visibility_m as f32);
     CameraUniform {
         view_projection: matrix.to_cols_array_2d(),
         inverse_view_projection: matrix.inverse().to_cols_array_2d(),
@@ -284,8 +335,10 @@ pub(super) fn uniform(
             weather.wiper.clamp(0.0, 3.0) as f32,
             weather.repellent.clamp(0.0, 1.0) as f32,
             weather.condensation.clamp(0.0, 1.0) as f32,
-            0.0,
+            1.0,
         ],
+        gi_sky,
+        gi_ground,
     }
 }
 

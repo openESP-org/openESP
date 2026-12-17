@@ -18,6 +18,8 @@ struct Camera {
     interact2: vec4<f32>,
     cloud_style: array<vec4<f32>, 3>,
     rain2: vec4<f32>,
+    gi_sky: vec4<f32>,
+    gi_ground: vec4<f32>,
 }
 struct AutogenUniform {
     // Camera position in the local frame, unused w.
@@ -42,7 +44,8 @@ fn rotate(axis: vec2<f32>, local: vec2<f32>) -> vec2<f32> {
 fn shade(colour: vec3<f32>, normal: vec3<f32>, distance: f32, ray: vec3<f32>) -> vec3<f32> {
     let daylight = daylight_factor(camera.sun.y);
     let diffuse = max(dot(normal, normalize(camera.sun.xyz)), 0.0);
-    var lit = colour * (0.34 + 0.85 * diffuse) * mix(0.006, 1.0, daylight);
+    var lit = colour * (hemisphere_ambient(normal)
+        + vec3(0.85 * diffuse * daylight) + vec3(0.006 * (1.0 - daylight)));
     if camera.moon.w > 0.01 {
         let night = night_factor(camera.sun.y);
         lit += colour * vec3(0.55, 0.65, 0.85) * camera.moon.w * night * 0.06;

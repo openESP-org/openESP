@@ -12,7 +12,7 @@ impl super::Renderer {
             &self.device,
             &self.queue,
             &self.sky.camera_layout(),
-            self.config.format,
+            super::post::SCENE_FORMAT,
             self.sample_count,
             content,
         )?);

@@ -18,6 +18,8 @@ struct Camera {
     interact2: vec4<f32>,
     cloud_style: array<vec4<f32>, 3>,
     rain2: vec4<f32>,
+    gi_sky: vec4<f32>,
+    gi_ground: vec4<f32>,
 }
 struct Sprite {
     position: vec4<f32>,
