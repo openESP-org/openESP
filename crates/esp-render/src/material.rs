@@ -164,6 +164,82 @@ impl PipelineKey {
     }
 }
 
+/// Legacy FSX/P3D surface response packed for the shader:
+/// specular colour and power, reflection/detail/ambient scales
+/// with map and blend flags, and specular-map power scale,
+/// bloom floor and per-map UV flips. These fields were parsed
+/// for years and dropped, which is why legacy content shaded
+/// diffuse-only. Flag bits match aircraft.wgsl.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn legacy_surface(
+    source: &esp_formats::mdl::material::Material,
+    specular_map: Option<bool>,
+    detail_map: Option<bool>,
+    reflection_map: Option<bool>,
+    fresnel_map: Option<bool>,
+    diffuse_flip: bool,
+) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let sane = |value: f32, fallback: f32| {
+        if value.is_finite() { value } else { fallback }
+    };
+    let mut flags = 0.0;
+    let mut flips = 0.0;
+    for (bit, flip_bit, map) in [
+        (1.0, 1.0, specular_map),
+        (2.0, 2.0, detail_map),
+        (4.0, 4.0, reflection_map),
+        (8.0, 8.0, fresnel_map),
+    ] {
+        if let Some(flip) = map {
+            flags += bit;
+            if flip != diffuse_flip {
+                flips += flip_bit;
+            }
+        }
+    }
+    if source.flags & 0x2000 != 0 {
+        flags += 16.0;
+    }
+    if source.flags & 0x4000 != 0 {
+        flags += 32.0;
+    }
+    if source.flags & 0x40 != 0 {
+        flags += 64.0;
+    }
+    if source.flags & 0x01 != 0 {
+        flags += 128.0;
+    }
+    if source.flags & 0x100 != 0 {
+        flags += 256.0;
+    }
+    if source.flags & 0x200 != 0 {
+        flags += 512.0;
+    }
+    if source.flags & 0x400 != 0 {
+        flags += 1024.0;
+    }
+    (
+        [
+            sane(source.specular[0], 0.0).clamp(0.0, 2.0),
+            sane(source.specular[1], 0.0).clamp(0.0, 2.0),
+            sane(source.specular[2], 0.0).clamp(0.0, 2.0),
+            sane(source.specular_power, 0.0).clamp(0.0, 512.0),
+        ],
+        [
+            sane(source.reflection_scale, 0.0).clamp(0.0, 200.0),
+            sane(source.detail_scale, 1.0).clamp(0.0, 512.0),
+            sane(source.ambient_light_scale, 1.0).clamp(0.0, 2.0),
+            flags,
+        ],
+        [
+            sane(source.specular_map_power_scale, 1.0).clamp(0.0, 1024.0),
+            sane(source.specular_bloom_floor, 0.0).clamp(0.0, 2.0),
+            flips,
+            0.0,
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +263,28 @@ mod tests {
             assert!(texture_format(format, true).is_srgb());
             assert!(!texture_format(format, false).is_srgb());
         }
+    }
+    #[test]
+    fn packs_legacy_surface_response_and_flags() {
+        let mut source = esp_formats::mdl::material::materials(&[0; 120])
+            .unwrap()
+            .remove(0);
+        source.flags = 0x01 | 0x40 | 0x2000 | 0x400;
+        source.specular = [0.5, 0.4, 0.3, 1.0];
+        source.specular_power = 90.0;
+        source.reflection_scale = 30.0;
+        source.detail_scale = 12.0;
+        source.ambient_light_scale = 1.0;
+        source.specular_map_power_scale = 202.0;
+        source.specular_bloom_floor = 0.9;
+        let (specular, surface, surface2) =
+            legacy_surface(&source, Some(true), Some(false), None, Some(false), false);
+        assert_eq!(specular, [0.5, 0.4, 0.3, 90.0]);
+        assert_eq!(surface[..3], [30.0, 12.0, 1.0]);
+        // spec+detail+fresnel maps, inverse-diffuse blend, global
+        // env, specular material, fresnel specular ramp.
+        assert_eq!(surface[3], 1.0 + 2.0 + 8.0 + 16.0 + 64.0 + 128.0 + 1024.0);
+        assert_eq!(surface2, [202.0, 0.9, 1.0, 0.0]);
     }
     #[test]
     fn preserves_colour_blending_and_depth_flags() {

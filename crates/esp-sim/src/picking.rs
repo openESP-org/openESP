@@ -172,6 +172,10 @@ mod tests {
                 metallic_texture: None,
                 normal_texture: None,
                 emissive_texture: None,
+                specular_texture: None,
+                detail_texture: None,
+                reflection_texture: None,
+                fresnel_texture: None,
                 pbr: None,
             }],
             lods: vec![Lod {

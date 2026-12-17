@@ -7,12 +7,12 @@ edition = "2024"
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 esp-assets = { path = "../esp-assets" }
+esp-formats = { path = "../esp-formats" }
 glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png"] }
 wgpu = "30"
 winit = "0.30"
 
 [dev-dependencies]
-esp-formats = { path = "../esp-formats" }
 naga = { version = "30", features = ["wgsl-in"] }
 pollster = "0.4"

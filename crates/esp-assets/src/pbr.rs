@@ -29,6 +29,7 @@ pub fn load(pbr: &PbrMaterial, textures: &[&[u8]]) -> Result<Material> {
     let metallic_texture = resolve_texture(pbr.metallic_texture, "metallic")?;
     let normal_texture = resolve_texture(pbr.normal_texture, "normal")?;
     let emissive_texture = resolve_texture(pbr.emissive_texture, "emissive")?;
+    let detail_texture = resolve_texture(pbr.detail_texture, "detail")?;
     let (source_blend, destination_blend, alpha_flag) = match pbr.render_mode {
         0 => (2, 1, false),
         1 => (2, 1, true),
@@ -69,6 +70,10 @@ pub fn load(pbr: &PbrMaterial, textures: &[&[u8]]) -> Result<Material> {
         metallic_texture,
         normal_texture,
         emissive_texture,
+        specular_texture: None,
+        detail_texture,
+        reflection_texture: None,
+        fresnel_texture: None,
         pbr: Some(pbr.clone()),
     })
 }

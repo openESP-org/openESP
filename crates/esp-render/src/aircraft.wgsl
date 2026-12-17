@@ -31,6 +31,9 @@ struct Draw {
     settings: vec4<f32>,
     pbr: vec4<f32>,
     normal_settings: vec4<f32>,
+    specular: vec4<f32>,
+    surface: vec4<f32>,
+    surface2: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(1) @binding(0) var<uniform> draw: Draw;
@@ -39,6 +42,10 @@ struct Draw {
 @group(1) @binding(3) var metallic_texture: texture_2d<f32>;
 @group(1) @binding(4) var normal_texture: texture_2d<f32>;
 @group(1) @binding(5) var emissive_texture: texture_2d<f32>;
+@group(1) @binding(6) var specular_texture: texture_2d<f32>;
+@group(1) @binding(7) var detail_texture: texture_2d<f32>;
+@group(1) @binding(8) var reflection_texture: texture_2d<f32>;
+@group(1) @binding(9) var fresnel_texture: texture_2d<f32>;
 // Reduced cloud target marched this frame, sampled instead of
 // marching per geometry pixel when camera.temporal.w says it exists.
 @group(2) @binding(0) var cloud_colour: texture_2d<f32>;
@@ -169,6 +176,92 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
         * vec3(1.0 + 0.04 * coarse, 1.0, 1.0 - 0.04 * coarse);
 }
 
+// Analytic environment probe: sky gradient, horizon haze, ground
+// bounce and a sun lobe, blurred toward the hemisphere average as
+// roughness rises. This is the reflection every dry surface was
+// missing; a rendered cubemap can replace the probe later without
+// changing the material code that consumes it.
+fn env_colour(reflected: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let daylight = daylight_factor(camera.sun.y);
+    let up = clamp(reflected.y * 0.5 + 0.5, 0.0, 1.0);
+    var colour = mix(camera.gi_ground.rgb, camera.gi_sky.rgb, pow(up, 1.6));
+    colour = mix(colour, haze_colour(reflected),
+        exp(-abs(reflected.y) * 5.0) * 0.65);
+    let sun = normalize(camera.sun.xyz);
+    let mu = max(dot(reflected, sun), 0.0);
+    let sharp = mix(900.0, 24.0, roughness);
+    colour += vec3(1.0, 0.95, 0.88) * pow(mu, sharp)
+        * mix(2.6, 0.35, roughness) * daylight;
+    colour += vec3(1.0, 0.9, 0.78) * pow(mu, 6.0) * 0.10 * daylight;
+    if camera.moon.w > 0.01 {
+        let moon_mu = max(dot(reflected, normalize(camera.moon.xyz)), 0.0);
+        colour += vec3(0.55, 0.65, 0.85) * pow(moon_mu, sharp)
+            * camera.moon.w * night_factor(camera.sun.y) * 0.25;
+    }
+    let average = mix(camera.gi_ground.rgb, camera.gi_sky.rgb, 0.62);
+    return mix(colour, average, roughness * roughness * 0.55);
+}
+
+fn ggx_specular(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>,
+    roughness: f32, f0: vec3<f32>) -> vec3<f32> {
+    let h = normalize(l + v);
+    let nl = max(dot(n, l), 0.0);
+    let nv = max(dot(n, v), 0.001);
+    let nh = max(dot(n, h), 0.0);
+    let vh = max(dot(v, h), 0.0);
+    let rough = clamp(roughness, 0.045, 1.0);
+    let a2 = pow(rough, 4.0);
+    let d = a2 / max(3.14159265 * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0), 0.000001);
+    let k = (rough + 1.0) * (rough + 1.0) / 8.0;
+    let g = (nl / (nl * (1.0 - k) + k)) * (nv / (nv * (1.0 - k) + k));
+    let f = f0 + (vec3(1.0) - f0) * pow(1.0 - vh, 5.0);
+    return d * g * f / max(4.0 * nl * nv, 0.001);
+}
+
+fn surface_flag(bit: f32) -> bool {
+    return fract(floor(draw.surface.w / bit) * 0.5) > 0.25;
+}
+fn map_uv(uv: vec2<f32>, flip_bit: f32) -> vec2<f32> {
+    let flip = fract(floor(draw.surface2.z / flip_bit) * 0.5) > 0.25;
+    return vec2(uv.x, select(uv.y, 1.0 - uv.y, flip));
+}
+
+// Concrete breakup for apron, taxiway and runway polygons: slab
+// joints at authored airfield scale, expansion lines, tire wear
+// and aggregate grain, all world anchored and footprint faded.
+// Returns albedo multiplier and a roughness offset so the sun
+// specular breaks up instead of sheeting over a flat grey sheet.
+fn pavement_breakup(position: vec3<f32>) -> vec2<f32> {
+    let world_xz = position.xz + camera.ground.xy;
+    let footprint = length(fwidth(world_xz));
+    var albedo = 1.0;
+    var rough_offset = 0.0;
+    // Slab joints every 7.5 m with a darker sealed line.
+    let slab = world_xz / 7.5;
+    let edge = min(fract(slab), vec2(1.0) - fract(slab)) * 7.5;
+    let joint = 1.0 - smoothstep(0.02, 0.02 + footprint * 1.5, min(edge.x, edge.y));
+    let joint_fade = 1.0 - smoothstep(0.25, 0.9, footprint);
+    albedo *= 1.0 - joint * joint_fade * 0.12;
+    rough_offset += joint * joint_fade * 0.10;
+    // Per-slab tone shift, so neighbouring slabs differ like
+    // poured concrete sections do.
+    let slab_tone = ground_noise(floor(slab) * 0.37 + vec2(11.0));
+    albedo *= 0.965 + slab_tone * 0.07;
+    // Tire wear and rubber deposits in broad streaks.
+    let wear = ground_noise(world_xz / 13.0 + vec2(47.0, 3.0));
+    albedo *= 1.0 - smoothstep(0.58, 0.85, wear) * 0.20;
+    rough_offset -= smoothstep(0.58, 0.85, wear) * 0.14;
+    // Aggregate grain at close range.
+    let grain_fade = 1.0 - smoothstep(0.015, 0.06, footprint);
+    if grain_fade > 0.001 {
+        let grain = ground_noise(world_xz / 0.09)
+            * 0.6 + ground_noise(world_xz / 0.35 + vec2(7.0)) * 0.4;
+        albedo *= 1.0 + (grain - 0.5) * 0.22 * grain_fade;
+        rough_offset += (grain - 0.5) * 0.16 * grain_fade;
+    }
+    return vec2(albedo, rough_offset);
+}
+
 @vertex fn vs_main(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) tangent: vec4<f32>) -> Output {
     var output: Output;
     output.position = camera.view_projection * draw.model * vec4(position, 1.0);
@@ -191,6 +284,24 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
     if draw.normal_settings.x > 0.5 {
         let normal_uv = vec2(input.uv.x, select(input.uv.y, 1.0 - input.uv.y, draw.normal_settings.y > 0.0)) * abs(draw.normal_settings.y);
         normal_sample = textureSample(normal_texture, texture_sampler, normal_uv);
+    }
+    var specular_sample = vec4(0.0);
+    if surface_flag(1.0) {
+        specular_sample = textureSample(specular_texture, texture_sampler,
+            map_uv(input.uv, 1.0));
+    }
+    if surface_flag(2.0) {
+        // Authored detail grain tiled by detail scale, faded once
+        // the pixel footprint passes the tile so it never aliases.
+        let scale = max(draw.surface.y, 1.0);
+        let detail_uv = map_uv(input.uv, 2.0) * scale;
+        let footprint = length(fwidth(detail_uv));
+        let fade = 1.0 - smoothstep(0.35, 0.9, footprint);
+        if fade > 0.001 {
+            let detail = textureSample(detail_texture, texture_sampler, detail_uv);
+            colour = vec4(colour.rgb * mix(vec3(1.0), detail.rgb * 2.0, 0.5 * fade),
+                colour.a);
+        }
     }
     let alpha = colour.a;
     let threshold = draw.settings.z;
@@ -272,36 +383,146 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
     }
     n *= select(-1.0, 1.0, front_facing);
     let sun_shadow = shadow_factor(input.camera_relative_position, n);
+    // Unified surface response. Every solid surface gets specular,
+    // fresnel and environment reflection, the X-Plane 12 rule: no
+    // diffuse-only path. PV44 PBR materials feed metallic and
+    // smoothness; legacy FSX/P3D materials feed specular colour,
+    // power, maps and reflection scale; unauthored surfaces get a
+    // physical default by kind so scenery and ground respond too.
+    let view = normalize(-input.camera_relative_position);
+    let sun_dir = normalize(camera.sun.xyz);
+    let mode0 = draw.settings.y;
+    let is_pavement = draw.surface2.w > 0.5 && n.y > 0.6;
+    var pavement = vec2(1.0, 0.0);
+    if is_pavement {
+        pavement = pavement_breakup(input.camera_relative_position);
+        colour = vec4(colour.rgb * pavement.x, colour.a);
+    }
+    var metal = 0.0;
+    var roughness = 0.42;
+    var f0 = vec3(0.04);
+    var env_strength = 0.35;
+    var ao = 1.0;
+    var coat = 0.0;
     if draw.pbr.z > 0.5 {
-        let l = normalize(camera.sun.xyz);
-        let v = normalize(-input.camera_relative_position);
-        let h = normalize(l + v);
-        let nl = max(dot(n, l), 0.0);
-        let nv = max(dot(n, v), 0.001);
-        let nh = max(dot(n, h), 0.0);
-        let vh = max(dot(v, h), 0.0);
-        var metal = draw.pbr.x;
-        var roughness = draw.pbr.y;
+        metal = draw.pbr.x;
+        roughness = draw.pbr.y;
         if draw.pbr.w > 0.5 {
             metal = metal_sample.r;
             roughness = 1.0 - metal_sample.a;
+            // P3D metallic map G channel is baked occlusion.
+            ao = clamp(metal_sample.g, 0.05, 1.0);
         }
-        let rough = max(roughness, 0.045);
-        let a = rough * rough;
-        let a2 = a * a;
-        let d = a2 / max(3.14159265 * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0), 0.000001);
-        let k = (rough + 1.0) * (rough + 1.0) / 8.0;
-        let g = (nl / (nl * (1.0 - k) + k)) * (nv / (nv * (1.0 - k) + k));
-        let f0 = mix(vec3(0.04), colour.rgb, metal);
-        let f = f0 + (vec3(1.0) - f0) * pow(1.0 - vh, 5.0);
-        let specular = d * g * f / max(4.0 * nl * nv, 0.001);
-        let diffuse = (vec3(1.0) - f) * (1.0 - metal) * colour.rgb / 3.14159265;
-        lit = colour.rgb * (night_ambient(n, daylight) + hemisphere_ambient(n) * 0.57)
-            + (diffuse + specular) * sun_transmittance * nl * 2.0 * daylight * cloud_light * sun_shadow;
+        f0 = mix(vec3(0.04), colour.rgb, metal);
+        env_strength = mix(0.55, 1.0, metal);
+        coat = select(0.0, 0.5, metal < 0.1 && roughness < 0.55);
     } else {
-        let diffuse_light = 0.65 * max(dot(n, normalize(camera.sun.xyz)),0.0) * daylight * cloud_light * sun_shadow;
-        lit = colour.rgb * (night_ambient(n, daylight) + hemisphere_ambient(n)
-            + diffuse_light * sun_transmittance);
+        // Legacy authored response.
+        var spec_colour = draw.specular.rgb;
+        var power = draw.specular.w;
+        if surface_flag(1.0) {
+            let authored = max(spec_colour, vec3(0.001));
+            let scale = select(vec3(1.0), authored,
+                max(spec_colour.r, max(spec_colour.g, spec_colour.b)) > 0.001);
+            spec_colour = specular_sample.rgb * scale;
+            let map_power = specular_sample.a
+                * max(draw.surface2.x, 1.0);
+            power = select(power, map_power,
+                specular_sample.a > 0.001 && draw.surface2.x > 0.001);
+        }
+        let authored_spec = max(spec_colour.r,
+            max(spec_colour.g, spec_colour.b)) > 0.001 || power > 0.5;
+        if authored_spec {
+            roughness = clamp(sqrt(2.0 / (max(power, 1.0) + 2.0)), 0.06, 0.92);
+            f0 = clamp(spec_colour, vec3(0.0), vec3(1.0));
+            if max(f0.r, max(f0.g, f0.b)) < 0.01 {
+                f0 = vec3(0.04);
+            }
+        } else if mode0 > 0.5 && mode0 < 5.5 {
+            // Ground, terrain, photo and pavement defaults.
+            roughness = select(0.90, 0.84, is_pavement);
+            f0 = vec3(0.02);
+            env_strength = select(0.06, 0.10, is_pavement);
+        } else {
+            // Unauthored model surface: painted composite default.
+            roughness = 0.40;
+            f0 = vec3(0.04);
+            env_strength = 0.38;
+        }
+        // Reflection scale is authored in percent: the SDK
+        // airliner recipe is 30, so 30 means a 0.3 env blend.
+        if draw.surface.x > 0.001 {
+            env_strength = clamp(draw.surface.x / 100.0, 0.0, 1.0);
+        }
+        if surface_flag(64.0) || surface_flag(4.0) {
+            env_strength = max(env_strength, 0.30);
+        }
+        if surface_flag(16.0) {
+            env_strength *= 1.0 - alpha;
+        }
+        if surface_flag(32.0) {
+            env_strength *= specular_sample.a;
+        }
+        coat = select(0.0, 0.55,
+            mode0 < 0.5 && roughness < 0.60 && env_strength > 0.05);
+        roughness = clamp(roughness + pavement.y, 0.05, 0.97);
+        if mode0 > 1.5 && mode0 < 2.5 {
+            env_strength = min(env_strength, 0.45);
+        }
+        if camera.world.w > 0.5 && mode0 < 0.5 {
+            // Cockpit interior: env and coat would veil the panel
+            // in sky colour; real glareshield sheen is local.
+            env_strength *= 0.22;
+            coat *= 0.25;
+        }
+    }
+    let ambient_scale = select(1.0, draw.surface.z, draw.surface.z > 0.001);
+    // Contact and cavity darkening on ambient only: downward and
+    // grazing surfaces gather less sky, which seats objects on
+    // the ground instead of floating them.
+    let cavity = mix(0.55, 1.0, clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
+    let ambient = (night_ambient(n, daylight)
+        + hemisphere_ambient(n) * select(1.0, 0.57, draw.pbr.z > 0.5))
+        * ambient_scale * ao * cavity;
+    let nl = max(dot(n, sun_dir), 0.0);
+    let nv = max(dot(n, view), 0.001);
+    var fresnel = f0 + (vec3(1.0) - f0) * pow(1.0 - nv, 5.0);
+    if surface_flag(8.0) && surface_flag(256.0) {
+        // Authored fresnel ramp for reflection, sampled by ndotv.
+        let ramp = textureSample(fresnel_texture, texture_sampler,
+            vec2(nv, 0.5)).rgb;
+        fresnel = clamp(ramp, vec3(0.0), vec3(1.0));
+    }
+    let sun_specular = ggx_specular(n, view, sun_dir, roughness, f0)
+        + coat * ggx_specular(n, view, sun_dir, 0.12, vec3(0.04));
+    let diffuse_brdf = (vec3(1.0) - fresnel) * (1.0 - metal)
+        * colour.rgb / 3.14159265;
+    // Direct sun keeps the calibrated diffuse level the grade was
+    // tuned around; specular and env are added on top, which is
+    // the missing top end in the old frame.
+    let diffuse_level = select(0.65, 2.0 / 3.14159265, draw.pbr.z > 0.5);
+    lit = colour.rgb * ambient
+        + colour.rgb * diffuse_level * nl * daylight * cloud_light
+            * sun_shadow * sun_transmittance * (1.0 - metal)
+        + sun_specular * sun_transmittance * nl * 3.2 * daylight
+            * cloud_light * sun_shadow;
+    // Environment reflection, fresnel weighted, occluded by AO.
+    let reflected = reflect(-view, n);
+    var env = env_colour(reflected, roughness);
+    if surface_flag(4.0) {
+        // Authored reflection map sampled as an equirect probe.
+        let equirect = vec2(
+            atan2(reflected.z, reflected.x) / 6.2831853 + 0.5,
+            acos(clamp(reflected.y, -1.0, 1.0)) / 3.14159265);
+        env = mix(env, textureSample(reflection_texture, texture_sampler,
+            equirect).rgb, 0.75);
+    }
+    lit += env * fresnel * env_strength * ao * cloud_light
+        * (1.0 - roughness * 0.65);
+    if coat > 0.001 {
+        let coat_fresnel = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
+        lit += env_colour(reflected, 0.12) * coat_fresnel * coat
+            * env_strength * ao;
     }
     if camera.moon.w > 0.01 {
         let night = night_factor(camera.sun.y);
@@ -551,27 +772,15 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
         // Wrap term: floodlight scatter and bounce lift the
         // fuselage side facing away from the mast a little,
         // instead of a hard terminator to pure black.
-        let wrap = clamp((dot(n, direction) + 0.35) / 1.35, 0.0, 1.0);
+        let wrap = clamp((dot(n, direction) + 0.55) / 1.55, 0.0, 1.0);
         let diffuse = pow(wrap, 1.5) * cone * falloff;
-        var response = colour.rgb;
-        if draw.pbr.z > 0.5 {
-            let metal = clamp(select(draw.pbr.x, metal_sample.r, draw.pbr.w > 0.5), 0.0, 1.0);
-            let rough = max(select(draw.pbr.y, 1.0 - metal_sample.a, draw.pbr.w > 0.5), 0.045);
-            let view = normalize(-input.camera_relative_position);
-            let half_vector = normalize(direction + view);
-            let nl = max(dot(n, direction), 0.0);
-            let nv = max(dot(n, view), 0.001);
-            let nh = max(dot(n, half_vector), 0.0);
-            let vh = max(dot(view, half_vector), 0.0);
-            let a2 = pow(rough, 4.0);
-            let d = a2 / max(3.14159265 * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0), 0.000001);
-            let k = (rough + 1.0) * (rough + 1.0) / 8.0;
-            let g = (nl / (nl * (1.0 - k) + k)) * (nv / (nv * (1.0 - k) + k));
-            let f0 = mix(vec3(0.04), colour.rgb, metal);
-            let f = f0 + (vec3(1.0) - f0) * pow(1.0 - vh, 5.0);
-            response = (vec3(1.0) - f) * (1.0 - metal) * colour.rgb / 3.14159265
-                + d * g * f / max(4.0 * nl * nv, 0.001);
-        }
+        // Every surface answers local lights with specular and
+        // clearcoat too, so apron floodlights streak down a
+        // fuselage instead of only pooling on the ground.
+        let lamp_specular = ggx_specular(n, view, direction, roughness, f0)
+            + coat * ggx_specular(n, view, direction, 0.12, vec3(0.04));
+        var response = colour.rgb * (1.0 - metal)
+            + lamp_specular * 3.14159265;
         lit += response * light[2].rgb * light[2].w * diffuse / 12.56637;
     }
     if emission_enabled {
@@ -584,8 +793,8 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
         switch emission_mode {
             case 0u: { lit += seated; }
             case 1u: { lit += seated * night; }
-            case 2u: { lit = mix(lit, seated, night * 0.9); }
-            default: { lit = mix(lit, lit * emission, night); }
+            case 2u: { lit += seated * night; }
+            default: { lit += seated * night; }
         }
     }
     let fogged = weather_fog(weather_volume(lit, input.camera_relative_position, input.position.xy), input.camera_relative_position);

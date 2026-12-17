@@ -104,6 +104,10 @@ pub struct Material {
     pub metallic_texture: Option<String>,
     pub normal_texture: Option<String>,
     pub emissive_texture: Option<String>,
+    pub specular_texture: Option<String>,
+    pub detail_texture: Option<String>,
+    pub reflection_texture: Option<String>,
+    pub fresnel_texture: Option<String>,
     pub pbr: Option<mdl::material::PbrMaterial>,
 }
 
@@ -765,6 +769,22 @@ impl Model {
                         .transpose()?,
                     emissive_texture: maps
                         .emissive
+                        .map(|name| std::str::from_utf8(name).map(str::to_owned))
+                        .transpose()?,
+                    specular_texture: maps
+                        .specular
+                        .map(|name| std::str::from_utf8(name).map(str::to_owned))
+                        .transpose()?,
+                    detail_texture: maps
+                        .detail
+                        .map(|name| std::str::from_utf8(name).map(str::to_owned))
+                        .transpose()?,
+                    reflection_texture: maps
+                        .reflection
+                        .map(|name| std::str::from_utf8(name).map(str::to_owned))
+                        .transpose()?,
+                    fresnel_texture: maps
+                        .fresnel
                         .map(|name| std::str::from_utf8(name).map(str::to_owned))
                         .transpose()?,
                     pbr: None,

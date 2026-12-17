@@ -1284,6 +1284,9 @@ fn geometry_samples_cloud_target_offscreen() {
         settings: [0.0; 4],
         pbr: [0.0; 4],
         normal_settings: [0.0; 4],
+        specular: [0.0; 4],
+        surface: [0.0; 4],
+        surface2: [0.0; 4],
     };
     let draw_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,

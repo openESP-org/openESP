@@ -72,6 +72,9 @@ struct DrawUniform {
     settings: [f32; 4],
     pbr: [f32; 4],
     normal_settings: [f32; 4],
+    specular: [f32; 4],
+    surface: [f32; 4],
+    surface2: [f32; 4],
 }
 
 struct Draw {
@@ -100,6 +103,10 @@ struct DrawData<'a> {
     metallic_map: Option<&'a wgpu::TextureView>,
     normal_map: Option<&'a wgpu::TextureView>,
     emissive_map: Option<&'a wgpu::TextureView>,
+    specular_map: Option<&'a wgpu::TextureView>,
+    detail_map: Option<&'a wgpu::TextureView>,
+    reflection_map: Option<&'a wgpu::TextureView>,
+    fresnel_map: Option<&'a wgpu::TextureView>,
 }
 
 pub struct Renderer {
@@ -325,7 +332,7 @@ fn apron_floodlights(
     let night = 1.0 - sky::daylight_factor(sun_y);
     let parked = (1.0 - (speed / 4.0).clamp(0.0, 1.0))
         * (1.0 - ((origin.y as f32 - 6.0) / 14.0).clamp(0.0, 1.0));
-    let intensity = 2600.0 * night.powf(1.5) * parked;
+    let intensity = 3800.0 * night.powf(1.5) * parked;
     if intensity < 50.0 {
         return;
     }
@@ -344,7 +351,7 @@ fn apron_floodlights(
         };
         let position = (origin + offset - camera).as_vec3();
         *slot = [
-            [position.x, position.y, position.z, 70.0],
+            [position.x, position.y, position.z, 115.0],
             [0.0, -1.0, 0.0, 1.0],
             [colour[0], colour[1], colour[2], intensity],
             [1.0, 1.5, 1.0, 0.0],
@@ -533,6 +540,46 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let sky = sky::Sky::new(
@@ -649,6 +696,7 @@ impl Renderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 16,
             ..Default::default()
         });
         let exterior = uploader.upload(
@@ -731,6 +779,9 @@ impl Renderer {
                     settings: [0.0, if terrain.is_some() { 3.0 } else { 1.0 }, 0.0, 0.0],
                     pbr: [0.0; 4],
                     normal_settings: [0.0; 4],
+                    specular: [0.0; 4],
+                    surface: [0.0; 4],
+                    surface2: [0.0; 4],
                 },
                 blended: false,
                 node: None,
@@ -738,6 +789,10 @@ impl Renderer {
                 metallic_map: None,
                 normal_map: None,
                 emissive_map: None,
+                specular_map: None,
+                detail_map: None,
+                reflection_map: None,
+                fresnel_map: None,
             },
         );
         let photo_key = PipelineKey {
@@ -779,6 +834,8 @@ impl Renderer {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 16,
             ..Default::default()
         });
         let mut photo_draws = Vec::with_capacity(photos.len());
@@ -835,6 +892,9 @@ impl Renderer {
                         settings: [0.0, 2.0, 0.0, 0.0],
                         pbr: [0.0; 4],
                         normal_settings: [0.0; 4],
+                        specular: [0.0; 4],
+                        surface: [0.0; 4],
+                        surface2: [0.0; 4],
                     },
                     blended: true,
                     node: None,
@@ -842,6 +902,10 @@ impl Renderer {
                     metallic_map: None,
                     normal_map: None,
                     emissive_map: None,
+                    specular_map: None,
+                    detail_map: None,
+                    reflection_map: None,
+                    fresnel_map: None,
                 },
             ));
         }
@@ -875,6 +939,9 @@ impl Renderer {
                         settings: [0.0, 2.0, 0.0, 0.0],
                         pbr: [0.0; 4],
                         normal_settings: [0.0; 4],
+                        specular: [0.0; 4],
+                        surface: [0.0; 4],
+                        surface2: [0.0, 0.0, 0.0, 1.0],
                     },
                     blended: false,
                     node: None,
@@ -882,6 +949,10 @@ impl Renderer {
                     metallic_map: None,
                     normal_map: None,
                     emissive_map: None,
+                    specular_map: None,
+                    detail_map: None,
+                    reflection_map: None,
+                    fresnel_map: None,
                 },
             ));
         }
@@ -916,6 +987,9 @@ impl Renderer {
                         settings: [0.0, 2.0, 0.0, 0.0],
                         pbr: [0.0; 4],
                         normal_settings: [0.0; 4],
+                        specular: [0.0; 4],
+                        surface: [0.0; 4],
+                        surface2: [0.0, 0.0, 0.0, 1.0],
                     },
                     blended: false,
                     node: None,
@@ -923,6 +997,10 @@ impl Renderer {
                     metallic_map: None,
                     normal_map: None,
                     emissive_map: None,
+                    specular_map: None,
+                    detail_map: None,
+                    reflection_map: None,
+                    fresnel_map: None,
                 },
             ));
         }
@@ -963,6 +1041,9 @@ impl Renderer {
                             settings: [0.0, 2.0, 0.0, 0.0],
                             pbr: [0.0; 4],
                             normal_settings: [0.0; 4],
+                            specular: [0.0; 4],
+                            surface: [0.0; 4],
+                            surface2: [0.0, 0.0, 0.0, 1.0],
                         },
                         blended: false,
                         node: None,
@@ -970,6 +1051,10 @@ impl Renderer {
                         metallic_map: None,
                         normal_map: None,
                         emissive_map: None,
+                        specular_map: None,
+                        detail_map: None,
+                        reflection_map: None,
+                        fresnel_map: None,
                     },
                 ));
             }

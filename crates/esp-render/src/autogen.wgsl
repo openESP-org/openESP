@@ -49,6 +49,17 @@ fn shade(colour: vec3<f32>, normal: vec3<f32>, distance: f32, ray: vec3<f32>) ->
     let diffuse = max(dot(normal, normalize(camera.sun.xyz)), 0.0);
     var lit = colour * (hemisphere_ambient(normal)
         + vec3(0.85 * diffuse * daylight) + vec3(0.006 * (1.0 - daylight)));
+    // View-dependent response like every other surface: fresnel
+    // sky reflection at grazing angles and a broad sun specular,
+    // so walls and roofs stop reading as flat cardboard.
+    let view = -ray;
+    let nv = max(dot(normal, view), 0.0);
+    let fresnel = 0.03 + 0.97 * pow(1.0 - nv, 5.0);
+    lit += haze_colour(reflect(-view, normal)) * fresnel * 0.30;
+    let half_vector = normalize(normalize(camera.sun.xyz) + view);
+    lit += vec3(1.0, 0.96, 0.9)
+        * pow(max(dot(normal, half_vector), 0.0), 36.0)
+        * 0.16 * daylight;
     if camera.moon.w > 0.01 {
         let night = night_factor(camera.sun.y);
         lit += colour * vec3(0.55, 0.65, 0.85) * camera.moon.w * night * 0.06;
@@ -118,7 +129,10 @@ struct BuildingOutput {
             }
         }
     }
-    let lit = shade(colour, normal, input.distance, input.ray);
+    var lit = shade(colour, normal, input.distance, input.ray);
+    // Contact darkening at the building base.
+    let base = smoothstep(0.0, 0.18, input.local.y + 0.5);
+    lit *= mix(0.55, 1.0, base);
     return vec4(photo_grade(precipitation(lit, input.position.xy)), 1.0);
 }
 

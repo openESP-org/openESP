@@ -19,6 +19,10 @@ pub(super) fn make_draw(
         metallic_map,
         normal_map,
         emissive_map,
+        specular_map,
+        detail_map,
+        reflection_map,
+        fresnel_map,
     } = data;
     let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("draw"),
@@ -52,6 +56,22 @@ pub(super) fn make_draw(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(emissive_map.unwrap_or(texture)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(specular_map.unwrap_or(texture)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(detail_map.unwrap_or(texture)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(reflection_map.unwrap_or(texture)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::TextureView(fresnel_map.unwrap_or(texture)),
             },
         ],
     });

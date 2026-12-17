@@ -372,6 +372,9 @@ fn uniform(mode: f32, alpha: f32) -> DrawUniform {
         settings: [0.0, mode, 0.0, 0.0],
         pbr: [0.0; 4],
         normal_settings: [0.0; 4],
+        specular: [0.0; 4],
+        surface: [0.0; 4],
+        surface2: [0.0; 4],
     }
 }
 
@@ -405,6 +408,10 @@ pub(super) fn build(
                 metallic_map: None,
                 normal_map: None,
                 emissive_map: None,
+                specular_map: None,
+                detail_map: None,
+                reflection_map: None,
+                fresnel_map: None,
             },
         )
     };

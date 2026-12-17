@@ -31,6 +31,9 @@ struct Draw {
     settings: vec4<f32>,
     pbr: vec4<f32>,
     normal_settings: vec4<f32>,
+    specular: vec4<f32>,
+    surface: vec4<f32>,
+    surface2: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(1) @binding(0) var<uniform> draw: Draw;

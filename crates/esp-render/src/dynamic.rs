@@ -231,6 +231,48 @@ impl Uploader {
                 material.emissive_texture.as_deref(),
                 true,
             )?;
+            let specular_map = material::linear_texture(
+                device,
+                queue,
+                texture_roots,
+                self.compressed,
+                &mut self.textures,
+                material.specular_texture.as_deref(),
+            )?;
+            let detail_map = material::texture(
+                device,
+                queue,
+                texture_roots,
+                self.compressed,
+                &mut self.textures,
+                material.detail_texture.as_deref(),
+                true,
+            )?;
+            let reflection_map = material::texture(
+                device,
+                queue,
+                texture_roots,
+                self.compressed,
+                &mut self.textures,
+                material.reflection_texture.as_deref(),
+                true,
+            )?;
+            let fresnel_map = material::linear_texture(
+                device,
+                queue,
+                texture_roots,
+                self.compressed,
+                &mut self.textures,
+                material.fresnel_texture.as_deref(),
+            )?;
+            let (specular, surface, surface2) = material::legacy_surface(
+                &material.source,
+                specular_map.as_ref().map(|(_, flip, _, _)| *flip),
+                detail_map.as_ref().map(|(_, flip, _, _)| *flip),
+                reflection_map.as_ref().map(|(_, flip, _, _)| *flip),
+                fresnel_map.as_ref().map(|(_, flip, _, _)| *flip),
+                flip_v,
+            );
             let frames = normal_map.as_ref().map(|_| tangent::frames(mesh));
             let vertices: Vec<_> = mesh
                 .vertices
@@ -311,6 +353,9 @@ impl Uploader {
                     });
                     settings
                 },
+                specular,
+                surface,
+                surface2,
             };
             draws.push(make_draw(
                 device,
@@ -329,6 +374,10 @@ impl Uploader {
                     metallic_map: metallic.as_ref().map(|(view, _, _, _)| view),
                     normal_map: normal_map.as_ref().map(|(view, _, _, _)| view),
                     emissive_map: emissive.as_ref().map(|(view, _, _, _)| view),
+                    specular_map: specular_map.as_ref().map(|(view, _, _, _)| view),
+                    detail_map: detail_map.as_ref().map(|(view, _, _, _)| view),
+                    reflection_map: reflection_map.as_ref().map(|(view, _, _, _)| view),
+                    fresnel_map: fresnel_map.as_ref().map(|(view, _, _, _)| view),
                 },
             ));
         }

@@ -170,6 +170,9 @@ pub(super) fn textured_draws(
                     ],
                     pbr: [0.0; 4],
                     normal_settings: [0.0; 4],
+                    specular: [0.0; 4],
+                    surface: [0.0; 4],
+                    surface2: [0.0; 4],
                 },
                 blended: false,
                 node: None,
@@ -177,6 +180,10 @@ pub(super) fn textured_draws(
                 metallic_map: None,
                 normal_map: None,
                 emissive_map: None,
+                specular_map: None,
+                detail_map: None,
+                reflection_map: None,
+                fresnel_map: None,
             },
         ));
     }
@@ -721,6 +728,9 @@ mod tests {
                                 ),
                                 0.0,
                             ],
+                            specular: [0.0; 4],
+                            surface: [0.0; 4],
+                            surface2: [0.0; 4],
                         },
                         blended: false,
                         node: None,
@@ -728,6 +738,10 @@ mod tests {
                         metallic_map: None,
                         normal_map: Some(&normal),
                         emissive_map: None,
+                        specular_map: None,
+                        detail_map: None,
+                        reflection_map: None,
+                        fresnel_map: None,
                     },
                 )];
             }
@@ -1203,6 +1217,9 @@ mod tests {
                         settings: [0.0, mode, 0.0, 0.0],
                         pbr: [0.0; 4],
                         normal_settings: [0.0; 4],
+                        specular: [0.0; 4],
+                        surface: [0.0; 4],
+                        surface2: [0.0; 4],
                     },
                     blended: false,
                     node: None,
@@ -1210,6 +1227,10 @@ mod tests {
                     metallic_map: None,
                     normal_map: None,
                     emissive_map: None,
+                    specular_map: None,
+                    detail_map: None,
+                    reflection_map: None,
+                    fresnel_map: None,
                 },
             );
             let dummy = |format| {
