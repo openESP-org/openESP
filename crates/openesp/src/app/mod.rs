@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use esp_assets::{Aircraft, gauge::MouseEvent};
 use esp_physics::time::{Clock, STEP, SimTime};
@@ -87,6 +87,10 @@ struct App {
     repeat_at: Option<Instant>,
     last_frame: Instant,
     frames: u64,
+    script: Vec<script::Timed>,
+    script_next: usize,
+    script_time: f64,
+    panel_window_image: Option<esp_assets::gauge::PanelImage>,
     error: Option<anyhow::Error>,
 }
 
@@ -105,6 +109,102 @@ impl App {
                 Value::Number(variable.value),
             );
         }
+    }
+
+    fn run_script_actions(&mut self) -> Result<()> {
+        while self
+            .script
+            .get(self.script_next)
+            .is_some_and(|timed| timed.at <= self.script_time)
+        {
+            let timed = self.script[self.script_next].clone();
+            self.script_next += 1;
+            match timed.action {
+                script::Action::Event { name, value } => {
+                    eprintln!("script t={:.0} event {name}={value}", timed.at);
+                    self.variables
+                        .dispatch_event(&name, Value::Number(value))
+                        .with_context(|| format!("script event {name}"))?;
+                }
+                script::Action::Click { x, y } => {
+                    eprintln!("script t={:.0} click {x} {y}", timed.at);
+                    let panel = self
+                        .panel_window_image
+                        .as_ref()
+                        .context("script click needs --panel-window")?;
+                    let areas = panel.visible_mouse_areas_at(x, y, &mut self.variables)?;
+                    // A gauge click script error degrades that
+                    // click, it must not kill the flight.
+                    let handled = match panel.mouse_event(
+                        MouseEvent::LeftSingle,
+                        &areas,
+                        [x, y],
+                        &mut self.variables,
+                    ) {
+                        Ok(handled) => handled,
+                        Err(error) => {
+                            eprintln!("script click gauge error: {error:#}");
+                            false
+                        }
+                    };
+                    eprintln!(
+                        "script click handled={handled} areas={} of {} at point, {} total",
+                        areas.len(),
+                        panel.mouse_areas_at(x, y).len(),
+                        panel.mouse_areas.len()
+                    );
+                    for error in self.variables.dispatch_events() {
+                        eprintln!("gauge event: {error}");
+                    }
+                }
+                script::Action::Log => self.log_systems(timed.at),
+            }
+        }
+        Ok(())
+    }
+
+    fn log_systems(&mut self, at: f64) {
+        let read = |variables: &mut Variables, name: &str, unit: &str| -> f64 {
+            variables
+                .read(&Reference::new('A', name, Some(unit)))
+                .ok()
+                .and_then(|value| value.number().ok())
+                .unwrap_or(f64::NAN)
+        };
+        let v = &mut self.variables;
+        eprintln!(
+            "systems t={at:.0} batt={:.0} mainV={:.1} avionicsV={:.1} apuRpm={:.0} apuGen={:.0} extPwr={:.0} \
+             N1={:.1}/{:.1} N2={:.1}/{:.1} fuelGal={:.0} hydPsi={:.0} iasKt={:.0} altFt={:.0} hdg={:.0} \
+             vsFpm={:.0} thr={:.0}/{:.0} apMaster={:.0} hdgHold={:.0} altHold={:.0} spdHold={:.0} athr={:.0} \
+             gear={:.2} flaps={:.2} parkBrake={:.0} lights={:.0}",
+            read(v, "ELECTRICAL MASTER BATTERY", "bool"),
+            read(v, "ELECTRICAL MAIN BUS VOLTAGE", "volts"),
+            read(v, "ELECTRICAL AVIONICS BUS VOLTAGE", "volts"),
+            read(v, "APU PCT RPM", "percent"),
+            read(v, "APU GENERATOR ACTIVE", "bool"),
+            read(v, "EXTERNAL POWER ON:1", "bool"),
+            read(v, "TURB ENG N1:1", "percent"),
+            read(v, "TURB ENG N1:2", "percent"),
+            read(v, "TURB ENG N2:1", "percent"),
+            read(v, "TURB ENG N2:2", "percent"),
+            read(v, "FUEL TOTAL QUANTITY", "gallons"),
+            read(v, "HYDRAULIC PRESSURE:1", "psi"),
+            read(v, "AIRSPEED INDICATED", "knots"),
+            read(v, "INDICATED ALTITUDE", "feet"),
+            read(v, "PLANE HEADING DEGREES MAGNETIC", "degrees"),
+            read(v, "VERTICAL SPEED", "feet per minute"),
+            read(v, "GENERAL ENG THROTTLE LEVER POSITION:1", "percent"),
+            read(v, "GENERAL ENG THROTTLE LEVER POSITION:2", "percent"),
+            read(v, "AUTOPILOT MASTER", "bool"),
+            read(v, "AUTOPILOT HEADING LOCK", "bool"),
+            read(v, "AUTOPILOT ALTITUDE LOCK", "bool"),
+            read(v, "AUTOPILOT AIRSPEED HOLD", "bool"),
+            read(v, "AUTOTHROTTLE ACTIVE", "bool"),
+            read(v, "GEAR CENTER POSITION", "percent over 100"),
+            read(v, "FLAPS HANDLE PERCENT", "percent over 100"),
+            read(v, "BRAKE PARKING POSITION", "percent over 100"),
+            read(v, "LIGHT STATES", "flags"),
+        );
     }
 
     fn reset_camera(&mut self) {
@@ -126,6 +226,17 @@ impl App {
                 camera
             };
             self.camera.frame = rotation;
+            if self.arguments.cockpit {
+                // A pilot looks slightly down over the glareshield;
+                // level pitch cuts the displays off the bottom.
+                self.camera.pitch =
+                    self.arguments.camera_pitch.unwrap_or(-10.0).to_radians() as f32;
+            } else if let Some(pitch) = self.arguments.camera_pitch {
+                self.camera.pitch = pitch.to_radians() as f32;
+            }
+            if let Some(yaw) = self.arguments.camera_yaw {
+                self.camera.yaw += yaw.to_radians() as f32;
+            }
         }
     }
 
@@ -664,6 +775,25 @@ impl App {
                             .dispatch_event(&event.name, Value::Number(event.value))
                             .with_context(|| format!("startup event {}", event.name))?;
                     }
+                    if let Some(index) = self.arguments.panel_window {
+                        let panel = aircraft
+                            .panel
+                            .as_ref()
+                            .context("aircraft has no panel for --panel-window")?;
+                        self.panel_window_image = esp_assets::gauge::load_panel_window(
+                            panel,
+                            index,
+                            self.arguments.dll_gauges,
+                        )?;
+                        ensure!(
+                            self.panel_window_image.is_some(),
+                            "panel window {index} is absent"
+                        );
+                    }
+                    if let Some(path) = &self.arguments.script {
+                        self.script = script::load(path)?;
+                        eprintln!("script: {} timed action(s)", self.script.len());
+                    }
                     self.aircraft = Some(aircraft);
                     self.update_flight_pose(1.0)?;
                     self.reset_camera();
@@ -678,7 +808,18 @@ impl App {
         let now = Instant::now();
         let elapsed = (now - self.last_frame).as_secs_f64();
         self.last_frame = now;
-        let frame = self.clock.advance(elapsed)?;
+        // A systems script replays at one sim second per frame,
+        // independent of wall clock and render cost.
+        let frame = if self.script.is_empty() {
+            self.clock.advance(elapsed)?
+        } else {
+            esp_physics::time::Frame {
+                steps: 60,
+                alpha: 1.0,
+                elapsed: 1.0,
+                discarded: 0.0,
+            }
+        };
         let dt = frame.elapsed;
         if frame.discarded > 0.0
             && self
@@ -770,13 +911,24 @@ impl App {
         }
         self.apply_variable_overrides();
         self.variables.interpolate(1.0)?;
-        for _ in 0..frame.steps {
+        self.run_script_actions()?;
+        for step in 0..frame.steps {
             self.sim_time.advance(STEP)?;
             self.sim_time.publish(&mut self.variables);
             live_weather::advance_clouds(&mut self.variables, &mut self.cloud_drift, STEP)?;
-            if let Some(aircraft) = &mut self.aircraft {
-                for panel in aircraft.panel_images.values_mut() {
-                    panel.update_scripts(STEP, &mut self.variables)?;
+            // Script replay advances a sim second per frame; gauge
+            // scripts run once per frame at 1 Hz instead of 60 Hz
+            // so a cold start replays in minutes, not hours.
+            let scripted = !self.script.is_empty();
+            if !scripted || step + 1 == frame.steps {
+                let gauge_dt = if scripted { 1.0 } else { STEP };
+                if let Some(aircraft) = &mut self.aircraft {
+                    for panel in aircraft.panel_images.values_mut() {
+                        panel.update_scripts(gauge_dt, &mut self.variables)?;
+                    }
+                }
+                if let Some(panel) = &mut self.panel_window_image {
+                    panel.update_scripts(gauge_dt, &mut self.variables)?;
                 }
             }
             for error in self.variables.dispatch_events() {
@@ -793,7 +945,11 @@ impl App {
                 self.variables.advance(STEP)?;
             }
             esp_sim::electrical::advance_battery(&mut self.variables, STEP)?;
+            esp_sim::electrical::advance_apu(&mut self.variables, STEP)?;
             self.apply_variable_overrides();
+        }
+        if !self.script.is_empty() {
+            self.script_time += 1.0;
         }
         self.variables.update_electrical()?;
         self.variables.interpolate(frame.alpha)?;
@@ -859,9 +1015,17 @@ impl App {
                 renderer.update_autogen(&autogen);
             }
         }
+        let final_frame = self
+            .arguments
+            .frames
+            .map_or(self.frames == 0, |limit| self.frames == limit - 1);
         if let Some(aircraft) = &mut self.aircraft {
             for (name, panel) in &mut aircraft.panel_images {
-                let changed = panel.update(&mut self.variables);
+                let changed = if self.script.is_empty() || final_frame {
+                    panel.update(&mut self.variables)
+                } else {
+                    false
+                };
                 for (id, value) in panel.take_dll_key_events() {
                     if let Err(error) = self
                         .variables
@@ -887,6 +1051,36 @@ impl App {
             }
             if let (Some(model), Some(state)) = (&aircraft.interior, &mut self.interior_state) {
                 state.update(model, &mut self.variables, dt)?;
+            }
+        }
+        if let Some(panel) = &mut self.panel_window_image {
+            if self.script.is_empty() || final_frame {
+                panel.update(&mut self.variables);
+            }
+            for error in self.variables.dispatch_events() {
+                eprintln!("gauge event: {error}");
+            }
+            if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) {
+                let size = window.inner_size();
+                let (width, height) = (size.width.max(1), size.height.max(1));
+                let mut canvas = image::RgbaImage::new(width, height);
+                let scale = (f64::from(height) / f64::from(panel.image.height()))
+                    .min(f64::from(width) * 0.45 / f64::from(panel.image.width()));
+                let target_w = (f64::from(panel.image.width()) * scale).round() as u32;
+                let target_h = (f64::from(panel.image.height()) * scale).round() as u32;
+                let resized = image::imageops::resize(
+                    &panel.image,
+                    target_w.max(1),
+                    target_h.max(1),
+                    image::imageops::FilterType::Triangle,
+                );
+                image::imageops::overlay(
+                    &mut canvas,
+                    &resized,
+                    i64::from(width.saturating_sub(target_w)),
+                    i64::from(height.saturating_sub(target_h)) / 2,
+                );
+                renderer.set_overlay(Some((width, height, canvas.as_raw())))?;
             }
         }
         for state in [&mut self.exterior_state, &mut self.interior_state]
@@ -1100,6 +1294,13 @@ impl App {
                 ];
             }
             renderer.set_light_switches(effects::light_switches(&mut self.variables));
+            // Script replay only needs the final screenshot frame;
+            // rendering every sim second on a software GPU would
+            // make a cold start take hours.
+            if !self.script.is_empty() && screenshot.is_none() {
+                self.frames += 1;
+                return Ok(());
+            }
             if renderer.render(
                 &self.camera,
                 self.arguments.cockpit,
@@ -1415,6 +1616,7 @@ mod live_weather;
 mod scenery_cache;
 mod scenery_discovery;
 mod scenery_folder;
+mod script;
 mod simconnect_overlay;
 mod spawn;
 mod terrain;
@@ -1620,7 +1822,7 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
                 let content_root = fsx_root.clone().or_else(|| esp_installs::discover().into_iter().next().map(|install| install.root));
                 let mut models = vec![(false, &aircraft.exterior)];
                 if let Some(interior) = &aircraft.interior { models.push((true, interior)); }
-                let effects = content_root.as_deref().and_then(|root| match esp_assets::effects::LightEffects::load_for_models(&path, root, &models) {
+                let effects = Some(content_root.as_deref().unwrap_or(&path)).and_then(|root| match esp_assets::effects::LightEffects::load_for_models(&path, root, &models) {
                     Ok(effects) => Some(effects),
                     Err(error) => { eprintln!("aircraft effects unavailable: {error:#}"); None }
                 });
@@ -1930,6 +2132,10 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         repeat_at: None,
         last_frame: Instant::now(),
         frames: 0,
+        script: Vec::new(),
+        script_next: 0,
+        script_time: 0.0,
+        panel_window_image: None,
         error: None,
     })
 }
@@ -2388,6 +2594,10 @@ mod tests {
             repeat_at: Some(Instant::now()),
             last_frame: Instant::now(),
             frames: 0,
+            script: Vec::new(),
+            script_next: 0,
+            script_time: 0.0,
+            panel_window_image: None,
             error: None,
         };
         app.cockpit_mouse(MouseEvent::LeftRelease).unwrap();
