@@ -15,12 +15,16 @@ pub struct Inputs {
     pub vertical_speed: f64,
     pub roll_rate: f64,
     pub pitch_rate: f64,
+    pub indicated_airspeed_knots: f64,
+    pub mach: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Output {
     pub aileron: Option<f64>,
     pub elevator: Option<f64>,
+    /// Autothrottle lever position, 0 idle to 1 full.
+    pub throttle: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -35,6 +39,7 @@ enum PitchMode {
 pub struct Autopilot {
     pitch_mode: PitchMode,
     pitch_integral: f64,
+    throttle_integral: f64,
 }
 
 impl Inputs {
@@ -49,6 +54,8 @@ impl Inputs {
             vertical_speed: -state.velocity.z,
             roll_rate: state.angular_velocity.x.to_degrees(),
             pitch_rate: state.angular_velocity.y.to_degrees(),
+            indicated_airspeed_knots: 0.0,
+            mach: 0.0,
         };
         ensure!(
             [
@@ -99,13 +106,23 @@ impl Autopilot {
         if master && !powered {
             self.disengage(variables);
         }
-        if !master || !powered {
+        if !powered {
             self.pitch_mode = PitchMode::Off;
             self.pitch_integral = 0.0;
+            self.throttle_integral = 0.0;
             return Ok(Output::default());
         }
-
-        let mut output = Output::default();
+        // Autothrottle runs with the flight director even when
+        // the autopilot servos are off, as in FSX.
+        let mut output = Output {
+            throttle: self.autothrottle(dt, inputs, variables)?,
+            ..Default::default()
+        };
+        if !master {
+            self.pitch_mode = PitchMode::Off;
+            self.pitch_integral = 0.0;
+            return Ok(output);
+        }
         let heading_hold = Self::boolean(variables, "AUTOPILOT HEADING LOCK")? != 0.0;
         let wing_leveler = Self::boolean(variables, "AUTOPILOT WING LEVELER")? != 0.0;
         if heading_hold || wing_leveler {
@@ -169,6 +186,42 @@ impl Autopilot {
             output.elevator = Some(command.clamp(-1.0, 1.0));
         }
         Ok(output)
+    }
+
+    fn autothrottle(
+        &mut self,
+        dt: f64,
+        inputs: Inputs,
+        variables: &mut dyn VariableStore,
+    ) -> Result<Option<f64>> {
+        let armed = Self::boolean(variables, "AUTOPILOT THROTTLE ARM")? != 0.0;
+        let speed_hold = Self::boolean(variables, "AUTOPILOT AIRSPEED HOLD")? != 0.0;
+        let mach_hold = Self::boolean(variables, "AUTOPILOT MACH HOLD")? != 0.0;
+        let toga = Self::boolean(variables, "AUTOPILOT TAKEOFF POWER ACTIVE")? != 0.0;
+        let active = armed && (speed_hold || mach_hold || toga);
+        variables.set_number("AUTOTHROTTLE ACTIVE", "bool", f64::from(active));
+        if !active {
+            self.throttle_integral = 0.0;
+            return Ok(None);
+        }
+        if toga && !speed_hold && !mach_hold {
+            return Ok(Some(1.0));
+        }
+        let error = if mach_hold {
+            let target = Self::number(variables, "AUTOPILOT MACH HOLD VAR", "number")?
+                .unwrap_or(inputs.mach);
+            (target - inputs.mach) * 600.0
+        } else {
+            let target = Self::number(variables, "AUTOPILOT AIRSPEED HOLD VAR", "knots")?
+                .unwrap_or(inputs.indicated_airspeed_knots);
+            target - inputs.indicated_airspeed_knots
+        };
+        let error = error.clamp(-120.0, 120.0);
+        self.throttle_integral = (self.throttle_integral + error * dt * 0.0015).clamp(-0.4, 0.4);
+        // Feed-forward keeps a jet near climb thrust at target
+        // speed; the PI terms trim around it.
+        let command = 0.55 + error * 0.008 + self.throttle_integral;
+        Ok(Some(command.clamp(0.0, 1.0)))
     }
 
     fn disengage(&mut self, variables: &mut dyn VariableStore) {

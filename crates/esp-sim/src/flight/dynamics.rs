@@ -223,6 +223,11 @@ impl Flight {
         );
         let mut autopilot_inputs = AutopilotInputs::from_state(&self.current)?;
         autopilot_inputs.altitude = self.msl_altitude(&self.current);
+        let air_now = weather.at(self.msl_altitude(&self.current))?;
+        let tas = self.current.air_velocity(wind).length();
+        autopilot_inputs.indicated_airspeed_knots =
+            air_now.calibrated_airspeed(tas)? * 3600.0 / 1852.0;
+        autopilot_inputs.mach = tas / air_now.sound_speed;
         // The autopilot drives fixed-wing surfaces; it has no
         // collective or cyclic output, so it stays off a helicopter.
         let autopilot = if self.helicopter.is_some() {
@@ -230,6 +235,17 @@ impl Flight {
         } else {
             self.autopilot.update(dt, autopilot_inputs, variables)?
         };
+        if let Some(throttle) = autopilot.throttle
+            && let Some(engines) = &self.engines
+        {
+            for index in engines.indices() {
+                variables.set_number(
+                    &format!("GENERAL ENG THROTTLE LEVER POSITION:{index}"),
+                    "percent",
+                    throttle * 100.0,
+                );
+            }
+        }
         let elevator_input = autopilot.elevator.unwrap_or(elevator_input);
         let aileron_input = autopilot.aileron.unwrap_or(aileron_input);
         let right_input = autopilot.aileron.map_or(right_input, |aileron| -aileron);
