@@ -2434,6 +2434,9 @@ fn sky_probe_is_blue_clear_grey_overcast_dark_night() {
     assert!(night_ground.iter().all(|v| *v < 0.001));
     let (dusk, _) = sky_irradiance(0.02, 0.0, 60_000.0);
     assert!(dusk[1] < sky[1] * 0.6, "dusk dims {dusk:?}");
+}
+
+#[test]
 fn rainbow_needs_low_sun_and_shower() {
     assert_eq!(rainbow_strength(0.8, 1.0, 1.0, 0.0), 0.0);
     assert_eq!(rainbow_strength(-0.1, 1.0, 1.0, 0.0), 0.0);
