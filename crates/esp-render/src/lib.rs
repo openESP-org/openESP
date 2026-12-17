@@ -344,7 +344,9 @@ fn apron_floodlights(
         };
         let position = (origin + offset - camera).as_vec3();
         *slot = [
-            [position.x, position.y, position.z, 70.0],
+            // Wide pools: a 70 m cutoff left scenery concrete
+            // strips pure black against the lit fallback apron.
+            [position.x, position.y, position.z, 150.0],
             [0.0, -1.0, 0.0, 1.0],
             [colour[0], colour[1], colour[2], intensity],
             [1.0, 1.5, 1.0, 0.0],
@@ -872,7 +874,7 @@ impl Renderer {
                         model: Mat4::IDENTITY.to_cols_array_2d(),
                         normal: Mat4::IDENTITY.to_cols_array_2d(),
                         diffuse: [0.23, 0.23, 0.23, 1.0],
-                        settings: [0.0, 2.0, 0.0, 0.0],
+                        settings: [0.0, 2.25, 0.0, 0.0],
                         pbr: [0.0; 4],
                         normal_settings: [0.0; 4],
                     },
@@ -913,7 +915,7 @@ impl Renderer {
                         model: Mat4::IDENTITY.to_cols_array_2d(),
                         normal: Mat4::IDENTITY.to_cols_array_2d(),
                         diffuse: color,
-                        settings: [0.0, 2.0, 0.0, 0.0],
+                        settings: [0.0, if markings { 2.0 } else { 2.25 }, 0.0, 0.0],
                         pbr: [0.0; 4],
                         normal_settings: [0.0; 4],
                     },
@@ -960,7 +962,7 @@ impl Renderer {
                             model: Mat4::IDENTITY.to_cols_array_2d(),
                             normal: Mat4::IDENTITY.to_cols_array_2d(),
                             diffuse: color,
-                            settings: [0.0, 2.0, 0.0, 0.0],
+                            settings: [0.0, if markings { 2.0 } else { 2.25 }, 0.0, 0.0],
                             pbr: [0.0; 4],
                             normal_settings: [0.0; 4],
                         },

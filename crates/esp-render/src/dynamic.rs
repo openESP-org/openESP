@@ -114,7 +114,9 @@ impl Uploader {
     /// Upload the first LOD of a model. Textures resolve across
     /// `texture_roots` in order; `aircraft` supplies rendered
     /// panel images for `$` textures on the user aircraft only.
-    /// A missing texture renders magenta, as at load.
+    /// A missing texture renders in the material diffuse colour:
+    /// packages with holes in their texture set stay plausible
+    /// instead of showing debug magenta banners.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn upload(
         &mut self,
@@ -151,16 +153,16 @@ impl Uploader {
             );
             let pipeline_index = self.pipeline(device, key)?;
             let mut flip_v = false;
+            let mut missing_texture = false;
             let view = if let Some(name) = &material.diffuse_texture {
                 let cache_key = format!("{roots_key}|{name}");
-                if let Some((view, flip, _, _)) = self.textures.get(&cache_key) {
+                if let Some((view, flip, missing, _)) = self.textures.get(&cache_key) {
                     flip_v = *flip;
+                    missing_texture = *missing;
                     view.clone()
                 } else {
                     let mut is_panel = false;
-                    let resolved = texture_roots
-                        .iter()
-                        .find_map(|root| esp_assets::resolve_texture(root, name).ok());
+                    let resolved = esp_assets::resolve_texture_in(texture_roots, name);
                     let texture = match resolved {
                         Some(path) => texture::Texture::load(&path, self.compressed)?,
                         None if name.starts_with('$') => {
@@ -185,7 +187,8 @@ impl Uploader {
                         }
                         None => {
                             eprintln!("missing model texture {name}");
-                            texture::Texture::rgba(1, 1, vec![255, 0, 255, 255], false)
+                            missing_texture = true;
+                            texture::Texture::rgba(1, 1, vec![255; 4], false)
                         }
                     };
                     flip_v = texture.flip_v;
@@ -195,7 +198,7 @@ impl Uploader {
                         self.panels.insert(name.to_ascii_uppercase(), uploaded);
                     }
                     self.textures
-                        .insert(cache_key, (view.clone(), flip_v, false, false));
+                        .insert(cache_key, (view.clone(), flip_v, missing_texture, false));
                     view
                 }
             } else {
@@ -246,7 +249,10 @@ impl Uploader {
             let uniform = DrawUniform {
                 model: Mat4::IDENTITY.to_cols_array_2d(),
                 normal: Mat4::IDENTITY.to_cols_array_2d(),
-                diffuse: if material.diffuse_texture.is_some() && material.pbr.is_none() {
+                diffuse: if material.diffuse_texture.is_some()
+                    && material.pbr.is_none()
+                    && !missing_texture
+                {
                     [1.0, 1.0, 1.0, material.source.diffuse[3]]
                 } else {
                     material.source.diffuse

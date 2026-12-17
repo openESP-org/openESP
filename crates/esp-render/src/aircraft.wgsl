@@ -169,6 +169,41 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
         * vec3(1.0 + 0.04 * coarse, 1.0, 1.0 - 0.04 * coarse);
 }
 
+// Procedural pavement for fallback apron, taxiway and runway
+// polygons. Airport ground detail often lives in legacy FS9
+// ground BGL this renderer skips, leaving the ADE polygons as
+// flat grey plastic. Concrete slabs with expansion joints,
+// per-slab tone, aggregate and oil staining read as pavement at
+// stand distance and fade out with pixel footprint so they do
+// not alias from altitude.
+fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
+    let world_xz = position.xz + camera.ground.xy;
+    let footprint = length(fwidth(world_xz));
+    var result = colour;
+    // Aggregate and staining, mean preserving.
+    let aggregate = (ground_noise(world_xz / 0.35) - 0.5)
+        + 0.6 * (ground_noise(world_xz / 1.4 + vec2(9.0, 3.0)) - 0.5);
+    let aggregate_fade = 1.0 - smoothstep(0.10, 0.45, footprint);
+    result *= 1.0 + 0.16 * aggregate * aggregate_fade;
+    let stain = ground_noise(world_xz / 11.0 + vec2(47.0, 13.0));
+    result *= 1.0 - 0.22 * smoothstep(0.62, 0.85, stain);
+    // Concrete slabs: tone per slab, dark expansion joints.
+    let slab = vec2(7.5, 7.5);
+    let cell = floor(world_xz / slab);
+    let tone = precipitation_hash(cell);
+    result *= 0.97 + 0.06 * tone;
+    let local = abs(fract(world_xz / slab) - 0.5) * slab;
+    let edge = 3.75 - max(local.x, local.y);
+    let joint_width = max(0.02, footprint * 0.6);
+    let joint = 1.0 - smoothstep(joint_width, joint_width + footprint + 0.02, edge);
+    let joint_fade = 1.0 - smoothstep(0.25, 1.2, footprint);
+    result *= 1.0 - 0.20 * joint * joint_fade;
+    // Slight warm-cool variation between slabs, as poured
+    // concrete batches differ.
+    result *= vec3(1.0 + 0.03 * (tone - 0.5), 1.0, 1.0 - 0.03 * (tone - 0.5));
+    return result;
+}
+
 @vertex fn vs_main(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) tangent: vec4<f32>) -> Output {
     var output: Output;
     output.position = camera.view_projection * draw.model * vec4(position, 1.0);
@@ -242,6 +277,12 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
         if amplitude > 0.001 {
             colour = vec4(
                 ground_detail(colour.rgb, input.camera_relative_position, amplitude),
+                colour.a,
+            );
+        }
+        if surface_mode > 2.1 && surface_mode < 2.4 {
+            colour = vec4(
+                pavement_detail(colour.rgb, input.camera_relative_position),
                 colour.a,
             );
         }
@@ -538,6 +579,31 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
             }
         }
     }
+    // Baked lightmaps settle before dynamic floodlights add
+    // on top. Multiply-mode lightmaps are mostly black, and
+    // applying them after the floodlights turned lit apron
+    // concrete strips pure black at night.
+    if emission_enabled {
+        let night = 1.0 - daylight;
+        // Night textures are authored near full white on
+        // facades, but ground lightmaps carry the actual dark
+        // night appearance. Seating at a twentieth turned lit
+        // apron concrete pure black; a third keeps windows
+        // brightest without erasing the ground.
+        let seated = emission * mix(1.0, 0.3, night);
+        switch emission_mode {
+            case 0u: { lit += seated; }
+            case 1u: { lit += seated * night; }
+            case 2u: { lit = mix(lit, seated, night * 0.9); }
+            default: {
+                // Multiply lightmaps are black away from lit
+                // windows. At face value they erase night
+                // ambient too, leaving black bands across lit
+                // aprons, so keep a floor under the multiply.
+                lit = mix(lit, lit * max(emission, vec3(0.15)), night);
+            }
+        }
+    }
     for (var i = 0; i < 8; i += 1) {
         let light = camera.spotlights[i];
         if light[2].w <= 0.0 { continue; }
@@ -573,20 +639,6 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
                 + d * g * f / max(4.0 * nl * nv, 0.001);
         }
         lit += response * light[2].rgb * light[2].w * diffuse / 12.56637;
-    }
-    if emission_enabled {
-        let night = 1.0 - daylight;
-        // Night textures are authored near full white; at face
-        // value a terminal facade outshines the floodlights.
-        // Seated at about a tenth, lit windows still read as the
-        // brightest thing on the building without clipping.
-        let seated = emission * mix(1.0, 0.05, night);
-        switch emission_mode {
-            case 0u: { lit += seated; }
-            case 1u: { lit += seated * night; }
-            case 2u: { lit = mix(lit, seated, night * 0.9); }
-            default: { lit = mix(lit, lit * emission, night); }
-        }
     }
     let fogged = weather_fog(weather_volume(lit, input.camera_relative_position, input.position.xy), input.camera_relative_position);
     let in_cockpit = camera.world.w > 0.5 && draw.settings.y < 0.5;
