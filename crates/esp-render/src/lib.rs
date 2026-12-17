@@ -7,6 +7,7 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
+mod aero;
 mod autogen;
 pub mod blackrack;
 pub mod camera;
@@ -18,6 +19,7 @@ mod ground;
 mod material;
 mod overlay;
 mod placements;
+mod shadow;
 mod sky;
 mod tangent;
 mod vegetation;
@@ -27,6 +29,8 @@ use draw::make_draw;
 use material::{PipelineKey, texture_format};
 const AIRCRAFT_SHADER: &str = concat!(
     include_str!("aircraft.wgsl"),
+    "\n",
+    include_str!("shadow.wgsl"),
     "\n",
     include_str!("clouds.wgsl"),
     "\n",
@@ -109,6 +113,8 @@ pub struct Renderer {
     sky: sky::Sky,
     camera_buffer: wgpu::Buffer,
     camera_bind: wgpu::BindGroup,
+    shadow: shadow::Shadow,
+    aero: aero::Aero,
     exterior: Vec<Draw>,
     interior: Vec<Draw>,
     ground: Draw,
@@ -460,19 +466,7 @@ impl Renderer {
         eprintln!("anti-aliasing: {sample_count}x MSAA");
         config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&device, &config);
-        let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("camera"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
+        let camera_layout = shadow::camera_layout(&device);
         let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("draw"),
             entries: &[
@@ -625,17 +619,20 @@ impl Renderer {
                 interact2: [0.0; 4],
                 cloud_style: [[1.0; 4]; 3],
                 rain2: [2.0, 0.0, 0.0, 0.0],
+                shadow_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
+                shadow: [0.0; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let camera_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &camera_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buffer.as_entire_binding(),
-            }],
-        });
+        let shadow = shadow::Shadow::new(&device, &draw_layout, &camera_buffer);
+        let camera_bind = shadow::camera_bind(
+            &device,
+            &camera_layout,
+            &camera_buffer,
+            shadow.view(),
+            shadow.sampler(),
+        );
+        let aero = aero::Aero::new(&device, &camera_layout, config.format, sample_count);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
@@ -987,6 +984,8 @@ impl Renderer {
             sky,
             camera_buffer,
             camera_bind,
+            shadow,
+            aero,
             exterior,
             interior,
             ground,
@@ -1215,6 +1214,27 @@ impl Renderer {
             .flatten()
             .any(|layer| layer.coverage > 0.0);
         self.sky.prepare(&mut camera_uniform, has_clouds);
+        let shadow_centre = {
+            let ground_y = self
+                .field
+                .height_at(self.aircraft_origin.x, self.aircraft_origin.z);
+            Vec3::new(
+                (self.aircraft_origin.x - camera.position.x) as f32,
+                (ground_y - camera.position.y) as f32,
+                (self.aircraft_origin.z - camera.position.z) as f32,
+            )
+        };
+        let height_above = self.aircraft_origin.y
+            - self
+                .field
+                .height_at(self.aircraft_origin.x, self.aircraft_origin.z);
+        self.shadow.prepare(
+            &mut camera_uniform,
+            shadow_centre,
+            sun,
+            height_above,
+            coverage,
+        );
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera_uniform));
         if let Some(effects) = &mut self.effects {
@@ -1226,6 +1246,22 @@ impl Renderer {
             );
         }
         placements::update(&mut self.placement_dynamics, camera.position, sun, weather);
+        self.aero.update(
+            &self.queue,
+            &aero::AeroInputs {
+                aircraft_origin: self.aircraft_origin,
+                aircraft_rotation: self.aircraft_rotation,
+                camera_position: camera.position,
+                velocity: self.camera_velocity,
+                radius: self.radius,
+                height_above_ground: height_above,
+                wetness: self.wetness,
+                condensation: weather.condensation as f32,
+                daylight: sky::daylight_factor(sun.y),
+                time: weather.simulation_seconds,
+            },
+            dt,
+        );
         let draws = if cockpit {
             &mut self.interior
         } else {
@@ -1288,6 +1324,19 @@ impl Renderer {
         });
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut casters: Vec<&Draw> = Vec::new();
+            if !cockpit {
+                casters.extend(draws.iter());
+            }
+            casters.extend(self.objects.iter());
+            casters.extend(self.placement_statics.iter());
+            for dynamic in &self.dynamic {
+                casters.extend(dynamic.draws.iter());
+            }
+            self.shadow
+                .render_casters(&mut encoder, shadow_centre, &casters);
+        }
         self.sky
             .march_clouds(&mut encoder, &self.camera_bind, has_clouds);
         {
@@ -1403,6 +1452,10 @@ impl Renderer {
             }
             if let Some(effects) = &self.effects {
                 effects.draw(&mut pass, weather.simulation_seconds, cockpit);
+            }
+            if !cockpit {
+                pass.set_bind_group(0, &self.camera_bind, &[]);
+                self.aero.draw(&mut pass);
             }
         }
         self.scene_overlay.draw(&mut encoder, &view);

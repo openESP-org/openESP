@@ -285,6 +285,8 @@ fn sky_uniform(
         interact2: [0.0; 4],
         cloud_style: [[1.0; 4]; 3],
         rain2: [2.0, 0.0, 0.0, 0.0],
+        shadow_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        shadow: [0.0; 4],
     }
 }
 

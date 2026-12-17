@@ -34,6 +34,10 @@ pub(super) struct CameraUniform {
     pub cloud_style: [[f32; 4]; 3],
     /// Wiper mode 0..3, rain repellent 0..1, condensation 0..1, unused.
     pub rain2: [f32; 4],
+    /// Sun shadow map view-projection, camera-relative space.
+    pub shadow_view_projection: [[f32; 4]; 4],
+    /// Shadow strength, texel size in metres, depth range, unused.
+    pub shadow: [f32; 4],
 }
 
 /// User photographic trims. Defaults are the calibrated look; the
@@ -286,6 +290,8 @@ pub(super) fn uniform(
             weather.condensation.clamp(0.0, 1.0) as f32,
             0.0,
         ],
+        shadow_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        shadow: [0.0; 4],
     }
 }
 

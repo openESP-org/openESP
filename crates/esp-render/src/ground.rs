@@ -441,6 +441,8 @@ mod tests {
                 interact2: [0.0; 4],
                 cloud_style: [[1.0; 4]; 3],
                 rain2: [2.0, 0.0, 0.0, 0.0],
+                shadow_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
+                shadow: [0.0; 4],
             };
             if let Some(mode) = &cloud_test {
                 camera.sun[3] = 50.0;
@@ -568,14 +570,14 @@ mod tests {
                 contents: bytemuck::bytes_of(&camera),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-            let camera_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera_buffer.as_entire_binding(),
-                }],
-            });
+            let (shadow_view, shadow_sampler) = crate::shadow::dummy_shadow(&device);
+            let camera_bind = crate::shadow::camera_bind(
+                &device,
+                &pipeline.get_bind_group_layout(0),
+                &camera_buffer,
+                &shadow_view,
+                &shadow_sampler,
+            );
             let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                 address_mode_u: wgpu::AddressMode::Repeat,
                 address_mode_v: wgpu::AddressMode::Repeat,
@@ -1153,20 +1155,22 @@ mod tests {
                 interact2: [0.0; 4],
                 cloud_style: [[1.0; 4]; 3],
                 rain2: [2.0, 0.0, 0.0, 0.0],
+                shadow_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
+                shadow: [0.0; 4],
             };
             let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 contents: bytemuck::bytes_of(&uniform),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-            let camera_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera_buffer.as_entire_binding(),
-                }],
-            });
+            let (shadow_view, shadow_sampler) = crate::shadow::dummy_shadow(&device);
+            let camera_bind = crate::shadow::camera_bind(
+                &device,
+                &pipeline.get_bind_group_layout(0),
+                &camera_buffer,
+                &shadow_view,
+                &shadow_sampler,
+            );
             let corners = [(-200.0, 2.0), (200.0, 2.0), (200.0, 400.0), (-200.0, 400.0)];
             let vertices: Vec<Vertex> = corners
                 .iter()
