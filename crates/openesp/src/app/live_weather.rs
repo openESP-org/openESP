@@ -1,5 +1,5 @@
 //! Apply observed weather to simulation variables.
-use esp_script::{Host, Reference};
+use esp_script::{Host, Reference, Value};
 use esp_sim::{variables::Variables, weather};
 
 pub(super) fn render_state(
@@ -37,6 +37,75 @@ pub(super) fn render_state(
             style: esp_render::CloudStyle::default(),
         })
     });
+    // Native aircraft wipers: if the aircraft's own switch
+    // variable exists, it drives the mode, so clicking the
+    // cockpit wiper switch works the clearing arc. The sweep
+    // phase is written back to the common model animation
+    // variables so authored wiper blades move in sync with the
+    // clearing. Aliases cover the names add-on aircraft use;
+    // writing one an aircraft does not read is harmless.
+    let native_switch = [
+        "XML_WIPER_SWITCH",
+        "WIPER_SWITCH",
+        "WiperSwitch",
+        "A320_WIPER_SWITCH",
+    ]
+    .iter()
+    .find_map(|name| {
+        variables
+            .read(&Reference::new('L', name, Some("number")))
+            .ok()
+            .and_then(|value| value.number().ok())
+            .filter(|value| value.is_finite())
+    });
+    let wiper_mode = native_switch
+        .map(|switch| switch.clamp(0.0, 3.0))
+        .unwrap_or_else(|| read(variables, "OPENESP WIPER", "number").unwrap_or(2.0));
+    let sim_time = variables
+        .read(&Reference::new('E', "SIMULATION TIME", Some("seconds")))
+        .ok()
+        .and_then(|value| value.number().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+    let (sweep, moving) = esp_render::wiper_sweep(sim_time, wiper_mode);
+    for name in [
+        "XML_WIPER",
+        "WIPER",
+        "Wiper",
+        "WIPER_LEFT",
+        "WIPER_RIGHT",
+        "XML_WIPER_LEFT",
+        "XML_WIPER_RIGHT",
+    ] {
+        variables.set('L', name, Some("number"), Value::Number(sweep * 100.0));
+    }
+    variables.set_number("OPENESP WIPER SWEEP", "number", sweep);
+    variables.set_number(
+        "OPENESP WIPER MOVING",
+        "number",
+        if moving { 1.0 } else { 0.0 },
+    );
+    // Lightning flash phase, same 2.7 s double pulse the cloud
+    // and cockpit shaders use, exposed for thunder audio with
+    // distance delay and for add-ons.
+    let rain = weather::precipitation(variables)[0];
+    let convective = (1..=3).any(|index| {
+        read(
+            variables,
+            &format!("OPENESP CLOUD CONVECTIVE:{index}"),
+            "number",
+        )
+        .is_some_and(|value| value > 0.5)
+    });
+    let flash = if convective && rain > 0.02 {
+        let cycle = sim_time / 2.7;
+        let phase = cycle.rem_euclid(1.0);
+        ((-phase * 26.0).exp() + 0.65 * (-(phase - 0.05).abs() * 44.0).exp())
+            * ((rain - 0.05) / 0.25).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    variables.set_number("OPENESP LIGHTNING FLASH", "number", flash);
     esp_render::Weather {
         visibility_m: read(variables, "AMBIENT VISIBILITY", "meters").unwrap_or(100_000.0),
         origin_msl: weather::origin_elevation(variables),
@@ -58,7 +127,7 @@ pub(super) fn render_state(
         },
         moon: [0.0; 4],
         season: 0.0,
-        wiper: read(variables, "OPENESP WIPER", "number").unwrap_or(2.0),
+        wiper: wiper_mode,
         repellent: read(variables, "OPENESP RAIN REPELLENT", "number").unwrap_or(0.0),
         condensation: {
             let temp = read(variables, "AMBIENT TEMPERATURE", "celsius");
@@ -68,6 +137,9 @@ pub(super) fn render_state(
                 _ => read(variables, "OPENESP CONDENSATION", "number").unwrap_or(0.0),
             }
         },
+        rainbow: read(variables, "OPENESP RAINBOW", "number").unwrap_or(-1.0),
+        halo: read(variables, "OPENESP HALO", "number").unwrap_or(-1.0),
+        icing: read(variables, "OPENESP ICING", "number").unwrap_or(0.0),
     }
 }
 

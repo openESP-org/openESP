@@ -19,6 +19,9 @@ fn camera_samples_clouds_relative_to_advected_world() {
         wiper: 2.0,
         repellent: 0.0,
         condensation: 0.0,
+        rainbow: -1.0,
+        halo: -1.0,
+        icing: 0.0,
     };
     let uniforms = uniform(
         &camera,
@@ -285,6 +288,7 @@ fn sky_uniform(
         interact2: [0.0; 4],
         cloud_style: [[1.0; 4]; 3],
         rain2: [2.0, 0.0, 0.0, 0.0],
+        effects: [0.0; 4],
     }
 }
 
@@ -2397,6 +2401,176 @@ fn blackrack_mapped_comparison() {
         }
         let mean = luminance(&image);
         eprintln!("blackrack {name}: mean {mean:.1}");
+        assert!(mean > 2.0 && mean < 245.0, "{name} mean {mean}");
+        image::save_buffer(
+            dir.join(format!("{name}.png")),
+            &image,
+            1280,
+            640,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn rainbow_needs_low_sun_and_shower() {
+    assert_eq!(rainbow_strength(0.8, 1.0, 1.0, 0.0), 0.0);
+    assert_eq!(rainbow_strength(-0.1, 1.0, 1.0, 0.0), 0.0);
+    assert_eq!(rainbow_strength(0.2, 0.0, 0.0, 0.0), 0.0);
+    let strong = rainbow_strength(0.15, 0.8, 0.5, 0.3);
+    let weak = rainbow_strength(0.55, 0.8, 0.5, 0.3);
+    assert!(strong > weak && weak > 0.0, "{strong} {weak}");
+    // Shower just passed: wet ground, rain stopped, still a bow.
+    assert!(rainbow_strength(0.15, 0.0, 1.0, 0.2) > 0.1);
+    // Solid overcast kills the direct sun.
+    assert!(rainbow_strength(0.15, 0.8, 0.5, 1.0) < strong * 0.3);
+}
+
+#[test]
+fn glass_moisture_deposits_in_cloud_and_clears_at_speed() {
+    let mut moisture = 0.0;
+    for _ in 0..600 {
+        moisture = update_glass_moisture(moisture, 1.0, 70.0, 0.1);
+    }
+    assert!(moisture > 0.9, "{moisture}");
+    for _ in 0..600 {
+        moisture = update_glass_moisture(moisture, 0.0, 70.0, 0.1);
+    }
+    assert!(moisture < 0.05, "{moisture}");
+    // Parked in fog it beads slowly and stays.
+    let parked = update_glass_moisture(0.0, 0.8, 0.0, 1.0);
+    assert!(parked > 0.0 && parked < 0.2, "{parked}");
+}
+
+#[test]
+fn in_cloud_density_matches_layer_depth() {
+    let layer = CloudLayer {
+        base_msl: 1000.0,
+        coverage: 0.6,
+        convective: false,
+        style: CloudStyle::default(),
+    };
+    assert_eq!(in_cloud_density(500.0, &[Some(layer), None, None]), 0.0);
+    assert!((in_cloud_density(1300.0, &[Some(layer), None, None]) - 0.6).abs() < 0.01);
+    let cell = CloudLayer {
+        convective: true,
+        ..layer
+    };
+    assert!(in_cloud_density(4000.0, &[Some(cell), None, None]) > 0.85);
+}
+
+#[test]
+fn wiper_sweep_parks_and_travels() {
+    assert_eq!(wiper_sweep(10.0, 0.0), (0.0, false));
+    let mut peak = 0.0_f64;
+    for i in 0..200 {
+        let (sweep, moving) = wiper_sweep(f64::from(i) * 0.02, 2.0);
+        assert!((0.0..=1.0).contains(&sweep));
+        if moving {
+            peak = peak.max(sweep);
+        }
+    }
+    assert!(peak > 0.95, "{peak}");
+    // Intermittent parks most of the cycle.
+    let parked = (0..700)
+        .filter(|i| !wiper_sweep(f64::from(*i) * 0.01, 1.0).1)
+        .count();
+    assert!(parked > 500, "{parked}");
+}
+
+/// Living-effects showcase: rainbow, double bow, halo, glory,
+/// in-cloud glass, contrail. OPENESP_EFFECTS_SET names the set
+/// folder under openesp-showcase/effects2 (default "after").
+/// Built-in renderer only, synthetic sky scenes, no aircraft or
+/// scenery geometry: judge the optics, not a place.
+#[test]
+#[ignore = "requires a GPU adapter; writes showcase renders"]
+fn effects_showcase_offscreen() {
+    let set = std::env::var("OPENESP_EFFECTS_SET").unwrap_or_else(|_| "after".into());
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../openesp-showcase/effects2")
+        .join(&set);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut offscreen = Offscreen::new(1280, 640);
+    offscreen.set_divisor(2);
+    // Sun low behind the camera, looking away: antisolar point
+    // ahead and below the horizon, bow arc across the frame.
+    let sun_low = [0.0_f32, 0.22, -0.975, 120.0];
+    let shower_clouds = [[700.0, 1400.0, 0.55, 0.0], [0.0; 4], [0.0; 4]];
+    let scenes: Vec<(&str, CameraUniform)> = {
+        let mut rainbow = sky_uniform(
+            glam::DVec3::new(0.0, 120.0, 0.0),
+            glam::DVec3::new(0.0, 150.0, 1000.0),
+            sun_low,
+            shower_clouds,
+        );
+        rainbow.lighting = [0.0, 18_000.0, 0.45, 0.0];
+        rainbow.effects = [0.95, 0.0, 0.0, 0.0];
+        rainbow.photo2 = [1.0, 0.0, 1280.0, 640.0];
+        let mut double = rainbow;
+        double.effects = [1.0, 0.0, 0.0, 0.0];
+        double.lighting = [0.0, 25_000.0, 0.25, 0.0];
+        let mut halo = sky_uniform(
+            glam::DVec3::new(0.0, 120.0, 0.0),
+            glam::DVec3::new(0.0, 320.0, -1000.0),
+            [0.0, 0.30, -0.954, 120.0],
+            [[0.0; 4], [0.0; 4], [9000.0, 600.0, 0.45, 0.0]],
+        );
+        halo.effects = [0.0, 0.0, 0.9, 0.0];
+        halo.photo2 = [1.0, 0.0, 1280.0, 640.0];
+        let mut glory = sky_uniform(
+            glam::DVec3::new(0.0, 3200.0, 0.0),
+            glam::DVec3::new(0.0, 2400.0, 1000.0),
+            [0.0, 0.55, -0.835, 3200.0],
+            [[1400.0, 650.0, 0.92, 0.0], [0.0; 4], [0.0; 4]],
+        );
+        glory.photo2 = [1.0, 0.0, 1280.0, 640.0];
+        let mut in_cloud = sky_uniform(
+            glam::DVec3::new(0.0, 1500.0, 0.0),
+            glam::DVec3::new(0.0, 1480.0, 1000.0),
+            [0.3, 0.45, -0.84, 1500.0],
+            [[1100.0, 1400.0, 0.95, 0.0], [0.0; 4], [0.0; 4]],
+        );
+        in_cloud.world = [0.0, 0.0, 3.0, 1.0];
+        in_cloud.effects = [0.0, 0.92, 0.0, 0.0];
+        in_cloud.rain = [0.0, -9.0, -55.0, 0.4];
+        in_cloud.photo2 = [1.0, 0.0, 1280.0, 640.0];
+        let mut contrail = sky_uniform(
+            glam::DVec3::new(-420.0, 10_620.0, -900.0),
+            glam::DVec3::new(0.0, 10_480.0, -700.0),
+            [-0.5, 0.42, -0.76, 10_600.0],
+            [[0.0; 4], [0.0; 4], [9500.0, 600.0, 0.35, 0.0]],
+        );
+        contrail.interact = [0.0, 0.0, 18.0, 1.0];
+        contrail.interact2 = [0.0, 230.0, 1.0, 10_500.0];
+        contrail.ground = [-420.0, -900.0, 10_620.0, 0.0];
+        contrail.rain2 = [0.0, 0.0, 0.8, 0.0];
+        contrail.effects = [0.0, 0.0, 0.4, 0.0];
+        contrail.photo2 = [1.0, 0.0, 1280.0, 640.0];
+        vec![
+            ("rainbow", rainbow),
+            ("double-rainbow", double),
+            ("halo-sundogs", halo),
+            ("glory", glory),
+            ("in-cloud-glass", in_cloud),
+            ("contrail", contrail),
+        ]
+    };
+    let only = std::env::var("OPENESP_EFFECTS_ONLY").unwrap_or_default();
+    for (name, mut uniform) in scenes {
+        if !only.is_empty() && !only.split(',').any(|wanted| wanted == name) {
+            continue;
+        }
+        let coverage = uniform.clouds.iter().map(|c| c[2]).fold(0.0, f32::max);
+        uniform.photo[0] = target_exposure(uniform.sun[1], coverage, 60_000.0, false);
+        let mut image = offscreen.render_temporal(&uniform);
+        for _ in 0..7 {
+            uniform.world[2] += 0.016;
+            image = offscreen.render_temporal(&uniform);
+        }
+        let mean = luminance(&image);
+        eprintln!("effects {name}: mean {mean:.1}");
         assert!(mean > 2.0 && mean < 245.0, "{name} mean {mean}");
         image::save_buffer(
             dir.join(format!("{name}.png")),

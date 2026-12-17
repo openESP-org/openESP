@@ -18,6 +18,7 @@ struct Camera {
     interact2: vec4<f32>,
     cloud_style: array<vec4<f32>, 3>,
     rain2: vec4<f32>,
+    effects: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 // Reduced-resolution cloud colour (premultiplied) and mean cloud
@@ -242,6 +243,7 @@ fn finish(color_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>, screen: vec2<f32>
         let haze = (1.0 - exp(-5000.0 / max(camera.lighting.y, 1.0))) * exp(-max(ray.y, 0.0) * 6.0) * 0.55;
         color = mix(color, haze_colour(ray), haze);
     }
+    color = optics(color, ray, sun);
     return vec4(photo_grade(precipitation(color, screen)), 1.0);
 }
 

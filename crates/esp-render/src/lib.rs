@@ -39,13 +39,15 @@ const SKY_SHADER: &str = concat!(
     "\n",
     include_str!("clouds.wgsl"),
     "\n",
+    include_str!("optics.wgsl"),
+    "\n",
     include_str!("grade.wgsl"),
     "\n",
     include_str!("precipitation.wgsl")
 );
 pub use overlay::Overlay;
 pub use placements::{Beacon, EffectParticle, EffectPlacement, Placements, Windsock};
-pub use sky::{CloudLayer, CloudStyle, PhotoSettings, Weather, season};
+pub use sky::{CloudLayer, CloudStyle, PhotoSettings, Weather, season, wiper_sweep};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -130,6 +132,7 @@ pub struct Renderer {
     previous_camera: Option<(DVec3, f64)>,
     camera_velocity: DVec3,
     wetness: f32,
+    glass_moisture: f32,
     photo: PhotoSettings,
     adapted_ev: Option<f32>,
     pub centre: Vec3,
@@ -625,6 +628,7 @@ impl Renderer {
                 interact2: [0.0; 4],
                 cloud_style: [[1.0; 4]; 3],
                 rain2: [2.0, 0.0, 0.0, 0.0],
+                effects: [0.0; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -1008,6 +1012,7 @@ impl Renderer {
             previous_camera: None,
             camera_velocity: DVec3::ZERO,
             wetness: 0.0,
+            glass_moisture: 0.0,
             photo: PhotoSettings::default(),
             adapted_ev: None,
             centre,
@@ -1149,12 +1154,37 @@ impl Renderer {
         camera_uniform.rain[1] -= self.camera_velocity.y as f32;
         camera_uniform.rain[2] -= self.camera_velocity.z as f32;
         camera_uniform.rain[3] = self.wetness;
+        // Living effects state: cloud and fog deposit moisture on
+        // the glass, the slipstream clears it after exit, and the
+        // rainbow and halo follow sun, shower and cirrus unless
+        // the weather overrides them. See EFFECTS.md.
+        let altitude_msl = camera.position.y + weather.origin_msl;
+        let mut density = sky::in_cloud_density(altitude_msl, &weather.clouds);
+        if weather.visibility_m < 1200.0 {
+            density = density.max(1.0 - (weather.visibility_m / 1200.0) as f32);
+        }
+        let speed = self.camera_velocity.length() as f32;
+        self.glass_moisture = sky::update_glass_moisture(self.glass_moisture, density, speed, dt);
         let coverage = weather
             .clouds
             .iter()
             .flatten()
             .map(|layer| layer.coverage)
             .fold(0.0, f64::max) as f32;
+        camera_uniform.effects = [
+            if weather.rainbow >= 0.0 {
+                weather.rainbow.clamp(0.0, 1.0) as f32
+            } else {
+                sky::rainbow_strength(sun.y, weather.precipitation[0], self.wetness, coverage)
+            },
+            self.glass_moisture,
+            if weather.halo >= 0.0 {
+                weather.halo.clamp(0.0, 1.0) as f32
+            } else {
+                sky::halo_strength(sun.y, &weather.clouds)
+            },
+            weather.icing.clamp(0.0, 1.0) as f32,
+        ];
         let target = sky::target_exposure(sun.y, coverage, weather.visibility_m as f32, cockpit);
         let adapted = match self.adapted_ev {
             Some(current) => sky::adapt_exposure(current, target, dt),
@@ -1179,7 +1209,6 @@ impl Renderer {
             self.config.width as f32,
             self.config.height as f32,
         ];
-        let speed = self.camera_velocity.length() as f32;
         camera_uniform.interact = [
             self.aircraft_origin.x as f32,
             self.aircraft_origin.z as f32,

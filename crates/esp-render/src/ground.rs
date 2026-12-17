@@ -441,6 +441,7 @@ mod tests {
                 interact2: [0.0; 4],
                 cloud_style: [[1.0; 4]; 3],
                 rain2: [2.0, 0.0, 0.0, 0.0],
+                effects: [0.0; 4],
             };
             if let Some(mode) = &cloud_test {
                 camera.sun[3] = 50.0;
@@ -1153,6 +1154,7 @@ mod tests {
                 interact2: [0.0; 4],
                 cloud_style: [[1.0; 4]; 3],
                 rain2: [2.0, 0.0, 0.0, 0.0],
+                effects: [0.0; 4],
             };
             let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,

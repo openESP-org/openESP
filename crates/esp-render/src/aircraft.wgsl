@@ -18,6 +18,7 @@ struct Camera {
     interact2: vec4<f32>,
     cloud_style: array<vec4<f32>, 3>,
     rain2: vec4<f32>,
+    effects: vec4<f32>,
 }
 struct Draw {
     model: mat4x4<f32>,
@@ -392,11 +393,16 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
             lit *= 1.0 - shadow * 0.55;
         }
     }
-    // Wet fuselage and glareshield. Rain beads on paint and
-    // streaks in the airflow; in the cockpit the glareshield top
-    // catches a sky sheen, the reflection every captain sees
-    // over the panel on a bright day.
-    if ground_surface < 0.5 && camera.rain.w > 0.01 {
+    // Wet fuselage and glareshield. Rain beads on paint, runs
+    // down the sides under gravity parked and streams back in
+    // the airflow at speed, shedding off the wing on rotation;
+    // in the cockpit the glareshield top catches a sky sheen.
+    // Rivulets follow the texture v axis, which on fuselage and
+    // wing skins runs chordwise or vertically on most models;
+    // where a model maps differently the streaks still read as
+    // water finding a path, just not the authored one.
+    let body_wet = max(camera.rain.w, camera.effects.y * 0.8);
+    if ground_surface < 0.5 && body_wet > 0.01 {
         let view = normalize(-input.camera_relative_position);
         let fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(n, view), 0.0), 5.0);
         let reflected = reflect(-view, n);
@@ -404,13 +410,68 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
             let top = smoothstep(0.35, 0.85, n.y);
             lit += haze_colour(reflected) * fresnel * top * 0.35 * daylight;
         } else {
-            lit *= 1.0 - 0.10 * camera.rain.w;
-            lit += haze_colour(reflected) * fresnel * camera.rain.w * 0.45;
+            lit *= 1.0 - 0.10 * body_wet;
+            lit += haze_colour(reflected) * fresnel * body_wet * 0.45;
+            let flow = clamp(length(camera.rain.xz) / 45.0, 0.0, 1.0);
+            // Rivulet columns: hashed lanes, each with a head
+            // drop travelling along v. Parked they creep down;
+            // at speed the airflow drives them fast and thin,
+            // and rotation sheds the standing water in sheets.
+            let lane = floor(input.uv.x * 260.0);
+            let lane_seed = precipitation_hash(vec2(lane, 13.0));
+            let lane_on = step(1.0 - body_wet * 0.75, lane_seed);
+            let speed = mix(0.05, 1.6, flow) * (0.5 + lane_seed);
+            let head = fract(input.uv.y * 3.0 - camera.world.z * speed
+                + lane_seed * 7.0);
+            let column = 1.0 - smoothstep(0.0, 0.30,
+                abs(fract(input.uv.x * 260.0) - 0.5));
+            let trail = smoothstep(0.0, 0.12, head)
+                * (1.0 - smoothstep(0.25, 0.95, head));
+            let rivulet = lane_on * column * trail;
+            let side = 1.0 - abs(n.y);
+            lit *= 1.0 - rivulet * body_wet * (0.10 + 0.16 * side);
+            lit += haze_colour(reflected) * rivulet * body_wet
+                * fresnel * 0.9;
+            // Beads that have not run yet catch the sun.
             let bead = precipitation_hash(floor(input.uv * vec2(420.0, 260.0)));
             let sparkle = smoothstep(0.985, 0.998, bead)
                 * pow(max(dot(reflected, normalize(camera.sun.xyz)), 0.0), 3.0);
-            lit += vec3(1.0, 0.97, 0.9) * sparkle * camera.rain.w * daylight * 0.8;
+            lit += vec3(1.0, 0.97, 0.9) * sparkle * body_wet * daylight * 0.8;
+            // Spray sheet off the wing and fuselage at speed in
+            // rain: a pale mist hugging the surface, strongest
+            // where the surface turns away.
+            let spray = flow * flow * camera.lighting.z
+                * pow(1.0 - max(dot(n, view), 0.0), 2.0);
+            lit = mix(lit, haze_colour(reflected) * 1.4,
+                clamp(spray * 0.35, 0.0, 0.4));
         }
+    }
+    // Frost, icing and snow accumulation on upward surfaces:
+    // white rime with crystalline breakup, sparkling at low
+    // sun. De-ice sheen is the wet look above with icing gone.
+    if ground_surface < 0.5 && camera.world.w < 0.5 {
+        let accumulation = max(camera.effects.w,
+            camera.lighting.w * 0.8);
+        if accumulation > 0.01 {
+            let top = smoothstep(0.25, 0.80, n.y);
+            let breakup = 0.55 + 0.45 * fog_noise(input.uv * 90.0);
+            let frost = clamp(accumulation * top * breakup, 0.0, 0.92);
+            let frost_colour = mix(vec3(0.04, 0.05, 0.07),
+                vec3(0.88, 0.91, 0.96), daylight);
+            lit = mix(lit, frost_colour, frost);
+            let glint = precipitation_hash(floor(input.uv * vec2(700.0, 500.0)));
+            lit += vec3(1.0) * smoothstep(0.992, 0.999, glint)
+                * frost * daylight * 0.6;
+        }
+    }
+    // Snow settling on the ground: upward pavement and terrain
+    // whiten as snow falls, blue in shadow, bright in sun.
+    if ground_surface > 0.0 && camera.lighting.w > 0.01 && n.y > 0.5 {
+        let settle = clamp(camera.lighting.w * 0.85, 0.0, 0.9)
+            * smoothstep(0.5, 0.9, n.y);
+        let snow_colour = mix(vec3(0.03, 0.04, 0.06),
+            vec3(0.92, 0.94, 0.98), daylight);
+        lit = mix(lit, snow_colour, settle);
     }
     // Rain splashes: expanding rings on flat ground near the
     // camera, anchored to world cells so they stay put.

@@ -34,6 +34,10 @@ pub(super) struct CameraUniform {
     pub cloud_style: [[f32; 4]; 3],
     /// Wiper mode 0..3, rain repellent 0..1, condensation 0..1, unused.
     pub rain2: [f32; 4],
+    /// Rainbow strength, glass cloud-moisture deposit, halo
+    /// strength, airframe icing, all 0..1. Filled by the renderer
+    /// from weather and sun; see optics.wgsl and EFFECTS.md.
+    pub effects: [f32; 4],
 }
 
 /// User photographic trims. Defaults are the calibrated look; the
@@ -165,6 +169,13 @@ pub struct Weather {
     pub repellent: f64,
     /// Interior condensation 0..1 from dewpoint spread.
     pub condensation: f64,
+    /// Rainbow override 0..1, negative for automatic from sun and
+    /// precipitation.
+    pub rainbow: f64,
+    /// Halo override 0..1, negative for automatic from high cloud.
+    pub halo: f64,
+    /// Airframe icing 0..1 from the simulation icing model.
+    pub icing: f64,
 }
 
 /// Season factor for vegetation colour: -1 midwinter, 1 midsummer,
@@ -286,7 +297,113 @@ pub(super) fn uniform(
             weather.condensation.clamp(0.0, 1.0) as f32,
             0.0,
         ],
+        effects: [0.0, 0.0, 0.0, weather.icing.clamp(0.0, 1.0) as f32],
     }
+}
+
+/// How deep in cloud the camera is, 0 clear to 1 convective core.
+/// Same layer depths as esp-sim weather::in_cloud, so what wets
+/// the glass is what the flight model feels.
+pub fn in_cloud_density(altitude_msl: f64, clouds: &[Option<CloudLayer>; 3]) -> f32 {
+    let mut density = 0.0_f64;
+    for layer in clouds.iter().flatten() {
+        let thickness = if layer.style.thickness_m > 0.0 {
+            f64::from(layer.style.thickness_m)
+        } else {
+            f64::from(layer_thickness(
+                layer.base_msl,
+                layer.coverage.clamp(0.0, 1.0),
+                layer.convective,
+            ))
+        };
+        if (layer.base_msl..=layer.base_msl + thickness).contains(&altitude_msl) {
+            let cover = layer.coverage.clamp(0.0, 1.0);
+            density = density.max(if layer.convective {
+                cover.max(0.9)
+            } else {
+                cover
+            });
+        }
+    }
+    density as f32
+}
+
+/// Glass moisture deposit: cloud and fog wet the windshield even
+/// with no rain falling, and the slipstream strips it after exit.
+/// Deposit is fast in cloud, clearing scales with airspeed, and
+/// parked in fog it slowly beads up again.
+pub fn update_glass_moisture(current: f32, density: f32, speed_mps: f32, dt: f64) -> f32 {
+    if !(0.0..=2.0).contains(&dt) || dt == 0.0 {
+        return current.clamp(0.0, 1.0);
+    }
+    let density = density.clamp(0.0, 1.0);
+    let deposit = density * (0.25 + speed_mps.max(0.0) / 60.0).min(1.5);
+    // In cloud, impingement beats the slipstream: the faster
+    // you fly through it, the wetter the glass gets. Clearing
+    // only wins once the cloud is behind you.
+    let clearing = (0.02 + speed_mps.max(0.0) / 45.0) * (1.0 - density * 0.92);
+    let rate = deposit * 0.35 - clearing * current;
+    (current + rate * dt as f32).clamp(0.0, 1.0)
+}
+
+/// Automatic rainbow strength. The bow needs sun behind the
+/// observer and rain ahead: sun elevation under 42 degrees or
+/// the primary cone is under the horizon, rain falling or a
+/// shower just passed (wet ground with clearing sky), and it
+/// fades as the sun climbs and the arc sinks.
+pub fn rainbow_strength(sun_y: f32, rain: f64, wetness: f32, coverage: f32) -> f32 {
+    if sun_y <= 0.005 || sun_y >= 0.67 {
+        return 0.0;
+    }
+    let shower = (rain.clamp(0.0, 1.0) as f32).max(wetness.clamp(0.0, 1.0) * 0.55);
+    if shower < 0.03 {
+        return 0.0;
+    }
+    let elevation = 1.0 - (sun_y / 0.67).powi(2);
+    // Solid overcast means no direct sun to refract.
+    let sunlit = 1.0 - 0.85 * coverage.clamp(0.0, 1.0);
+    (shower * elevation * sunlit).clamp(0.0, 1.0)
+}
+
+/// Automatic halo strength from high ice cloud: cirrus coverage
+/// with the sun up. Thin cover halos best; solid deck hides it.
+pub fn halo_strength(sun_y: f32, clouds: &[Option<CloudLayer>; 3]) -> f32 {
+    if sun_y <= 0.0 {
+        return 0.0;
+    }
+    let mut strength = 0.0_f32;
+    for layer in clouds.iter().flatten() {
+        if layer.base_msl > 5500.0 {
+            let cover = layer.coverage.clamp(0.0, 1.0) as f32;
+            strength = strength.max(cover * (1.0 - 0.55 * cover));
+        }
+    }
+    strength
+}
+
+/// Wiper sweep position 0 parked to 1 full travel, and whether
+/// the blade is moving. Mirrors wiper_sweep in precipitation.wgsl
+/// so native model wiper animations driven from here stay in
+/// sync with the clearing arc. Mode 0 off, 1 intermittent,
+/// 2 low, 3 high.
+pub fn wiper_sweep(time: f64, mode: f64) -> (f64, bool) {
+    if mode < 0.5 {
+        return (0.0, false);
+    }
+    let (period, duty) = if mode < 1.5 {
+        (7.0, 0.20)
+    } else if mode > 2.5 {
+        (0.9, 1.0)
+    } else {
+        (1.6, 1.0)
+    };
+    let phase = (time / period + 0.31).rem_euclid(1.0);
+    if phase > duty {
+        return (0.0, false);
+    }
+    let swing = phase / duty;
+    let triangle = 1.0 - (swing * 2.0 - 1.0).abs();
+    (triangle * triangle * (3.0 - 2.0 * triangle), true)
 }
 
 struct CloudTarget {
