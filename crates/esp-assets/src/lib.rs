@@ -234,12 +234,76 @@ fn dos_short_alias(name: &str, index: usize) -> String {
     }
 }
 
+/// Checksum Windows embeds in a hashed 8.3 alias once four plain
+/// aliases collide: the alias keeps the first two characters of
+/// the long name, then four hex digits of this value, then `~1`
+/// (CHRISTOPHERUS-TOR1_LM.dds becomes CHD843~1.DDS). The input is
+/// the long name exactly as stored, case included, as UTF-16 code
+/// units. Reverse engineered from RtlGenerate8dot3Name; the
+/// constants are a pi-digit multiplier, a reciprocal for the
+/// modulo, and the prime 1000000007.
+fn short_name_checksum(name: &str) -> u16 {
+    let mut checksum: u16 = 0;
+    for unit in name.encode_utf16() {
+        checksum = checksum.wrapping_mul(0x25).wrapping_add(unit);
+    }
+    let mut temp = (checksum as i32).wrapping_mul(314_159_269);
+    if temp < 0 {
+        temp = temp.wrapping_neg();
+    }
+    temp -= (((temp as i64 * 1_152_921_497) >> 60) as i32) * 1_000_000_007;
+    let checksum = temp as u16;
+    ((checksum & 0xf000) >> 12)
+        | ((checksum & 0x0f00) >> 4)
+        | ((checksum & 0x00f0) << 4)
+        | ((checksum & 0x000f) << 12)
+}
+
+/// Match a wanted hashed 8.3 name such as CHD843~1.DDS against
+/// directory entries by recomputing the checksum for each long
+/// name. The tilde number only disambiguates identical hashes,
+/// which sorted order approximates.
+fn hashed_short_name_match(entries: &[(String, PathBuf)], wanted: &str) -> Option<PathBuf> {
+    let (stem, extension) = wanted.rsplit_once('.').unwrap_or((wanted, ""));
+    let (prefix, index) = stem.rsplit_once('~')?;
+    let index: usize = index.parse().ok()?;
+    if index == 0 || prefix.len() < 5 || prefix.len() > 6 {
+        return None;
+    }
+    let (head, hash) = prefix.split_at(prefix.len() - 4);
+    if !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut candidates: Vec<&(String, PathBuf)> = entries
+        .iter()
+        .filter(|(entry_name, _)| {
+            entry_name
+                .chars()
+                .take(head.len())
+                .collect::<String>()
+                .to_ascii_uppercase()
+                == head
+                && format!("{:04X}", short_name_checksum(entry_name)) == hash
+                && (extension.is_empty()
+                    || entry_name
+                        .rsplit_once('.')
+                        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(extension)))
+        })
+        .collect();
+    candidates.sort_by_key(|a| a.0.to_ascii_uppercase());
+    candidates.get(index - 1).map(|(_, path)| path.clone())
+}
+
 /// Match a wanted 8.3 name such as LOWK-H~1.DDS against directory
 /// entries. Candidates share the alias prefix and extension; the
 /// tilde number picks among them in sorted order, which is the
 /// order Windows assigns when files are created alphabetically and
-/// is deterministic here either way.
+/// is deterministic here either way. Hashed aliases from crowded
+/// folders match by checksum instead.
 fn short_name_match(entries: &[(String, PathBuf)], wanted: &str) -> Option<PathBuf> {
+    if let Some(path) = hashed_short_name_match(entries, &wanted.to_ascii_uppercase()) {
+        return Some(path);
+    }
     let wanted = wanted.to_ascii_uppercase();
     let (stem, _) = wanted.rsplit_once('.').unwrap_or((&wanted, ""));
     let (prefix, index) = stem.rsplit_once('~')?;
@@ -299,8 +363,100 @@ fn texture_alternatives(name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Resolve a texture name, accepting alternate texture extensions.
-pub fn resolve_texture(base: &Path, name: &str) -> Result<PathBuf> {
+/// Nearest sibling variant for a texture the package does not
+/// ship. Scenery packages carry numbered variant sets (seasonal
+/// or atlas pages such as ROOF_12.dds, LOGO1.dds) and lightmap
+/// twins (FACADE8_LM.dds), and incomplete packages reference
+/// members that are absent. The closest numbered sibling, or
+/// the lightmap twin, reads far better than a flat fallback
+/// colour, and the exact name always wins when present.
+fn sibling_texture(base: &Path, name: &str) -> Option<PathBuf> {
+    let normalized = name.replace('\\', "/");
+    let (directory, file) = match normalized.rsplit_once('/') {
+        Some((directory, file)) => (resolve_path(base, directory).ok()?, file.to_owned()),
+        None => (base.to_path_buf(), normalized),
+    };
+    let (stem, _) = file.rsplit_once('.').unwrap_or((&file, ""));
+    let entries: Vec<(String, PathBuf)> = std::fs::read_dir(&directory)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            )
+        })
+        .filter(|(entry_name, path)| {
+            path.is_file()
+                && entry_name.rsplit_once('.').is_some_and(|(_, ext)| {
+                    ["dds", "bmp", "png"]
+                        .iter()
+                        .any(|known| ext.eq_ignore_ascii_case(known))
+                })
+        })
+        .collect();
+    // Numbered sibling: same stem with the last digit run changed
+    // to the nearest shipped number, suffix such as _LM kept.
+    let bytes = stem.as_bytes();
+    if let Some(end) = bytes.iter().rposition(|b| b.is_ascii_digit()) {
+        let mut start = end;
+        while start > 0 && bytes[start - 1].is_ascii_digit() {
+            start -= 1;
+        }
+        if let Ok(wanted) = stem[start..=end].parse::<i64>() {
+            let (prefix, suffix) = (&stem[..start], &stem[end + 1..]);
+            let mut best: Option<(i64, PathBuf)> = None;
+            for (entry_name, path) in &entries {
+                let Some((entry_stem, _)) = entry_name.rsplit_once('.') else {
+                    continue;
+                };
+                let Some(rest) = entry_stem.get(prefix.len()..).filter(|_| {
+                    entry_stem
+                        .get(..prefix.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                }) else {
+                    continue;
+                };
+                let digits: usize = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if digits == 0 || !rest[digits..].eq_ignore_ascii_case(suffix) {
+                    continue;
+                }
+                let Ok(number) = rest[..digits].parse::<i64>() else {
+                    continue;
+                };
+                let distance = (number - wanted).abs();
+                if best.as_ref().is_none_or(|(known, _)| distance < *known) {
+                    best = Some((distance, path.clone()));
+                }
+            }
+            if let Some((_, path)) = best {
+                return Some(path);
+            }
+        }
+    }
+    // Lightmap twin, or the day texture for a missing lightmap.
+    for candidate in [
+        format!("{stem}_LM"),
+        stem.strip_suffix("_LM")
+            .or_else(|| stem.strip_suffix("_lm"))
+            .unwrap_or(stem)
+            .to_owned(),
+    ] {
+        if candidate.eq_ignore_ascii_case(stem) {
+            continue;
+        }
+        if let Some((_, path)) = entries.iter().find(|(entry_name, _)| {
+            entry_name
+                .rsplit_once('.')
+                .is_some_and(|(entry_stem, _)| entry_stem.eq_ignore_ascii_case(&candidate))
+        }) {
+            return Some(path.clone());
+        }
+    }
+    None
+}
+
+fn resolve_texture_exact(base: &Path, name: &str) -> Result<PathBuf> {
     resolve_path(base, name).or_else(|original| {
         for alternative in texture_alternatives(name) {
             if let Ok(path) = resolve_path(base, &alternative) {
@@ -309,6 +465,24 @@ pub fn resolve_texture(base: &Path, name: &str) -> Result<PathBuf> {
         }
         Err(original)
     })
+}
+
+/// Resolve a texture name, accepting alternate texture extensions
+/// and, for textures a package does not ship, the nearest sibling
+/// variant in the same folder.
+pub fn resolve_texture(base: &Path, name: &str) -> Result<PathBuf> {
+    resolve_texture_exact(base, name)
+        .or_else(|original| sibling_texture(base, name).ok_or(original))
+}
+
+/// Resolve across texture roots in order. An exact texture in a
+/// fallback folder beats a sibling variant in the primary folder,
+/// so sibling substitution only runs after every root misses.
+pub fn resolve_texture_in(roots: &[PathBuf], name: &str) -> Option<PathBuf> {
+    roots
+        .iter()
+        .find_map(|root| resolve_texture_exact(root, name).ok())
+        .or_else(|| roots.iter().find_map(|root| sibling_texture(root, name)))
 }
 
 /// FSX and Prepar3D SimObjects can use either aircraft.cfg or sim.cfg.
@@ -932,6 +1106,65 @@ mod tests {
         assert!(resolve_path(temp.path(), "LOWK-H~9.DDS").is_err());
         assert!(resolve_path(temp.path(), "SIGN~1.DDS").is_err());
         assert!(resolve_path(temp.path(), "MISSING~1.DDS").is_err());
+    }
+
+    #[test]
+    fn resolves_hashed_dos_short_texture_names() {
+        // Crowded texture folders push Windows past ~4 into hashed
+        // aliases; models authored there carry only the hash form.
+        assert_eq!(short_name_checksum("a.txt3"), 0xee90);
+        assert_eq!(short_name_checksum("CHRISTOPHERUS-TOR1_LM.dds"), 0xd843);
+        let temp = tempfile::tempdir().unwrap();
+        for name in [
+            "CHRISTOPHERUS-TOR1_LM.dds",
+            "CHRISTOPHERUS-TOR2_LM.dds",
+            "FOLLOW-ME-SEITE1_LM.dds",
+        ] {
+            std::fs::write(temp.path().join(name), []).unwrap();
+        }
+        assert_eq!(
+            resolve_texture(temp.path(), "CHD843~1.DDS").unwrap(),
+            temp.path().join("CHRISTOPHERUS-TOR1_LM.dds")
+        );
+        assert_eq!(
+            resolve_texture(temp.path(), "FO1F09~1.DDS").unwrap(),
+            temp.path().join("FOLLOW-ME-SEITE1_LM.dds")
+        );
+        assert!(resolve_path(temp.path(), "CH0000~1.DDS").is_err());
+    }
+
+    #[test]
+    fn resolves_nearest_sibling_for_missing_texture_variants() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in [
+            "LOWK-TOWER-LOGO1.dds",
+            "LOWK-TOWER-LOGO2_LM.dds",
+            "ROOF_256X512_12.dds",
+            "ROOF_256X512_15.dds",
+            "FACADE8_LM.dds",
+            "GRAS5_1.dds",
+        ] {
+            std::fs::write(temp.path().join(name), []).unwrap();
+        }
+        // Numbered sibling beats the lightmap twin of the missing
+        // member; nearest number wins for atlas pages.
+        assert_eq!(
+            resolve_texture(temp.path(), "LOWK-TOWER-LOGO2.DDS").unwrap(),
+            temp.path().join("LOWK-TOWER-LOGO1.dds")
+        );
+        assert_eq!(
+            resolve_texture(temp.path(), "ROOF_256X512_13.DDS").unwrap(),
+            temp.path().join("ROOF_256X512_12.dds")
+        );
+        assert_eq!(
+            resolve_texture(temp.path(), "GRAS5_0.DDS").unwrap(),
+            temp.path().join("GRAS5_1.dds")
+        );
+        assert_eq!(
+            resolve_texture(temp.path(), "FACADE8.DDS").unwrap(),
+            temp.path().join("FACADE8_LM.dds")
+        );
+        assert!(resolve_texture(temp.path(), "ABSENT.DDS").is_err());
     }
 
     #[test]
