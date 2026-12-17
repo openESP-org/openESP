@@ -22,6 +22,7 @@ struct Camera {
     gi_ground: vec4<f32>,
     shadow_view_projection: mat4x4<f32>,
     shadow: vec4<f32>,
+    effects: vec4<f32>,
 }
 struct Grass {
     // Snapped centre (x, z), radius in metres, fade 0..1.

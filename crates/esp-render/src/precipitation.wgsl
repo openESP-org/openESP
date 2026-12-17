@@ -234,26 +234,28 @@ fn runnel_layer(
     return sample;
 }
 
-// Wiper sweep position -1..1 and whether the blade is moving.
-// Mode 0 off: parked at rest. 1 intermittent: one sweep, long
-// park. 2 low and 3 high: continuous, high faster. The blade
-// eases at both ends of travel like a real linkage.
+// Wiper sweep position 0 parked to 1 full travel, and whether
+// the blade is moving. Mode 0 off: parked. 1 intermittent: one
+// sweep, long park. 2 low and 3 high: continuous, high faster.
+// The blade eases at both ends of travel like a real linkage.
+// Mirrors wiper_sweep in sky.rs, which drives native model
+// wiper animations from the same phase.
 fn wiper_sweep(time: f32, mode: f32) -> vec2<f32> {
-    if mode < 0.5 { return vec2(-1.0, 0.0); }
+    if mode < 0.5 { return vec2(0.0, 0.0); }
     var period = 1.6;
     var duty = 1.0;
     if mode < 1.5 { period = 7.0; duty = 0.20; }
     if mode > 2.5 { period = 0.9; }
     let phase = fract(time / period + 0.31);
-    if phase > duty { return vec2(-1.0, 0.0); }
+    if phase > duty { return vec2(0.0, 0.0); }
     let swing = phase / duty;
     let triangle = 1.0 - abs(swing * 2.0 - 1.0);
     let eased = triangle * triangle * (3.0 - 2.0 * triangle);
-    return vec2(eased * 2.0 - 1.0, 1.0);
+    return vec2(eased, 1.0);
 }
 
-// Wiper clearing and blade: two arcs swept from pivots below the
-// glass. Inside a swept arc most drops are gone; what remains is
+// Wiper clearing and blade: two opposed arcs swept from pivots
+// below the glass, parked vertical at the centre pillar. Inside a swept arc most drops are gone; what remains is
 // a faint smeared film and the arc boundary line where water
 // piles up. The blade itself is drawn as a dark band with a wet
 // edge highlight, parked at rest when off. Clearing decays as
@@ -281,21 +283,26 @@ fn wiper_clearing(screen: vec2<f32>, resolution: vec2<f32>) -> vec3<f32> {
         let rel = p - vec2(pivot_x, 1.06);
         let radius = length(rel);
         let angle = atan2(rel.x, -rel.y);
-        let blade = sweep.x * 0.85 * select(1.0, -1.0, i == 1);
-        let outward = select(angle, -angle, i == 1);
+        // Opposed wipers, A320 style: parked vertical against
+        // the centre pillar, sweeping outward. The old mapping
+        // drove both blades across the centre at full travel,
+        // which drew a crossed X on the glass.
+        let side = select(-1.0, 1.0, i == 1);
+        let blade = side * sweep.x * 0.85;
+        let outward = side * angle;
         let in_arc = smoothstep(0.86, 0.78, radius)
             * smoothstep(0.18, 0.30, radius)
-            * smoothstep(-0.95, -0.80, outward)
-            * (1.0 - smoothstep(0.18, 0.34, outward));
-        // Recency: strongest on the side the blade just left.
-        let direction = sign(cos(time * 2.0 + 1.2));
-        let behind = clamp((blade - angle) * direction, -1.0, 1.0);
-        let recency = mix(0.55, 0.45 + 0.55 * smoothstep(-0.9, 0.15, behind), sweep.y);
+            * smoothstep(-0.16, -0.02, outward)
+            * (1.0 - smoothstep(0.78, 0.94, outward));
+        // Recency: strongest where the blade just passed, fading
+        // as rain re-accumulates behind it.
+        let behind = clamp((sweep.x * 0.85 - outward), -1.0, 1.0);
+        let recency = mix(0.55, 0.45 + 0.55 * smoothstep(-0.25, 0.35, behind), sweep.y);
         cleared = max(cleared, in_arc * recency * freshness);
         boundary = max(boundary,
             (1.0 - smoothstep(0.0, 0.010, abs(radius - 0.82)))
-                * smoothstep(-0.95, -0.80, outward)
-                * (1.0 - smoothstep(0.18, 0.34, outward))
+                * smoothstep(-0.16, -0.02, outward)
+                * (1.0 - smoothstep(0.78, 0.94, outward))
                 * freshness);
         // Blade band along the current blade angle, tapering at
         // the tip, with the arm thinner than the rubber.
@@ -314,13 +321,17 @@ fn windshield_rain(
     daylight: f32,
     grad_x: vec3<f32>,
     grad_y: vec3<f32>,
+    with_wiper: bool,
 ) -> vec3<f32> {
     var resolution = camera.photo2.zw;
     if resolution.x < 16.0 || resolution.y < 16.0 {
         resolution = vec2(1280.0, 800.0);
     }
     let scale = resolution.y / 800.0;
-    let intensity = clamp(camera.lighting.z, 0.0, 1.0);
+    // Glass wets from falling rain and from cloud moisture
+    // deposit alike: fly through cloud with no rain reported
+    // and the windshield still beads up.
+    let intensity = clamp(max(camera.lighting.z, camera.effects.y), 0.0, 1.0);
     let flow = clamp(length(camera.rain.xz) / 45.0, 0.0, 1.0);
     let repellent = clamp(camera.rain2.y, 0.0, 1.0);
     // Sun direction on screen, for the specular offset. Under a
@@ -336,7 +347,7 @@ fn windshield_rain(
     let sun_strength = daylight * (1.0 - 0.80 * cover)
         * smoothstep(-0.02, 0.25, camera.sun.y);
 
-    let wiper = wiper_clearing(screen, resolution);
+    let wiper = select(vec3(0.0), wiper_clearing(screen, resolution), with_wiper);
     let keep = 1.0 - wiper.x * 0.86;
     // Slipstream strips sitting drops at speed; runners and
     // runnels remain as streaks racing up the glass.
@@ -404,6 +415,37 @@ fn windshield_rain(
         result = mix(result, sky_tint * mix(0.35, 1.0, daylight) + result * 0.35,
             clamp(fog_amount, 0.0, 0.75));
     }
+    // Icing: frost feathers in from the corners and edges where
+    // the heated centre pane does not reach, crystalline noise,
+    // not smooth fog. The wiper arc stays clearer.
+    let icing = clamp(camera.effects.w, 0.0, 1.0);
+    if icing > 0.01 {
+        let centred = abs(screen / resolution - vec2(0.5)) * 2.0;
+        let edge = smoothstep(0.15, 1.05, max(centred.x, centred.y));
+        let crystal = fog_noise(screen / (7.0 * scale))
+            * fog_noise(screen / (23.0 * scale) + vec2(4.0));
+        let frost = icing * edge * (0.45 + 0.85 * crystal)
+            * (1.0 - wiper.x * 0.55);
+        result = mix(result,
+            mix(vec3(0.05, 0.06, 0.08), vec3(0.82, 0.87, 0.94), daylight),
+            clamp(frost, 0.0, 0.85));
+    }
+    // St Elmo's fire: corona discharge crawls the windshield
+    // edges in charged convective cloud, faint violet-blue and
+    // flickering. Only with moisture deposit and a convective
+    // layer present.
+    var convective = 0.0;
+    for (var i = 0; i < 3; i += 1) {
+        convective = max(convective, camera.clouds[i].w);
+    }
+    if convective > 0.5 && camera.effects.y > 0.25 {
+        let centred = abs(screen / resolution - vec2(0.5)) * 2.0;
+        let edge = smoothstep(0.55, 1.0, max(centred.x, centred.y));
+        let flicker = 0.6 + 0.4 * sin(camera.world.z * 23.0
+            + fog_noise(screen / (31.0 * scale)) * 20.0);
+        result += vec3(0.35, 0.30, 0.95) * edge * flicker
+            * camera.effects.y * 0.05;
+    }
     // The blade itself: near-black rubber with a wet top edge.
     result = mix(result, vec3(0.008, 0.009, 0.011), wiper.z * 0.94);
     result += sky_tint * wiper.z * wiper.z * (0.02 + 0.05 * daylight);
@@ -422,9 +464,27 @@ fn precipitation(colour: vec3<f32>, screen: vec2<f32>) -> vec3<f32> {
         if camera.clouds[i].z > 0.0 { cloud_base = min(cloud_base, camera.clouds[i].x); }
     }
     if cloud_base < 1000000.0 { height_factor = 1.0 - smoothstep(cloud_base, cloud_base + 600.0, camera.sun.w); }
-    if height_factor <= 0.0 { return result; }
     let daylight = daylight_factor(camera.sun.y);
-    if camera.lighting.z > 0.0 {
+    // Lightning inside a convective layer lights the cockpit and
+    // the cloud around it with the same double pulse the cloud
+    // march uses (2.7 s cycle), so flash and cloud agree.
+    var convective = 0.0;
+    for (var i = 0; i < 3; i += 1) {
+        convective = max(convective, camera.clouds[i].w);
+    }
+    if convective > 0.5 && camera.lighting.z > 0.02 {
+        let cycle = camera.world.z / 2.7;
+        let gate = 0.45 + 0.55 * precipitation_hash(vec2(floor(cycle), 7.0));
+        let phase = fract(cycle);
+        let flash = gate * (exp(-phase * 26.0)
+            + 0.65 * exp(-abs(phase - 0.05) * 44.0))
+            * smoothstep(0.05, 0.30, camera.lighting.z);
+        let cockpit_boost = select(0.35, 1.0, camera.world.w > 0.5);
+        result += vec3(0.72, 0.80, 1.0) * flash * 0.16 * cockpit_boost
+            * (1.0 - daylight * 0.55);
+    }
+    if height_factor <= 0.0 && camera.effects.y <= 0.01 { return result; }
+    if camera.lighting.z > 0.0 || camera.effects.y > 0.01 {
         if camera.world.w > 0.5 {
             // Dust and wipe smears on the glass catch low sun and
             // scatter it, the milky patch every real windshield
@@ -436,8 +496,8 @@ fn precipitation(colour: vec3<f32>, screen: vec2<f32>) -> vec3<f32> {
                 + fog_noise(screen / 34.0 + vec2(9.0)) * 0.4;
             result += vec3(1.0, 0.88, 0.72) * smear * toward_sun
                 * daylight * 0.10 * height_factor;
-            result = mix(result, windshield_rain(result, screen, daylight, grad_x, grad_y),
-                height_factor);
+            result = mix(result, windshield_rain(result, screen, daylight, grad_x, grad_y, true),
+                max(height_factor, clamp(camera.effects.y, 0.0, 1.0)));
         } else {
             // Near layers are larger and faster than far ones,
             // which reads as depth instead of a curtain. Slant and
@@ -453,7 +513,26 @@ fn precipitation(colour: vec3<f32>, screen: vec2<f32>) -> vec3<f32> {
                 + rain_layer(screen, vec2(58.0, 104.0), 2.2 * pace, slant * 0.76, stretch, vec2(57.0, 13.0)) * 0.13;
             let rain_colour = mix(vec3(0.006, 0.007, 0.010), vec3(0.34, 0.39, 0.45), daylight);
             result = mix(result, rain_colour, clamp(mask, 0.0, 1.0) * height_factor * mix(0.14, 0.30, daylight));
+            // Exterior camera in cloud: droplets bead on the
+            // lens and streak with the airflow, lighter than the
+            // windshield because there is no glass to hold them.
+            if camera.effects.y > 0.03 {
+                let lens = windshield_rain(result, screen, daylight, grad_x, grad_y, true);
+                result = mix(result, lens, camera.effects.y * 0.40);
+            }
         }
+    }
+    // Heat haze: hot tarmac shimmers on a still bright day. The
+    // background gradient is offset by rising thermal noise,
+    // strongest low in the frame near the ground.
+    if camera.lighting.z < 0.01 && daylight > 0.7 && camera.sun.w < 2500.0 {
+        var resolution = camera.photo2.zw;
+        if resolution.x < 16.0 { resolution = vec2(1280.0, 800.0); }
+        let low = smoothstep(0.45, 0.95, screen.y / resolution.y);
+        let thermal = fog_noise(vec2(screen.x / 26.0,
+            screen.y / 9.0 - camera.world.z * 1.7)) - 0.5;
+        let shimmer = thermal * low * daylight * 3.2;
+        result += grad_x * shimmer + grad_y * shimmer * 0.4;
     }
     if camera.lighting.w > 0.0 && camera.world.w <= 0.5 {
         // Snow falls slowly, so even a light wind drifts it well

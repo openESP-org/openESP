@@ -458,6 +458,9 @@ mod tests {
             wiper: 2.0,
             repellent: 0.0,
             condensation: 0.0,
+            rainbow: -1.0,
+            halo: -1.0,
+            icing: 0.0,
         };
         let uniform = crate::sky::uniform(
             &camera,

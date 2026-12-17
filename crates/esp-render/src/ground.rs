@@ -445,6 +445,7 @@ mod tests {
                 gi_ground: [0.23, 0.20, 0.16, 0.0],
                 shadow_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
                 shadow: [0.0; 4],
+                effects: [0.0; 4],
             };
             if let Some(mode) = &cloud_test {
                 camera.sun[3] = 50.0;
@@ -1161,6 +1162,7 @@ mod tests {
                 gi_ground: [0.23, 0.20, 0.16, 0.0],
                 shadow_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
                 shadow: [0.0; 4],
+                effects: [0.0; 4],
             };
             let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,

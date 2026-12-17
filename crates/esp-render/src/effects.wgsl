@@ -22,6 +22,7 @@ struct Camera {
     gi_ground: vec4<f32>,
     shadow_view_projection: mat4x4<f32>,
     shadow: vec4<f32>,
+    effects: vec4<f32>,
 }
 struct Sprite {
     position: vec4<f32>,
