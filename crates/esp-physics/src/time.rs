@@ -99,18 +99,34 @@ impl SimTime {
     }
 
     pub fn publish(&self, variables: &mut dyn VariableStore) {
-        variables.set(
-            'E',
-            "ZULU TIME",
-            Some("seconds"),
-            Value::Number(self.utc_seconds),
-        );
-        variables.set(
-            'E',
-            "SIMULATION TIME",
-            Some("seconds"),
-            Value::Number(self.elapsed),
-        );
+        // Gauges read the same clocks through E: (environment) and
+        // P: (program) references; publish both spellings.
+        for category in ['E', 'P'] {
+            variables.set(
+                category,
+                "ZULU TIME",
+                Some("seconds"),
+                Value::Number(self.utc_seconds),
+            );
+            variables.set(
+                category,
+                "ABSOLUTE TIME",
+                Some("seconds"),
+                Value::Number(self.elapsed),
+            );
+            variables.set(
+                category,
+                "SIMULATION TIME",
+                Some("seconds"),
+                Value::Number(self.elapsed),
+            );
+            variables.set(
+                category,
+                "LOCAL TIME",
+                Some("seconds"),
+                Value::Number(self.utc_seconds),
+            );
+        }
     }
 }
 

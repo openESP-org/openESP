@@ -80,7 +80,9 @@ pub fn convert(value: &Value, from: Option<&str>, to: Option<&str>) -> Option<Va
         "kilograms per second" => Some((8, 1.0)),
         "pounds per hour" => Some((8, 0.45359237 / 3600.0)),
         "amps" | "ampere" | "amperes" | "amp" => Some((13, 1.0)),
-        "rpm" | "revolutions per minute" => Some((9, 1.0)),
+        // Angular velocity: model animations read engine rpm in
+        // degrees per second to spin fans and propellers.
+        "rpm" | "revolutions per minute" => Some((12, std::f64::consts::TAU / 60.0)),
         "watts" => Some((10, 1.0)),
         "horsepower" => Some((10, 745.69987158227)),
         "hertz" | "hz" => Some((11, 1.0)),
@@ -95,6 +97,9 @@ pub fn convert(value: &Value, from: Option<&str>, to: Option<&str>) -> Option<Va
         "foot pounds" | "foot-pounds" | "ft-lb" | "ft-lbs" => Some((16, 1.3558179483314)),
         "newton meters" | "newton metres" => Some((16, 1.0)),
         "inches per hour" => Some((15, 25.4)),
+        "seconds" | "second" => Some((17, 1.0)),
+        "minutes" | "minute" => Some((17, 60.0)),
+        "hours" | "hour" => Some((17, 3600.0)),
         _ => None,
     };
     if from == "frequency bcd16" {

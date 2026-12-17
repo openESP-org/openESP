@@ -125,6 +125,17 @@ impl Flight {
                 fraction,
             );
         }
+        let side_quantity = |prefix: &str| -> f64 {
+            self.weights
+                .tanks()
+                .iter()
+                .zip(&self.loading.tank_gallons)
+                .filter(|(tank, _)| tank.name.starts_with(prefix))
+                .map(|(_, quantity)| quantity)
+                .sum()
+        };
+        variables.set_number("FUEL LEFT QUANTITY", "gallons", side_quantity("Left"));
+        variables.set_number("FUEL RIGHT QUANTITY", "gallons", side_quantity("Right"));
         variables.set_number("TOTAL WEIGHT", "kilograms", self.loading.mass.kilograms());
         variables.set_number("EMPTY WEIGHT", "kilograms", self.loading.empty_kilograms);
         variables.set_number("FUEL TOTAL QUANTITY", "gallons", self.loading.fuel_gallons);

@@ -96,6 +96,12 @@ impl Hydraulics {
         }
         let pressure = self.normal_pressure * fraction;
         variables.set_number("HYDRAULIC PRESSURE:1", "psi", pressure);
+        variables.set_number("BRAKE DEPENDENT HYDRAULIC PRESSURE", "psi", pressure);
+        for index in 1..=3 {
+            variables.set_number(&format!("ENG HYDRAULIC PRESSURE:{index}"), "psi", pressure);
+            variables.set_number(&format!("ENG{index} HYDRAULIC PRESSURE"), "psi", pressure);
+            variables.set_number(&format!("HYDRAULIC PRESSURE:{index}"), "psi", pressure);
+        }
         Ok(if self.normal_pressure > 0.0 {
             fraction
         } else {
