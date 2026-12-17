@@ -59,9 +59,7 @@ pub(super) fn texture(
     if let Some((view, flip, alpha, signed)) = cache.get(&key) {
         return Ok(Some((view.clone(), *flip, *alpha, *signed)));
     }
-    let resolved = roots
-        .iter()
-        .find_map(|root| esp_assets::resolve_texture(root, name).ok());
+    let resolved = esp_assets::resolve_texture_in(roots, name);
     match resolved {
         Some(path) => {
             let image = texture::Texture::load(&path, compressed)?;
