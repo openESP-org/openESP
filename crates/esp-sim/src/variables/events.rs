@@ -546,6 +546,88 @@ impl Variables {
                 );
                 Ok(())
             }
+            "APU_STARTER" => {
+                self.set_number("APU SWITCH", "bool", 1.0);
+                Ok(())
+            }
+            "APU_OFF_SWITCH" => {
+                self.set_number("APU SWITCH", "bool", 0.0);
+                self.set_number("APU GENERATOR SWITCH", "bool", 0.0);
+                Ok(())
+            }
+            "APU_GENERATOR_SWITCH_TOGGLE" => self.toggle("APU GENERATOR SWITCH"),
+            "APU_GENERATOR_SWITCH_SET" => {
+                self.set_number("APU GENERATOR SWITCH", "bool", f64::from(value != 0.0));
+                Ok(())
+            }
+            "TOGGLE_EXTERNAL_POWER" => {
+                let index = if value >= 1.0 { value as u32 } else { 1 };
+                self.toggle(&format!("EXTERNAL POWER ON:{index}"))
+            }
+            "AP_PANEL_SPEED_HOLD" | "AP_AIRSPEED_HOLD" | "AP_SPEED_HOLD" => {
+                if self.toggle_boolean("AUTOPILOT AIRSPEED HOLD")? {
+                    self.set_boolean("AUTOPILOT MACH HOLD", false);
+                    self.set_boolean("AUTOPILOT THROTTLE ARM", true);
+                }
+                Ok(())
+            }
+            "AP_PANEL_MACH_HOLD" | "AP_MACH_HOLD" => {
+                if self.toggle_boolean("AUTOPILOT MACH HOLD")? {
+                    self.set_boolean("AUTOPILOT AIRSPEED HOLD", false);
+                    self.set_boolean("AUTOPILOT THROTTLE ARM", true);
+                }
+                Ok(())
+            }
+            "AUTO_THROTTLE_ARM" => self.toggle("AUTOPILOT THROTTLE ARM"),
+            "AUTO_THROTTLE_TO_GA" => {
+                self.set_boolean("AUTOPILOT THROTTLE ARM", true);
+                self.set_boolean("AUTOPILOT TAKEOFF POWER ACTIVE", true);
+                Ok(())
+            }
+            "AP_SPD_VAR_INC" | "AP_SPD_VAR_DEC" | "AP_SPD_VAR_SET" => {
+                if !value.is_finite() {
+                    return Err(Error::Number);
+                }
+                let reference = Reference::new('A', "AUTOPILOT AIRSPEED HOLD VAR", Some("knots"));
+                let current = self
+                    .read(&reference)
+                    .ok()
+                    .and_then(|v| v.number().ok())
+                    .unwrap_or(0.0);
+                let selected = match name {
+                    "AP_SPD_VAR_INC" => current + 1.0,
+                    "AP_SPD_VAR_DEC" => current - 1.0,
+                    _ => value,
+                };
+                self.set_number(
+                    "AUTOPILOT AIRSPEED HOLD VAR",
+                    "knots",
+                    selected.clamp(0.0, 600.0),
+                );
+                Ok(())
+            }
+            "AP_MACH_VAR_INC" | "AP_MACH_VAR_DEC" | "AP_MACH_VAR_SET" => {
+                if !value.is_finite() {
+                    return Err(Error::Number);
+                }
+                let reference = Reference::new('A', "AUTOPILOT MACH HOLD VAR", Some("number"));
+                let current = self
+                    .read(&reference)
+                    .ok()
+                    .and_then(|v| v.number().ok())
+                    .unwrap_or(0.0);
+                let selected = match name {
+                    "AP_MACH_VAR_INC" => current + 0.01,
+                    "AP_MACH_VAR_DEC" => current - 0.01,
+                    _ => value,
+                };
+                self.set_number(
+                    "AUTOPILOT MACH HOLD VAR",
+                    "number",
+                    selected.clamp(0.0, 2.0),
+                );
+                Ok(())
+            }
             "HYDRAULIC_SWITCH_TOGGLE" => self.toggle("HYDRAULIC SWITCH"),
             "TOGGLE_HYDRAULIC_FAILURE" => self.toggle("HYDRAULIC FAILURE"),
             "TOGGLE_MASTER_BATTERY" => self.toggle("ELECTRICAL MASTER BATTERY"),

@@ -460,3 +460,67 @@ fn compiled_cockpit_events_control_each_generator_and_bus_contact() {
         0.0
     );
 }
+
+#[test]
+fn apu_and_external_power_feed_the_main_bus() {
+    let config = Config::parse("[GeneralEngineData]\nengine.0=0,0,0\n[electrical]\nmax_battery_voltage=28\ngenerator_alternator_voltage=115\nmax_generator_alternator_amps=200\navionics_bus=0,14,17\nadditional_system=0,14,17").unwrap();
+    let mut variables = Variables::default();
+    variables.configure_engines([1].into_iter()).unwrap();
+    variables
+        .configure_electrical(&Definition::from_config(&config).unwrap(), false)
+        .unwrap();
+    variables.set_number("SIM ON GROUND", "bool", 1.0);
+    // Cold and dark: no bus voltage.
+    variables.update_electrical().unwrap();
+    assert_eq!(
+        number(&mut variables, "ELECTRICAL MAIN BUS VOLTAGE", "volts"),
+        0.0
+    );
+    // External power on the ground powers the bus without battery.
+    variables
+        .dispatch_event("TOGGLE_EXTERNAL_POWER", Value::Number(0.0))
+        .unwrap();
+    variables.update_electrical().unwrap();
+    assert_eq!(
+        number(&mut variables, "EXTERNAL POWER AVAILABLE:1", "bool"),
+        1.0
+    );
+    assert_eq!(
+        number(&mut variables, "ELECTRICAL MAIN BUS VOLTAGE", "volts"),
+        115.0
+    );
+    variables
+        .dispatch_event("TOGGLE_EXTERNAL_POWER", Value::Number(0.0))
+        .unwrap();
+    // APU spools, then its generator feeds the bus.
+    variables
+        .dispatch_event("APU_STARTER", Value::Number(0.0))
+        .unwrap();
+    for _ in 0..60 {
+        advance_apu(&mut variables, 1.0).unwrap();
+    }
+    assert!(number(&mut variables, "APU PCT RPM", "percent") > 99.0);
+    variables.update_electrical().unwrap();
+    assert_eq!(number(&mut variables, "APU GENERATOR ACTIVE", "bool"), 0.0);
+    variables
+        .dispatch_event("APU_GENERATOR_SWITCH_SET", Value::Number(1.0))
+        .unwrap();
+    variables.update_electrical().unwrap();
+    assert_eq!(number(&mut variables, "APU GENERATOR ACTIVE", "bool"), 1.0);
+    assert_eq!(
+        number(&mut variables, "ELECTRICAL MAIN BUS VOLTAGE", "volts"),
+        115.0
+    );
+    assert_eq!(number(&mut variables, "APU VOLTS", "volts"), 115.0);
+    variables
+        .dispatch_event("APU_OFF_SWITCH", Value::Number(0.0))
+        .unwrap();
+    for _ in 0..60 {
+        advance_apu(&mut variables, 1.0).unwrap();
+    }
+    variables.update_electrical().unwrap();
+    assert_eq!(
+        number(&mut variables, "ELECTRICAL MAIN BUS VOLTAGE", "volts"),
+        0.0
+    );
+}

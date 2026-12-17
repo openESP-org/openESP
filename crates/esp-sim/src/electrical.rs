@@ -165,6 +165,39 @@ impl Electrical {
                 f64::from(switch),
             );
         }
+        // APU generator and ground power feed the main bus at
+        // generator voltage. The APU must be spooled past 95
+        // percent with its generator switch on; external power
+        // must be available (on the ground) and switched on.
+        let optional = |variables: &mut dyn VariableStore, name: &str, unit: &str| -> f64 {
+            variables
+                .read(&Reference::new('A', name, Some(unit)))
+                .ok()
+                .and_then(|value| value.number().ok())
+                .unwrap_or(0.0)
+        };
+        let apu_rpm = optional(variables, "APU PCT RPM", "percent");
+        let apu_generator_switch = optional(variables, "APU GENERATOR SWITCH", "bool") != 0.0;
+        let apu_active =
+            apu_generator_switch && apu_rpm >= 95.0 && self.definition.generator_voltage > 0.0;
+        variables.set_number("APU GENERATOR ACTIVE", "bool", f64::from(apu_active));
+        variables.set_number(
+            "APU VOLTS",
+            "volts",
+            if apu_rpm >= 95.0 {
+                self.definition.generator_voltage
+            } else {
+                0.0
+            },
+        );
+        let on_ground = optional(variables, "SIM ON GROUND", "bool") != 0.0;
+        variables.set_number("EXTERNAL POWER AVAILABLE:1", "bool", f64::from(on_ground));
+        let external_on = on_ground && optional(variables, "EXTERNAL POWER ON:1", "bool") != 0.0;
+        let mut auxiliary_capacity = 0.0;
+        if apu_active || external_on {
+            sources[0] = sources[0].max(self.definition.generator_voltage);
+            auxiliary_capacity = self.definition.generator_amperes.max(100.0);
+        }
         let propagate = |voltage: &mut [f64; 8], links: &[(usize, usize)]| {
             for _ in 0..8 {
                 for &(a, b) in links {
@@ -290,7 +323,12 @@ impl Electrical {
             .iter()
             .zip(battery_network)
             .filter_map(|(capacity, connected)| connected.then_some(*capacity))
-            .sum();
+            .sum::<f64>()
+            + if battery_network[0] {
+                auxiliary_capacity
+            } else {
+                0.0
+            };
         let battery_load = if battery && !self.definition.always_available {
             let balance = available_generation - battery_network_load;
             if balance < 0.0 {
@@ -304,10 +342,59 @@ impl Electrical {
         } else {
             0.0
         };
+        let mut light_states = 0.0;
+        for (name, bit) in [
+            ("LIGHT NAV", 1.0),
+            ("LIGHT BEACON", 2.0),
+            ("LIGHT LANDING", 4.0),
+            ("LIGHT TAXI", 8.0),
+            ("LIGHT STROBE", 16.0),
+            ("LIGHT PANEL", 32.0),
+            ("LIGHT RECOGNITION", 64.0),
+            ("LIGHT WING", 128.0),
+            ("LIGHT LOGO", 256.0),
+            ("LIGHT CABIN", 512.0),
+        ] {
+            if switch_on(variables, name) {
+                light_states += bit;
+            }
+        }
+        variables.set_number("LIGHT STATES", "flags", light_states);
         variables.set_number("ELECTRICAL TOTAL LOAD AMPS", "amperes", total_load);
         variables.set_number("ELECTRICAL BATTERY LOAD", "amperes", battery_load);
         Ok(())
     }
+}
+
+/// Spool the APU toward 100 percent when switched on, decay to
+/// zero when off. Real APU starts take roughly half a minute to
+/// generator speed; the starter indication drops out past 50.
+pub fn advance_apu(variables: &mut dyn VariableStore, dt: f64) -> Result<()> {
+    ensure!(dt.is_finite() && dt >= 0.0, "invalid APU timestep");
+    let read = |variables: &mut dyn VariableStore, name: &str, unit: &str| -> f64 {
+        variables
+            .read(&Reference::new('A', name, Some(unit)))
+            .ok()
+            .and_then(|value| value.number().ok())
+            .unwrap_or(0.0)
+    };
+    let on = read(variables, "APU SWITCH", "bool") != 0.0;
+    let rpm = read(variables, "APU PCT RPM", "percent").clamp(0.0, 110.0);
+    let target = if on { 100.0 } else { 0.0 };
+    let tau = if on { 9.0 } else { 7.0 };
+    let next = target + (rpm - target) * (-dt / tau).exp();
+    let next = if (next - target).abs() < 0.05 {
+        target
+    } else {
+        next
+    };
+    variables.set_number("APU PCT RPM", "percent", next);
+    variables.set_number(
+        "APU PCT STARTER",
+        "percent",
+        if on && next < 50.0 { next * 2.0 } else { 0.0 },
+    );
+    Ok(())
 }
 
 /// Integrate battery charge once per simulation step; electrical updates remain
