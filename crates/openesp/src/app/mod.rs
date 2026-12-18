@@ -1838,7 +1838,13 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
                     if height > 0.0 { flight.add_initial_wind(starting_wind); }
                     let limits = SpeedLimits::from_data(&data)?;
                     Ok::<_,anyhow::Error>((flight, limits))
-                }).transpose()?;
+                }).transpose().unwrap_or_else(|error| {
+                    // MSFS packages carry no .air flight model yet.
+                    // The aircraft still renders parked at the spawn
+                    // origin instead of failing the whole load.
+                    eprintln!("flight model unavailable, static placement: {error:#}");
+                    None
+                });
                 if let Some((flight, _)) = &flight {
                     if flight.is_helicopter() {
                         eprintln!("flight: helicopter; arrows control cyclic, Z/X pedals, F1-F4 collective, B brakes");

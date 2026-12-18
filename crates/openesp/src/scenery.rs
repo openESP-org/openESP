@@ -423,10 +423,16 @@ fn load_objects(
                 .any(|section| section.kind == 0x2b && section.class == 5)
             {
                 let parent = path.parent().unwrap_or(Path::new("."));
+                // FSX libraries keep textures in ../texture, MSFS
+                // model libraries in a texture folder beside the BGL.
                 let textures = texture_directory.map(Path::to_path_buf).unwrap_or_else(|| {
-                    parent
-                        .parent()
-                        .and_then(|root| esp_assets::resolve_path(root, "texture").ok())
+                    esp_assets::resolve_path(parent, "texture")
+                        .ok()
+                        .or_else(|| {
+                            parent
+                                .parent()
+                                .and_then(|root| esp_assets::resolve_path(root, "texture").ok())
+                        })
                         .unwrap_or_else(|| parent.to_path_buf())
                 });
                 libraries.push((path.clone(), textures));
@@ -586,7 +592,9 @@ fn load_objects(
                 if !needed.contains(record.guid.as_bytes()) {
                     continue;
                 }
-                match esp_assets::Model::from_bytes(record.data) {
+                // One bad library model skips only itself.
+                let decoded = esp_assets::msfs::model_from_library_record(record.data);
+                match decoded {
                     Ok(model) => {
                         models.insert(*record.guid.as_bytes(), (Arc::new(model), textures.clone()));
                     }

@@ -327,6 +327,122 @@ fn apron(data: &[u8], counts_offset: usize) -> Result<Apron, Error> {
     })
 }
 
+/// MSFS pavement strip. Runways carry both numbers in range;
+/// taxiway strips carry large values there instead and are skipped.
+/// The stored heading points toward the secondary end.
+fn msfs_runway(data: &[u8]) -> Result<Option<Runway>, Error> {
+    range(data, 0, 48)?;
+    let secondary_number = u16_at(data, 8)?;
+    let primary_number = u16_at(data, 10)?;
+    if !(1..=36).contains(&primary_number) || !(1..=36).contains(&secondary_number) {
+        return Ok(None);
+    }
+    let (latitude, longitude, elevation_m) = position(data, 20)?;
+    let heading = f32_at(data, 44)?;
+    Ok(Some(Runway {
+        surface: u16::from(data[7]),
+        primary_number: primary_number as u8,
+        primary_designator: 0,
+        secondary_number: secondary_number as u8,
+        secondary_designator: 0,
+        latitude,
+        longitude,
+        elevation_m,
+        length_m: f32_at(data, 32)?,
+        width_m: f32_at(data, 36)?,
+        heading_deg: (heading + 180.0) % 360.0,
+    }))
+}
+
+fn msfs_parking(data: &[u8]) -> Result<TaxiParking, Error> {
+    range(data, 0, 20)?;
+    let longitude = f64::from(u32_at(data, 8)?) * (360.0 / 805_306_368.0) - 180.0;
+    let latitude = 90.0 - f64::from(u32_at(data, 12)?) * (180.0 / 536_870_912.0);
+    Ok(TaxiParking {
+        latitude,
+        longitude,
+        heading_deg: f32_at(data, 16)?,
+    })
+}
+
+/// Ear-clipping triangulation for a simple polygon in (lat, lon).
+/// Apron outlines are concave, so a fan from one vertex spills
+/// triangles across the airfield.
+fn triangulate(vertices: &[(f64, f64)]) -> Vec<u16> {
+    let point = |index: usize| (vertices[index].1, vertices[index].0);
+    let cross = |a: usize, b: usize, c: usize| {
+        let (ax, ay) = point(a);
+        let (bx, by) = point(b);
+        let (cx, cy) = point(c);
+        (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    };
+    let area: f64 = (0..vertices.len())
+        .map(|i| {
+            let (x1, y1) = point(i);
+            let (x2, y2) = point((i + 1) % vertices.len());
+            x1 * y2 - x2 * y1
+        })
+        .sum();
+    let sign = if area < 0.0 { -1.0 } else { 1.0 };
+    let mut ring: Vec<usize> = (0..vertices.len()).collect();
+    let mut indices = Vec::new();
+    let mut guard = ring.len() * ring.len() + 16;
+    while ring.len() > 3 && guard > 0 {
+        guard -= 1;
+        let mut clipped = false;
+        for i in 0..ring.len() {
+            let prev = ring[(i + ring.len() - 1) % ring.len()];
+            let current = ring[i];
+            let next = ring[(i + 1) % ring.len()];
+            if cross(prev, current, next) * sign <= 0.0 {
+                continue;
+            }
+            let inside = ring.iter().any(|&other| {
+                other != prev
+                    && other != current
+                    && other != next
+                    && cross(prev, current, other) * sign > 0.0
+                    && cross(current, next, other) * sign > 0.0
+                    && cross(next, prev, other) * sign > 0.0
+            });
+            if inside {
+                continue;
+            }
+            indices.extend([prev as u16, current as u16, next as u16]);
+            ring.remove(i);
+            clipped = true;
+            break;
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if ring.len() == 3 {
+        indices.extend(ring.iter().map(|index| *index as u16));
+    }
+    indices
+}
+
+/// MSFS aprons are bare polygon outlines with no index list.
+fn msfs_apron(data: &[u8]) -> Result<Apron, Error> {
+    let count = usize::from(u16_at(data, 8)?);
+    range(data, 24, (count * 8) as u64)?;
+    let mut vertices = Vec::with_capacity(count);
+    for index in 0..count {
+        let offset = 24 + index * 8;
+        let longitude = f64::from(u32_at(data, offset)?) * (360.0 / 805_306_368.0) - 180.0;
+        let latitude = 90.0 - f64::from(u32_at(data, offset + 4)?) * (180.0 / 536_870_912.0);
+        vertices.push((latitude, longitude));
+    }
+    let indices = triangulate(&vertices);
+    Ok(Apron {
+        surface: data[7],
+        draw_surface: true,
+        vertices,
+        indices,
+    })
+}
+
 /// Parse consecutive airport records in one BGL subsection.
 pub fn parse(data: &[u8]) -> Result<Vec<Airport>, Error> {
     let mut airports = Vec::new();
@@ -341,9 +457,13 @@ pub fn parse(data: &[u8]) -> Result<Vec<Airport>, Error> {
             });
         }
         let record = range(data, offset as u64, size as u64)?;
+        // MSFS airports are kind 0x56 with a 68 byte header; ident,
+        // region and position sit at the FSX offsets, child record
+        // kinds differ and are mapped in the match below.
         let subrecords = match kind {
             0x003c => Some(56),
             0x00ab => Some(60),
+            0x0056 => Some(68),
             _ => None,
         };
         if let Some(mut suboffset) = subrecords {
@@ -395,6 +515,16 @@ pub fn parse(data: &[u8]) -> Result<Vec<Airport>, Error> {
                     0x00b0 => airport.aprons.push(apron(child, 28)?),
                     0x0033 => airport.delete = Some(delete_airport(child)?),
                     0x0022 => airport.waypoints.push(super::nav::waypoint(child)?),
+                    // MSFS child records, layouts read from a real
+                    // Community airport and cross-checked against
+                    // its published runway dimensions.
+                    0x00ce => {
+                        if let Some(runway) = msfs_runway(child)? {
+                            airport.runways.push(runway);
+                        }
+                    }
+                    0x00d9 => airport.taxi_parkings.push(msfs_parking(child)?),
+                    0x0031 => airport.aprons.push(msfs_apron(child)?),
                     _ => {}
                 }
                 suboffset += child_size;
@@ -595,5 +725,56 @@ mod tests {
         airport_body.extend(raw);
         let airports = parse(&record(0x3c, &airport_body)).unwrap();
         assert_eq!(airports[0].delete, Some(delete));
+    }
+
+    #[test]
+    fn reads_msfs_airport_runway_parking_and_apron() {
+        // Synthetic MSFS airport: 68 byte header, ident at 40,
+        // then runway strip, parking and apron child records.
+        let encode = |lon: f64, lat: f64| {
+            let mut bytes = Vec::new();
+            bytes.extend((((lon + 180.0) * 805_306_368.0 / 360.0) as u32).to_le_bytes());
+            bytes.extend((((90.0 - lat) * 536_870_912.0 / 180.0) as u32).to_le_bytes());
+            bytes
+        };
+        let mut body = vec![0u8; 62];
+        body[6..14].copy_from_slice(&encode(-80.22, 26.84));
+        body[34..38].copy_from_slice(&0xc19e1u32.to_le_bytes()); // F45
+        let mut runway = vec![0u8; 42];
+        runway[2..4].copy_from_slice(&32u16.to_le_bytes());
+        runway[4..6].copy_from_slice(&14u16.to_le_bytes());
+        runway[14..22].copy_from_slice(&encode(-80.22, 26.84));
+        runway[26..30].copy_from_slice(&1311.0f32.to_le_bytes());
+        runway[30..34].copy_from_slice(&23.0f32.to_le_bytes());
+        runway[38..42].copy_from_slice(&304.8f32.to_le_bytes());
+        body.extend(record(0xce, &runway));
+        let mut strip = runway.clone();
+        strip[2..4].copy_from_slice(&283u16.to_le_bytes());
+        body.extend(record(0xce, &strip));
+        let mut parking = vec![0u8; 14];
+        parking[2..10].copy_from_slice(&encode(-80.219, 26.845));
+        parking[10..14].copy_from_slice(&318.4f32.to_le_bytes());
+        body.extend(record(0xd9, &parking));
+        let mut apron = vec![0u8; 18];
+        apron[2..4].copy_from_slice(&4u16.to_le_bytes());
+        for (lon, lat) in [
+            (-80.220, 26.840),
+            (-80.219, 26.840),
+            (-80.219, 26.841),
+            (-80.220, 26.841),
+        ] {
+            apron.extend(encode(lon, lat));
+        }
+        body.extend(record(0x31, &apron));
+        let airports = parse(&record(0x56, &body)).unwrap();
+        assert_eq!(airports.len(), 1);
+        assert_eq!(airports[0].ident, "F45");
+        assert_eq!(airports[0].runways.len(), 1);
+        assert_eq!(airports[0].runways[0].primary_number, 14);
+        assert_eq!(airports[0].runways[0].length_m, 1311.0);
+        assert!((airports[0].runways[0].heading_deg - 124.8).abs() < 0.01);
+        assert_eq!(airports[0].taxi_parkings.len(), 1);
+        assert_eq!(airports[0].aprons.len(), 1);
+        assert_eq!(airports[0].aprons[0].indices.len(), 6);
     }
 }

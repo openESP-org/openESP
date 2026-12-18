@@ -13,7 +13,9 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"ESPIDX01";
-const VERSION: u32 = 1;
+// Version 2: the airport parser learned MSFS records, so summaries
+// cached by older builds can wrongly report no airport.
+const VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Stamp {

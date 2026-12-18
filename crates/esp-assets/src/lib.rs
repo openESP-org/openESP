@@ -689,6 +689,9 @@ impl Aircraft {
         fsx_root: Option<&Path>,
         execute_dll_gauges: bool,
     ) -> Result<Self> {
+        if msfs::is_msfs_aircraft(root) {
+            return msfs::load_aircraft(root, variant);
+        }
         let aircraft = config(&aircraft_config_path(root)?)?;
         let variants = cfg::aircraft::configurations(&aircraft)?;
         let variant = variants
