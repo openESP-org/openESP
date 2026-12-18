@@ -38,12 +38,24 @@ pub struct Material {
     pub alpha_cutoff: f32,
     pub double_sided: bool,
     pub extensions: Vec<String>,
+    pub draw_order: i32,
+    pub detail_texture: Option<String>,
+    pub detail_scale: f32,
+    pub cast_shadow: bool,
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
+    /// ASOBO_material_blend_gbuffer factors; None when absent.
+    pub blend_factors: Option<[f32; 5]>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Primitive {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    pub tangents: Vec<[f32; 4]>,
+    pub colors: Vec<[f32; 4]>,
+    pub joints: Vec<[u16; 4]>,
+    pub weights: Vec<[f32; 4]>,
     pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
     pub material: Option<usize>,
@@ -60,6 +72,7 @@ pub struct Node {
     pub name: String,
     pub children: Vec<usize>,
     pub mesh: Option<usize>,
+    pub skin: Option<usize>,
     pub translation: [f32; 3],
     pub rotation: [f32; 4],
     pub scale: [f32; 3],
@@ -72,6 +85,7 @@ impl Default for Node {
             name: String::new(),
             children: Vec::new(),
             mesh: None,
+            skin: None,
             translation: [0.0; 3],
             rotation: [0.0, 0.0, 0.0, 1.0],
             scale: [1.0; 3],
@@ -179,9 +193,16 @@ pub struct Animation {
     pub channels: Vec<Channel>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Skin {
+    pub joints: Vec<usize>,
+    pub inverse_bind_matrices: Vec<[f32; 16]>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Model {
     pub materials: Vec<Material>,
+    pub skins: Vec<Skin>,
     pub meshes: Vec<Mesh>,
     pub nodes: Vec<Node>,
     pub roots: Vec<usize>,
@@ -235,6 +256,27 @@ fn fixed<const N: usize>(value: Option<&Value>, fallback: [f32; N]) -> [f32; N] 
     out
 }
 
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exponent = ((bits >> 10) & 0x1f) as i32;
+    let fraction = (bits & 0x3ff) as u32;
+    let value = match exponent {
+        0 => (fraction as f32) * (1.0 / 16777216.0),
+        31 => {
+            if fraction == 0 {
+                f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => {
+            let mantissa = 1.0 + fraction as f32 / 1024.0;
+            mantissa * 2.0f32.powi(exponent - 15)
+        }
+    };
+    if sign == 1 { -value } else { value }
+}
+
 struct Accessors<'a> {
     root: &'a Value,
     buffers: Vec<Vec<u8>>,
@@ -246,10 +288,10 @@ impl Accessors<'_> {
     }
 
     /// MSFS optimized models (ASOBO_asset_optimized) store normals
-    /// as i8, UVs as i16 and colours as u16 without the glTF
-    /// normalized flag. The scale is the integer range, so an
-    /// unnormalized integer attribute with one of those names is
-    /// divided back to float range. Positions stay float.
+    /// and tangents as i8, UVs and colours as float16 bit patterns
+    /// in 16-bit integers, and colours sometimes as unsigned bytes
+    /// in signed accessors, all without the glTF normalized flag.
+    /// Positions stay float.
     fn read_attribute(&self, index: usize, attribute: &str) -> Result<Vec<Vec<f32>>, Error> {
         let accessor = array(self.root, "accessors")
             .get(index)
@@ -300,11 +342,20 @@ impl Accessors<'_> {
                 .get("byteOffset")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize;
-        let optimized = matches!(
-            attribute,
-            "NORMAL" | "TANGENT" | "TEXCOORD_0" | "TEXCOORD_1" | "COLOR_0"
-        ) && component != 5126;
-        let normalized = optimized
+        let optimized_model = array(self.root, "extensionsUsed")
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|name| name == "ASOBO_asset_optimized");
+        let half_float = optimized_model
+            && matches!(attribute, "TEXCOORD_0" | "TEXCOORD_1" | "COLOR_0")
+            && matches!(component, 5122 | 5123);
+        let optimized = optimized_model
+            && matches!(
+                attribute,
+                "NORMAL" | "TANGENT" | "TEXCOORD_0" | "TEXCOORD_1" | "COLOR_0"
+            )
+            && component != 5126;
+        let normalized = (optimized && !half_float)
             || accessor
                 .get("normalized")
                 .and_then(Value::as_bool)
@@ -319,11 +370,18 @@ impl Accessors<'_> {
                     .get(at..at + component_size)
                     .ok_or_else(|| invalid("accessor reads past buffer"))?;
                 let value = match component {
+                    5120 if optimized && attribute == "COLOR_0" => bytes[0] as f32 / 255.0,
                     5120 => (bytes[0] as i8) as f32 / if normalized { 127.0 } else { 1.0 },
                     5121 => bytes[0] as f32 / if normalized { 255.0 } else { 1.0 },
+                    5122 if half_float => {
+                        half_to_f32(u16::from_le_bytes(bytes.try_into().unwrap()))
+                    }
                     5122 => {
                         i16::from_le_bytes(bytes.try_into().unwrap()) as f32
                             / if normalized { 32767.0 } else { 1.0 }
+                    }
+                    5123 if half_float => {
+                        half_to_f32(u16::from_le_bytes(bytes.try_into().unwrap()))
                     }
                     5123 => {
                         u16::from_le_bytes(bytes.try_into().unwrap()) as f32
@@ -332,7 +390,11 @@ impl Accessors<'_> {
                     5125 => u32::from_le_bytes(bytes.try_into().unwrap()) as f32,
                     _ => f32::from_le_bytes(bytes.try_into().unwrap()),
                 };
-                row.push(value.clamp(if normalized { -1.0 } else { f32::MIN }, f32::MAX));
+                row.push(if normalized {
+                    value.clamp(-1.0, 1.0)
+                } else {
+                    value
+                });
             }
             out.push(row);
         }
@@ -526,6 +588,58 @@ pub fn parse(
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             extensions,
+            draw_order: material
+                .get("extensions")
+                .and_then(|ext| ext.get("ASOBO_material_draw_order"))
+                .and_then(|ext| ext.get("drawOrderOffset"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as i32,
+            detail_texture: texture_uri(
+                &root,
+                material
+                    .get("extensions")
+                    .and_then(|ext| ext.get("ASOBO_material_detail_map"))
+                    .and_then(|ext| {
+                        ext.get("detailColorTexture")
+                            .or_else(|| ext.get("detailNormalTexture"))
+                    }),
+            ),
+            detail_scale: material
+                .get("extensions")
+                .and_then(|ext| ext.get("ASOBO_material_detail_map"))
+                .and_then(|ext| ext.get("UVScale"))
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0) as f32,
+            cast_shadow: !material
+                .get("extensions")
+                .and_then(|ext| ext.get("ASOBO_material_shadow_options"))
+                .and_then(|ext| ext.get("noCastShadow"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            normal_scale: material
+                .get("normalTexture")
+                .and_then(|tex| tex.get("scale"))
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0) as f32,
+            occlusion_strength: material
+                .get("occlusionTexture")
+                .and_then(|tex| tex.get("strength"))
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0) as f32,
+            blend_factors: material
+                .get("extensions")
+                .and_then(|ext| ext.get("ASOBO_material_blend_gbuffer"))
+                .map(|ext| {
+                    let factor =
+                        |name: &str| ext.get(name).and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                    [
+                        factor("baseColorBlendFactor"),
+                        factor("emissiveBlendFactor"),
+                        factor("metallicBlendFactor"),
+                        factor("normalBlendFactor"),
+                        factor("occlusionBlendFactor"),
+                    ]
+                }),
         });
     }
     for mesh in array(&root, "meshes") {
@@ -563,6 +677,48 @@ pub fn parse(
                     v
                 })
                 .collect();
+            let tangents = read_attr("TANGENT")?
+                .into_iter()
+                .map(|row| {
+                    let mut v = [0.0, 0.0, 0.0, 1.0];
+                    for (slot, value) in v.iter_mut().zip(row) {
+                        *slot = value;
+                    }
+                    v
+                })
+                .collect();
+            let colors = read_attr("COLOR_0")?
+                .into_iter()
+                .map(|row| {
+                    let mut v = [1.0; 4];
+                    for (slot, value) in v.iter_mut().zip(row) {
+                        *slot = value;
+                    }
+                    v
+                })
+                .collect();
+            let joints = read_attr("JOINTS_0")?
+                .into_iter()
+                .map(|row| {
+                    let mut v = [0u16; 4];
+                    for (slot, value) in v.iter_mut().zip(row) {
+                        *slot = value.max(0.0) as u16;
+                    }
+                    v
+                })
+                .collect();
+            let weights = read_attr("WEIGHTS_0")?
+                .into_iter()
+                .map(|row| {
+                    // Optimized MSFS weights are one scalar: the
+                    // vertex belongs to its first joint.
+                    let mut v = [0.0; 4];
+                    for (slot, value) in v.iter_mut().zip(row) {
+                        *slot = value;
+                    }
+                    v
+                })
+                .collect();
             let uvs = read_attr("TEXCOORD_0")?
                 .into_iter()
                 .map(|row| {
@@ -584,6 +740,10 @@ pub fn parse(
             out.primitives.push(Primitive {
                 positions,
                 normals,
+                tangents,
+                colors,
+                joints,
+                weights,
                 uvs,
                 indices,
                 material: primitive
@@ -607,12 +767,37 @@ pub fn parse(
                 .map(|v| v as usize)
                 .collect(),
             mesh: node.get("mesh").and_then(Value::as_u64).map(|v| v as usize),
+            skin: node.get("skin").and_then(Value::as_u64).map(|v| v as usize),
             translation: fixed(node.get("translation"), [0.0; 3]),
             rotation: fixed(node.get("rotation"), [0.0, 0.0, 0.0, 1.0]),
             scale: fixed(node.get("scale"), [1.0; 3]),
             matrix: node
                 .get("matrix")
                 .map(|value| fixed(Some(value), [0.0; 16])),
+        });
+    }
+    for skin in array(&root, "skins") {
+        let inverse_bind_matrices = match skin.get("inverseBindMatrices").and_then(Value::as_u64) {
+            Some(index) => accessors
+                .read(index as usize)?
+                .into_iter()
+                .map(|row| {
+                    let mut matrix = [0.0; 16];
+                    for (slot, value) in matrix.iter_mut().zip(row) {
+                        *slot = value;
+                    }
+                    matrix
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        model.skins.push(Skin {
+            joints: array(skin, "joints")
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|v| v as usize)
+                .collect(),
+            inverse_bind_matrices,
         });
     }
     let scene = root.get("scene").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -840,14 +1025,14 @@ mod tests {
 
     #[test]
     fn scales_optimized_integer_attributes() {
-        // MSFS optimized layout: i8 normals, i16 UVs, no
-        // normalized flag. Values must come back in float range.
+        // MSFS optimized layout: i8 normals, float16 UVs in i16
+        // accessors, no normalized flag.
         let mut bin = Vec::new();
         for value in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
             bin.extend(value.to_le_bytes());
         }
         bin.extend([0i8, 0, 127, 127].map(|v| v as u8).repeat(3));
-        for value in [0i16, 0, 32767, 0, 0, 16384] {
+        for value in [0i16, 0, 0x3c00, 0, 0, 0x3800] {
             bin.extend(value.to_le_bytes());
         }
         for value in [0u16, 1, 2] {

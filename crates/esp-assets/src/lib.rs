@@ -8,6 +8,7 @@ use std::{
 };
 
 pub mod animation;
+pub mod behavior;
 pub mod dll_gauge;
 pub mod effects;
 pub mod flight;
@@ -51,6 +52,14 @@ pub struct Aircraft {
     pub panel_images: HashMap<String, gauge::PanelImage>,
     pub eyepoint: Option<Vec3>,
     pub texture_directories: Vec<PathBuf>,
+    /// Height of the model origin above the ground in the parked
+    /// pose, from contact points and static CG. None keeps the
+    /// lowest-geometry placement.
+    pub ground_offset_m: Option<f32>,
+    pub static_pitch_deg: Option<f32>,
+    /// Initial variables from the package apron state, applied
+    /// before the first behavior update.
+    pub initial_variables: Vec<(char, String, Option<String>, esp_script::Value)>,
 }
 
 pub struct Model {
@@ -62,6 +71,11 @@ pub struct Model {
     pub visibility: Vec<animation::Visibility>,
     pub mouse_rectangles: Vec<ModelMouseRectangle>,
     pub effects: Vec<ModelEffect>,
+    pub updates: Vec<animation::Update>,
+    pub input_events: Vec<animation::InputEvent>,
+    /// Behavior constructs that degraded at load, for esp-check
+    /// and one-time logging.
+    pub behavior_diagnostics: Vec<String>,
 }
 
 /// What a model file uses that decides which simulator versions it
@@ -90,13 +104,22 @@ pub struct ModelEffect {
 pub struct ModelMouseRectangle {
     pub flags: u32,
     pub key_event: Option<u32>,
+    /// Node the rectangle is bound to, for behavior mouse areas.
+    pub node: Option<usize>,
+    /// RPN callbacks by mouse event name (LEFT_SINGLE,
+    /// CLOCKWISE, CALLBACK, ...).
+    pub callbacks: Vec<(String, String)>,
 }
 
 pub struct Node {
+    pub name: String,
     pub parent: Option<usize>,
     pub transform: Mat4,
     pub animation: Option<usize>,
     pub visibility: Option<usize>,
+    /// Extra visibility conditions, all of which must hold.
+    /// Behavior XML can bind several conditions to one node.
+    pub visibility_all: Vec<usize>,
 }
 
 pub struct Material {
@@ -110,6 +133,13 @@ pub struct Material {
     pub reflection_texture: Option<String>,
     pub fresnel_texture: Option<String>,
     pub pbr: Option<mdl::material::PbrMaterial>,
+    /// MSFS drawOrderOffset for blended overlays; 0 elsewhere.
+    pub draw_order: i32,
+    pub cast_shadow: bool,
+    pub normal_scale: f32,
+    pub emissive_factor: [f32; 3],
+    pub occlusion_strength: f32,
+    pub blend_factors: Option<[f32; 5]>,
 }
 
 pub struct Lod {
@@ -120,8 +150,13 @@ pub struct Lod {
 pub struct Mesh {
     pub vertices: Vec<mdl::geometry::Vertex>,
     pub tangents: Option<Vec<mdl::geometry::Tangent>>,
+    pub colors: Option<Vec<[f32; 4]>>,
     pub indices: Vec<u32>,
     pub node: usize,
+    /// Node whose animated transform positions this mesh, when it
+    /// differs from the visibility node. Skinned MSFS meshes split
+    /// by joint and follow the joint; visibility stays on `node`.
+    pub transform_node: Option<usize>,
     pub material: usize,
     pub mouse_rectangle: i32,
     pub skin_weights: Option<Vec<mdl::geometry::SkinWeight>>,
@@ -726,9 +761,20 @@ impl Aircraft {
             }
         }
         let texture_directories = texture_directories(root, variant.texture)?;
-        let datum = cfg::aircraft::ReferencePoints::from_config(&aircraft)?
-            .datum_feet
-            .unwrap_or([0.0; 3]);
+        let reference = cfg::aircraft::ReferencePoints::from_config(&aircraft)?;
+        let datum = reference.datum_feet.unwrap_or([0.0; 3]);
+        let empty_cg = reference.empty_cg_feet.unwrap_or([0.0; 3]);
+        let contacts = cfg::contact::ContactPoints::from_config(&aircraft).ok();
+        let ground_offset_m = contacts
+            .as_ref()
+            .and_then(|contacts| contacts.static_cg_height_feet)
+            .map(|height| height - (datum[2] + empty_cg[2]))
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .map(|value| (value * 0.3048) as f32);
+        let static_pitch_deg = contacts
+            .as_ref()
+            .and_then(|contacts| contacts.static_pitch_degrees)
+            .map(|value| value as f32);
         let eyepoint = cfg::camera::Views::from_config(&aircraft)?
             .eyepoint_feet
             .map(|[longitudinal, lateral, vertical]| {
@@ -748,6 +794,9 @@ impl Aircraft {
             panel_images,
             eyepoint,
             texture_directories,
+            ground_offset_m,
+            static_pitch_deg,
+            initial_variables: Vec::new(),
         })
     }
 
@@ -758,6 +807,15 @@ impl Aircraft {
     /// folder is not fatal: the model still renders, untextured
     /// where its materials name textures.
     pub fn load_exterior(root: &Path, variant: u32, fsx_root: Option<&Path>) -> Result<Exterior> {
+        if msfs::is_msfs_aircraft(root) {
+            let aircraft = msfs::load_aircraft(root, variant)?;
+            return Ok(Exterior {
+                title: aircraft.title,
+                model: aircraft.exterior,
+                texture_directories: aircraft.texture_directories,
+                ground_offset_m: aircraft.ground_offset_m.unwrap_or(0.0),
+            });
+        }
         let aircraft = config(&aircraft_config_path(root)?)?;
         let variants = cfg::aircraft::configurations(&aircraft)?;
         let variant = variants
@@ -859,6 +917,8 @@ impl Model {
             .map(|rectangle| ModelMouseRectangle {
                 flags: rectangle.header.flags,
                 key_event: rectangle.key_event(),
+                node: None,
+                callbacks: Vec::new(),
             })
             .collect::<Vec<_>>();
         let effects = data
@@ -922,10 +982,12 @@ impl Model {
                     bail!("invalid node transform {i}");
                 }
                 Ok(Node {
+                    name: String::new(),
                     parent,
                     transform,
                     animation: animation_links[i],
                     visibility: visibility_links[i],
+                    visibility_all: vec![],
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -966,6 +1028,12 @@ impl Model {
                         .map(|name| std::str::from_utf8(name).map(str::to_owned))
                         .transpose()?,
                     pbr: None,
+                    draw_order: 0,
+                    cast_shadow: true,
+                    normal_scale: 1.0,
+                    emissive_factor: [0.0; 3],
+                    occlusion_strength: 1.0,
+                    blend_factors: None,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1006,8 +1074,10 @@ impl Model {
                 meshes.push(Mesh {
                     vertices: geometry.vertices.to_vec(),
                     tangents: geometry.tangents.map(<[_]>::to_vec),
+                    colors: None,
                     indices: geometry.indices.to_vec(),
                     node: part.scene_node as usize,
+                    transform_node: None,
                     material: part.material as usize,
                     mouse_rectangle: part.mouse_rectangle,
                     skin_weights: geometry.skin_weights.map(<[_]>::to_vec),
@@ -1036,6 +1106,9 @@ impl Model {
             visibility,
             mouse_rectangles,
             effects,
+            updates: Vec::new(),
+            input_events: Vec::new(),
+            behavior_diagnostics: Vec::new(),
         })
     }
 
@@ -1266,16 +1339,20 @@ mod tests {
             compat: ModelCompat::default(),
             nodes: vec![
                 Node {
+                    name: String::new(),
                     parent: Some(1),
                     transform: Mat4::from_translation(Vec3::X),
                     animation: None,
                     visibility: None,
+                    visibility_all: vec![],
                 },
                 Node {
+                    name: String::new(),
                     parent: None,
                     transform: Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2),
                     animation: None,
                     visibility: None,
+                    visibility_all: vec![],
                 },
             ],
             materials: vec![],
@@ -1284,6 +1361,9 @@ mod tests {
             visibility: vec![],
             mouse_rectangles: vec![],
             effects: vec![],
+            updates: vec![],
+            input_events: vec![],
+            behavior_diagnostics: vec![],
         };
         assert!(
             model.transforms().unwrap()[0]

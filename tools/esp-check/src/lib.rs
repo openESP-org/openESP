@@ -11,7 +11,7 @@ use report::Report;
 use std::{io::Write, path::PathBuf};
 
 const USAGE: &str = "\
-usage: esp-check [--fsx-root <path>] [--msfs] <path>...
+usage: esp-check [--fsx-root <path>] [--msfs] [--variant <n>] <path>...
 
 Check aircraft folders, scenery folders, Prepar3D add-on.xml packages,
 and BGL files. A folder
@@ -23,6 +23,7 @@ options:
   --fsx-root <path>  simulator root for shared gauges, sounds and aliases
   --msfs             check MSFS Community packages (package, Community
                      folder, installed packages root, or UserCfg.opt)
+  --variant <n>      check only aircraft variant n
   -h, --help         show this help
 
 exit codes: 0 clean, 1 failures reported, 2 usage error.
@@ -35,12 +36,14 @@ struct Options {
     paths: Vec<PathBuf>,
     fsx_root: Option<PathBuf>,
     msfs: bool,
+    variant: Option<u32>,
 }
 
 fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
     let mut paths = Vec::new();
     let mut fsx_root = None;
     let mut msfs = false;
+    let mut variant = None;
     let mut only_paths = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -52,6 +55,21 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
             return Ok(None);
         } else if arg == "--msfs" {
             msfs = true;
+        } else if arg == "--variant" {
+            let value = iter
+                .next()
+                .ok_or_else(|| "--variant needs a number".to_owned())?;
+            variant = Some(
+                value
+                    .parse()
+                    .map_err(|_| format!("--variant {value} is not a number"))?,
+            );
+        } else if let Some(value) = arg.strip_prefix("--variant=") {
+            variant = Some(
+                value
+                    .parse()
+                    .map_err(|_| format!("--variant {value} is not a number"))?,
+            );
         } else if arg == "--fsx-root" {
             let value = iter
                 .next()
@@ -84,6 +102,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
         paths,
         fsx_root,
         msfs,
+        variant,
     }))
 }
 
@@ -104,7 +123,12 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         if options.msfs {
             msfs::check(&mut report, path);
         } else {
-            check_path(&mut report, path, options.fsx_root.as_deref());
+            check_path(
+                &mut report,
+                path,
+                options.fsx_root.as_deref(),
+                options.variant,
+            );
         }
         report.print_matrix();
     }
@@ -126,10 +150,15 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     }
 }
 
-fn check_path(report: &mut Report, path: &std::path::Path, fsx_root: Option<&std::path::Path>) {
+fn check_path(
+    report: &mut Report,
+    path: &std::path::Path,
+    fsx_root: Option<&std::path::Path>,
+    variant: Option<u32>,
+) {
     if path.is_dir() {
         if esp_assets::aircraft_config_path(path).is_ok() {
-            aircraft::check(report, path, fsx_root);
+            aircraft::check(report, path, fsx_root, variant);
         } else if esp_assets::resolve_path(path, "add-on.xml").is_ok_and(|xml| xml.is_file()) {
             scenery::check_addon(report, path, fsx_root);
         } else {

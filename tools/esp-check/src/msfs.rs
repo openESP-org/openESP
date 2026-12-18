@@ -160,7 +160,7 @@ pub fn check(report: &mut Report, path: &Path) {
         }
         report.line(
             "    ",
-            "matrix: package/VFS ok, glTF ok, KTX2 part, BGL part, cfg ok, behavior part, WASM no, JS no, Wwise no",
+            "matrix: package/VFS ok, glTF ok, KTX2 part, BGL part, cfg ok, behavior ok, WASM no, JS no, Wwise no",
         );
     }
     if !vfs.overrides.is_empty() {

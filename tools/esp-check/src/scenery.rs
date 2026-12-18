@@ -278,7 +278,7 @@ fn check_simobjects(report: &mut Report, root: &Path, fsx_root: Option<&Path>) {
         report.warning("    ", "no aircraft folders found in SimObjects component");
     }
     for folder in aircraft {
-        crate::aircraft::check(report, &folder, fsx_root);
+        crate::aircraft::check(report, &folder, fsx_root, None);
     }
 }
 

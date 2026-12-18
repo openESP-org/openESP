@@ -127,6 +127,8 @@ enum Instruction {
     Load(usize),
     Select,
     Case,
+    Parameter(usize),
+    Clamp,
     JumpFalse(usize),
     Jump(usize),
 }
@@ -139,6 +141,7 @@ pub struct Program {
 struct Evaluation {
     stack: Vec<Value>,
     registers: [Value; 50],
+    parameters: Vec<Value>,
     backup: Option<Value>,
     steps: usize,
 }
@@ -154,6 +157,7 @@ impl Default for Evaluation {
         Self {
             stack: Vec::new(),
             registers: std::array::from_fn(|_| Value::Number(0.0)),
+            parameters: Vec::new(),
             backup: None,
             steps: 0,
         }
@@ -279,10 +283,15 @@ impl Program {
                     instructions.push(Instruction::Push(Value::Text((*text).into())))
                 }
                 Token::Variable(variable) => {
-                    instructions.push(if let Some(variable) = variable.trim().strip_prefix('>') {
-                        Instruction::Write(Reference::parse(variable)?)
+                    let reference = Reference::parse(
+                        variable.trim().strip_prefix('>').unwrap_or(variable.trim()),
+                    )?;
+                    instructions.push(if reference.category == 'F' && reference.name == "CLAMP" {
+                        Instruction::Clamp
+                    } else if variable.trim().starts_with('>') {
+                        Instruction::Write(reference)
                     } else {
-                        Instruction::Read(Reference::parse(variable)?)
+                        Instruction::Read(reference)
                     });
                 }
                 Token::Word(word) => {
@@ -352,7 +361,19 @@ impl Program {
     }
 
     pub fn evaluate(&self, host: &mut impl Host) -> Result<Option<Value>, Error> {
-        let mut context = Evaluation::default();
+        self.evaluate_with_parameters(host, &[])
+    }
+
+    /// Evaluate with MSFS input-event parameters, read as p0, p1, ...
+    pub fn evaluate_with_parameters(
+        &self,
+        host: &mut impl Host,
+        parameters: &[Value],
+    ) -> Result<Option<Value>, Error> {
+        let mut context = Evaluation {
+            parameters: parameters.to_vec(),
+            ..Evaluation::default()
+        };
         self.execute(host, &mut context)?;
         Ok(context.stack.pop())
     }
@@ -535,6 +556,19 @@ impl Program {
                     }
                 }
                 Instruction::Load(index) => stack.push(registers[*index].clone()),
+                Instruction::Parameter(index) => stack.push(
+                    context
+                        .parameters
+                        .get(*index)
+                        .cloned()
+                        .unwrap_or(Value::Number(0.0)),
+                ),
+                Instruction::Clamp => {
+                    let high = pop(stack)?.number()?;
+                    let low = pop(stack)?.number()?;
+                    let value = pop(stack)?.number()?;
+                    stack.push(Value::Number(value.clamp(low.min(high), low.max(high))));
+                }
                 Instruction::Select => {
                     let condition = pop(stack)?.number()?;
                     let b = pop(stack)?;
@@ -657,6 +691,13 @@ fn operation(word: &str) -> Result<Instruction, Error> {
         "?" => Instruction::Select,
         "case" => Instruction::Case,
         _ => {
+            if let Some(index) = word
+                .strip_prefix('p')
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&i| i < 16)
+            {
+                return Ok(Instruction::Parameter(index));
+            }
             for (prefix, remove, load) in
                 [("sp", true, false), ("s", false, false), ("l", false, true)]
             {
@@ -745,6 +786,15 @@ mod tests {
             .unwrap()
             .number()
             .unwrap()
+    }
+    #[test]
+    fn evaluates_input_parameters_and_clamp() {
+        let program = Program::compile("p0 0 2 (F:Clamp)").unwrap();
+        let value = program
+            .evaluate_with_parameters(&mut Variables::default(), &[Value::Number(5.0)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(value, Value::Number(2.0));
     }
     #[test]
     fn evaluates_nested_conditions_and_adjacent_braces() {

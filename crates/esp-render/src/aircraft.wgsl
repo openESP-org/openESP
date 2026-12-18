@@ -56,6 +56,7 @@ struct Output {
     @location(1) uv: vec2<f32>,
     @location(2) camera_relative_position: vec3<f32>,
     @location(3) tangent: vec4<f32>,
+    @location(4) color: vec4<f32>,
 }
 // Night hemisphere ambient: faint blue sky from above, warm city
 // bounce from below. Enough to read a fuselage silhouette against
@@ -297,7 +298,7 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
     return result;
 }
 
-@vertex fn vs_main(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) tangent: vec4<f32>) -> Output {
+@vertex fn vs_main(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) tangent: vec4<f32>, @location(4) color: vec4<f32>) -> Output {
     var output: Output;
     output.position = camera.view_projection * draw.model * vec4(position, 1.0);
     output.camera_relative_position = (draw.model * vec4(position, 1.0)).xyz;
@@ -306,10 +307,16 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
     let orientation = select(-1.0, 1.0, determinant(model3) >= 0.0);
     output.tangent = vec4(model3 * tangent.xyz, tangent.w * orientation);
     output.uv = vec2(uv.x, select(uv.y, 1.0-uv.y, draw.settings.x > 0.0));
+    output.color = color;
     return output;
 }
 @fragment fn fs_main(input: Output, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     var colour = textureSample(diffuse_texture, texture_sampler, input.uv) * draw.diffuse;
+    if draw.settings.y < 0.5 {
+        // Authored vertex colour multiplies model surfaces. Ground
+        // and effect modes repurpose tangent instead and stay white.
+        colour *= input.color;
+    }
     var metal_sample = vec4(1.0);
     if draw.pbr.w > 0.5 {
         // pbr.w 1/2 is the P3D metallic map, 3/4 the MSFS COMP
@@ -411,6 +418,9 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         emission_enabled = encoded < 8u || camera.lighting.x > 0.5;
         let emissive_uv = vec2(input.uv.x, select(input.uv.y, 1.0 - input.uv.y, encoded % 2u == 1u));
         emission = textureSample(emissive_texture, texture_sampler, emissive_uv).rgb;
+        if draw.pbr.z > 0.5 {
+            emission *= draw.specular.rgb;
+        }
     }
     let air_mass = 1.0 / max(camera.sun.y + 0.08, 0.08);
     let sun_transmittance = exp(-vec3(0.0512, 0.1128, 0.2696) * air_mass);
@@ -532,7 +542,11 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
             coat *= 0.25;
         }
     }
-    let ambient_scale = select(1.0, draw.surface.z, draw.surface.z > 0.001);
+    if draw.pbr.z > 0.5 {
+        ao = mix(1.0, ao, clamp(draw.surface.z, 0.0, 1.0));
+    }
+    let ambient_scale = select(1.0, draw.surface.z,
+        draw.surface.z > 0.001 && draw.pbr.z < 0.5);
     // Contact and cavity darkening on ambient only: downward and
     // grazing surfaces gather less sky, which seats objects on
     // the ground instead of floating them.

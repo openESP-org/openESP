@@ -113,6 +113,7 @@ impl Mesh {
             normal: normal.to_array(),
             uv: [0.0, 0.0],
             tangent: [colour[0], colour[1], colour[2], 1.0],
+            color: [1.0; 4],
         });
         index
     }
@@ -403,7 +404,10 @@ pub(super) fn build(
                 transform,
                 uniform: uniform(mode, 1.0),
                 blended,
+                draw_order: 0,
+                cast_shadow: true,
                 node: None,
+                transform_node: None,
                 pipeline,
                 metallic_map: None,
                 normal_map: None,

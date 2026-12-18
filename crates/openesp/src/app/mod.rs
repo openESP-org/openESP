@@ -467,6 +467,14 @@ impl App {
     }
 
     fn model_mouse(&mut self, index: usize, event: MouseEvent) -> Result<()> {
+        if let Some(state) = &mut self.interior_state
+            && state.dispatch_mouse(index, event, &mut self.variables)
+        {
+            for error in self.variables.dispatch_events() {
+                eprintln!("cockpit event: {error}");
+            }
+            return Ok(());
+        }
         let model = self
             .aircraft
             .as_ref()
@@ -763,6 +771,10 @@ impl App {
                         &aircraft.electrical,
                         self.arguments.engines_running,
                     )?;
+                    for (category, name, unit, value) in &aircraft.initial_variables {
+                        self.variables
+                            .set(*category, name, unit.as_deref(), value.clone());
+                    }
                     self.apply_variable_overrides();
                     for panel in aircraft.panel_images.values_mut() {
                         panel.update_scripts(0.0, &mut self.variables)?;
@@ -1046,6 +1058,13 @@ impl App {
             for error in self.variables.dispatch_events() {
                 eprintln!("gauge event: {error}");
             }
+            // CAMERA STATE 2 is cockpit; behavior visibility for
+            // pilot avatars and ground equipment reads it.
+            self.variables.set_number(
+                "CAMERA STATE",
+                "enum",
+                if self.arguments.cockpit { 2.0 } else { 4.0 },
+            );
             if let Some(state) = &mut self.exterior_state {
                 state.update(&aircraft.exterior, &mut self.variables, dt)?;
             }
@@ -2539,6 +2558,9 @@ mod tests {
             visibility: vec![],
             mouse_rectangles: vec![],
             effects: vec![],
+            updates: vec![],
+            input_events: vec![],
+            behavior_diagnostics: vec![],
         };
         let (_, loaded) = mpsc::channel();
         let mut app = App {
@@ -2562,6 +2584,9 @@ mod tests {
                 panel_images: [("$TEST".into(), image)].into(),
                 eyepoint: None,
                 texture_directories: vec![],
+                ground_offset_m: None,
+                static_pitch_deg: None,
+                initial_variables: vec![],
             }),
             flight: None,
             audio: None,
@@ -2634,6 +2659,8 @@ mod tests {
             .push(esp_assets::ModelMouseRectangle {
                 flags: 1 << 17,
                 key_event: Some(0x102f0),
+                node: None,
+                callbacks: vec![],
             });
         app.aircraft.as_mut().unwrap().interior = Some(model);
         app.pressed_model = Some(0);

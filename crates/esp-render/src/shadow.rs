@@ -326,7 +326,7 @@ impl Shadow {
         pass.set_bind_group(0, &self.caster_bind, &[]);
         pass.set_pipeline(&self.draw_pipeline);
         for draw in casters {
-            if !draw.visible || draw.blended || draw.count == 0 {
+            if !draw.visible || draw.blended || !draw.cast_shadow || draw.count == 0 {
                 continue;
             }
             // Ground surfaces receive, they do not cast. Settings

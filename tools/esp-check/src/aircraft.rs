@@ -7,7 +7,7 @@ use esp_assets::{
 use esp_formats::cfg::{self, panel::WindowKind};
 use std::{collections::BTreeMap, path::Path};
 
-pub fn check(report: &mut Report, root: &Path, fsx_root: Option<&Path>) {
+pub fn check(report: &mut Report, root: &Path, fsx_root: Option<&Path>, only_variant: Option<u32>) {
     report.line("", &format!("aircraft: {}", root.display()));
     let config_path = match esp_assets::aircraft_config_path(root) {
         Ok(path) => path,
@@ -41,6 +41,9 @@ pub fn check(report: &mut Report, root: &Path, fsx_root: Option<&Path>) {
     check_helicopter(report, &config_path);
     let mut cache = PathCache::default();
     for variant in &variants {
+        if only_variant.is_some_and(|only| only != variant.index) {
+            continue;
+        }
         check_variant(report, root, fsx_root, variant, &mut cache);
     }
 }
@@ -148,6 +151,24 @@ fn check_variant(
         }
     };
     report.line("    ", &format!("loaded: {}", aircraft.title));
+    report.line(
+        "    ",
+        &format!(
+            "pose: eyepoint ({:.3}, {:.3}, {:.3}) m, ground offset {}, static pitch {}, initial variables {}",
+            aircraft.eyepoint.map_or(0.0, |eye| eye.x),
+            aircraft.eyepoint.map_or(0.0, |eye| eye.y),
+            aircraft.eyepoint.map_or(0.0, |eye| eye.z),
+            aircraft
+                .ground_offset_m
+                .map(|value| format!("{value:.3} m"))
+                .unwrap_or_else(|| "geometry".into()),
+            aircraft
+                .static_pitch_deg
+                .map(|value| format!("{value:.3} deg"))
+                .unwrap_or_else(|| "level".into()),
+            aircraft.initial_variables.len()
+        ),
+    );
     model_line(report, "exterior model", &aircraft.exterior);
     match &aircraft.interior {
         Some(interior) => model_line(report, "interior model", interior),
@@ -182,6 +203,39 @@ fn model_line(report: &mut Report, name: &str, model: &Model) {
             model.visibility.len(),
         ),
     );
+    let bound = model
+        .animations
+        .iter()
+        .filter(|animation| {
+            matches!(
+                animation.source,
+                Some(
+                    esp_assets::animation::Source::Sim(_)
+                        | esp_assets::animation::Source::Code { .. }
+                )
+            )
+        })
+        .count();
+    if bound > 0
+        || !model.updates.is_empty()
+        || !model.input_events.is_empty()
+        || !model.behavior_diagnostics.is_empty()
+    {
+        report.line(
+            "    ",
+            &format!(
+                "{name} behavior: {bound}/{} animation(s) bound, {} update(s), {} input event(s), {} mouse rectangle(s), {} diagnostic(s)",
+                model.animations.len(),
+                model.updates.len(),
+                model.input_events.len(),
+                model.mouse_rectangles.len(),
+                model.behavior_diagnostics.len()
+            ),
+        );
+        for diagnostic in model.behavior_diagnostics.iter().take(40) {
+            report.warning("      ", diagnostic);
+        }
+    }
 }
 
 pub fn record_model(report: &mut Report, model: &Model) {

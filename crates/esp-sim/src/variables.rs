@@ -55,6 +55,29 @@ impl Default for Variables {
             variables.set_number(name, "bool", 0.0);
         }
         variables.set_number("TRUE AIRSPEED SELECTED", "bool", 0.0);
+        // Parked cold state MSFS behavior XML reads before any
+        // flight model drives it. Flight publishing overwrites
+        // these when a flight model runs.
+        for (name, unit, value) in [
+            ("SIM ON GROUND", "bool", 1.0),
+            ("PLANE IN PARKING STATE", "bool", 1.0),
+            ("GEAR HANDLE POSITION", "bool", 1.0),
+            ("GEAR CENTER POSITION", "percent", 100.0),
+            ("GEAR LEFT POSITION", "percent", 100.0),
+            ("GEAR RIGHT POSITION", "percent", 100.0),
+            ("GEAR ANIMATION POSITION:0", "percent", 100.0),
+            ("GEAR ANIMATION POSITION:1", "percent", 100.0),
+            ("GEAR ANIMATION POSITION:2", "percent", 100.0),
+            ("ANIMATION DELTA TIME", "seconds", 0.0),
+            ("CAMERA STATE", "enum", 2.0),
+            ("PLANE ALT ABOVE GROUND", "feet", 0.0),
+            ("GROUND VELOCITY", "knots", 0.0),
+            ("AIRSPEED INDICATED", "knots", 0.0),
+            ("ROTOR RPM PCT", "percent", 0.0),
+            ("COLLECTIVE HANDLE POSITION", "percent", 0.0),
+        ] {
+            variables.set_number(name, unit, value);
+        }
         variables.set_number("AIRSPEED TRUE CALIBRATE", "degrees", 0.0);
         variables.set_number("AMBIENT WIND DIRECTION", "degrees", 0.0);
         variables.set_number("AMBIENT WIND VELOCITY", "knots", 0.0);
@@ -1026,7 +1049,10 @@ impl Host for Variables {
         // (C:fs9gps:...). No module runs here, so they behave like local
         // variables: writes are stored, unwritten reads default to
         // 0 or empty text depending on the requested unit.
-        let local = matches!(reference.category, 'L' | 'G' | 'C');
+        let local = matches!(
+            reference.category,
+            'L' | 'G' | 'C' | 'B' | 'H' | 'O' | 'E' | 'M' | 'F' | 'I'
+        );
         let Some(variable) = self.values.get(&(
             reference.category,
             variable_name(reference.category, &reference.name).into_owned(),
@@ -1092,7 +1118,10 @@ impl Host for Variables {
         })
     }
     fn write(&mut self, reference: &Reference, value: Value) -> Result<(), Error> {
-        if matches!(reference.category, 'L' | 'G' | 'C') {
+        if matches!(
+            reference.category,
+            'L' | 'G' | 'C' | 'B' | 'H' | 'O' | 'E' | 'M' | 'F' | 'I'
+        ) {
             self.set(
                 reference.category,
                 &reference.name,

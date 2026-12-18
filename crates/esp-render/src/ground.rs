@@ -70,6 +70,7 @@ pub(super) fn mesh(terrain: Option<&TerrainMesh>) -> Result<(Vec<Vertex>, Vec<u3
                     let [r, g, b] = land_colour(*class);
                     [r, g, b, 1.0]
                 },
+                color: [1.0; 4],
             })
             .collect();
         return Ok((vertices, terrain.indices.clone()));
@@ -87,6 +88,7 @@ pub(super) fn mesh(terrain: Option<&TerrainMesh>) -> Result<(Vec<Vertex>, Vec<u3
                 normal: [0.0, 1.0, 0.0],
                 uv: [x as f32, z as f32],
                 tangent: [0.0; 4],
+                color: [1.0; 4],
             });
         }
         indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -175,7 +177,10 @@ pub(super) fn textured_draws(
                     surface2: [0.0; 4],
                 },
                 blended: false,
+                draw_order: 0,
+                cast_shadow: true,
                 node: None,
+                transform_node: None,
                 pipeline: if overlay { blend_pipeline } else { 0 },
                 metallic_map: None,
                 normal_map: None,
@@ -381,7 +386,7 @@ mod tests {
                     module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4],
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4, 4 => Float32x4],
                     })],
                 },
                 primitive: wgpu::PrimitiveState { cull_mode: None, front_face: if two_sided_test.is_some() { wgpu::FrontFace::Cw } else { wgpu::FrontFace::Ccw }, ..Default::default() },
@@ -690,18 +695,21 @@ mod tests {
                         normal: [0.0, 1.0, 0.0],
                         uv: [0.0, 0.0],
                         tangent: [1.0, 0.0, 0.0, 1.0],
+                        color: [1.0; 4],
                     },
                     Vertex {
                         position: [1800.0, 0.0, 600.0],
                         normal: [0.0, 1.0, 0.0],
                         uv: [2.0, 0.0],
                         tangent: [1.0, 0.0, 0.0, 1.0],
+                        color: [1.0; 4],
                     },
                     Vertex {
                         position: [-600.0, 0.0, -1800.0],
                         normal: [0.0, 1.0, 0.0],
                         uv: [0.0, 2.0],
                         tangent: [1.0, 0.0, 0.0, 1.0],
+                        color: [1.0; 4],
                     },
                 ];
                 draws = vec![make_draw(
@@ -733,7 +741,10 @@ mod tests {
                             surface2: [0.0; 4],
                         },
                         blended: false,
+                        draw_order: 0,
+                        cast_shadow: true,
                         node: None,
+                        transform_node: None,
                         pipeline: 0,
                         metallic_map: None,
                         normal_map: Some(&normal),
@@ -1078,7 +1089,7 @@ mod tests {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4, 4 => Float32x4],
                 })],
             },
             primitive: wgpu::PrimitiveState {
@@ -1199,6 +1210,7 @@ mod tests {
                     normal: [0.0, 1.0, 0.0],
                     uv: [*x, *z],
                     tangent,
+                    color: [1.0; 4],
                 })
                 .collect();
             let draw = make_draw(
@@ -1222,7 +1234,10 @@ mod tests {
                         surface2: [0.0; 4],
                     },
                     blended: false,
+                    draw_order: 0,
+                    cast_shadow: true,
                     node: None,
+                    transform_node: None,
                     pipeline: 0,
                     metallic_map: None,
                     normal_map: None,
