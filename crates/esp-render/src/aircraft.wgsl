@@ -785,7 +785,9 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         // almost entirely; at night it is a faint emissive
         // gradient over the lamp, never a lit white plane.
         let night = night_factor(camera.sun.y);
-        lit = lit * (0.04 + 0.10 * night)
+        // Additive-blended cones ignore alpha, so any daylight
+        // remainder still paints the trapezoid. Zero by day.
+        lit = lit * (0.10 * night)
             + colour.rgb * alpha * night * 0.30;
     }
     if camera.moon.w > 0.01 {
