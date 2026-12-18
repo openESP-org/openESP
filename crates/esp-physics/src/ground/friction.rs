@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use glam::{DMat2, DQuat, DVec2, DVec3};
 
-use super::{Controls, LandingGear, Surface};
+use super::{Controls, LandingGear, Surface, steering_scale};
 use crate::flight::{MassProperties, Motion};
 
 struct Constraint {
@@ -11,6 +11,13 @@ struct Constraint {
     inverse: DMat2,
     limit: DVec2,
     impulse: DVec2,
+    /// Braking and skids share one friction ellipse between
+    /// longitudinal and lateral force. A freely rolling tyre
+    /// does not: rolling resistance is not tyre grip, and
+    /// letting it consume the ellipse starves the lateral
+    /// force that steers the aircraft, so rolling contacts
+    /// clamp each direction independently.
+    ellipse: bool,
 }
 
 pub(super) fn solve(
@@ -57,7 +64,9 @@ pub(super) fn solve(
         let direction = if caster && velocity.truncate().length_squared() > 1e-12 {
             DVec3::new(velocity.x, velocity.y, 0.0).normalize()
         } else {
-            let angle = controls.steering * wheel.steering;
+            let angle = controls.steering
+                * steering_scale(state.velocity.truncate().length())
+                * wheel.steering;
             let direction = state.orientation * DVec3::new(angle.cos(), angle.sin(), 0.0);
             let Some(direction) = DVec3::new(direction.x, direction.y, 0.0).try_normalize() else {
                 continue;
@@ -73,10 +82,18 @@ pub(super) fn solve(
         } else {
             controls.brakes[wheel.brake_map as usize - 1]
         };
+        // Breakaway resistance: a stationary tyre needs more
+        // force to start rolling than to keep rolling, so idle
+        // thrust does not creep a parked aircraft, while the
+        // same thrust sustains a slow taxi once moving. The
+        // extra resistance fades out by walking speed.
+        let roll_speed = velocity.dot(direction).abs();
+        let breakaway = 1.0 + 0.8 * (-roll_speed / 0.25).exp();
         let rolling = if wheel.skid {
             surface.tyre_friction
         } else {
-            (surface.rolling_resistance + surface.tyre_friction * brake * gear.brake_scale)
+            (surface.rolling_resistance * breakaway
+                + surface.tyre_friction * brake * gear.brake_scale)
                 .min(surface.tyre_friction)
         };
         let limit =
@@ -105,6 +122,7 @@ pub(super) fn solve(
             inverse,
             limit,
             impulse: DVec2::ZERO,
+            ellipse: wheel.skid || brake > 0.0,
         });
     }
     // Project accumulated impulses onto the wheel's anisotropic friction
@@ -118,6 +136,18 @@ pub(super) fn solve(
                 inverse_orientation * state.velocity + state.angular_velocity.cross(contact.arm);
             let speed = DVec2::new(velocity.dot(contact.along), velocity.dot(contact.across));
             let candidate = contact.impulse - contact.inverse * speed;
+            if !contact.ellipse {
+                let impulse = DVec2::new(
+                    candidate.x.clamp(-contact.limit.x, contact.limit.x),
+                    candidate.y.clamp(-contact.limit.y, contact.limit.y),
+                );
+                let delta = impulse - contact.impulse;
+                contact.impulse = impulse;
+                let body_impulse = contact.along * delta.x + contact.across * delta.y;
+                state.velocity += state.orientation * body_impulse / mass.kilograms();
+                state.angular_velocity += mass.inverse_inertia * contact.arm.cross(body_impulse);
+                continue;
+            }
             let mut normalized = DVec2::new(
                 if contact.limit.x > 0.0 {
                     candidate.x / contact.limit.x

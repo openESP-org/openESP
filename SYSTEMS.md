@@ -108,7 +108,62 @@ rendered frame for deterministic screenshots and logs:
 Events are FSX key events with optional =value, click is in
 panel window image coordinates, log prints one systems state
 line (buses, APU, N1/N2, fuel, hydraulics, speed, altitude,
-autopilot modes, gear, flaps, lights).
+autopilot modes, gear, flaps, lights) plus a gps line (route
+title, active waypoint, distance, bearing, ETE, weather).
+Two more actions enter routes planner style:
+
+    0 route LOWK KFT GRZ LOWW
+    10 directto LOWG
+
+## GPS and flight plan
+
+C:fs9gps is a real host now (esp-nav gps): a navigation
+database, the active flight plan, ICAO search, nearest lists
+and facility cursors behind the calculator variables FMC and
+ND gauges use. The database starts from a small built-in
+fixture (Klagenfurt to Vienna corridor, Gazipasa, Istanbul)
+and BGL facilities from the installed sim and scenery layers
+merge over it in the background within 200 km, rescanning as
+the aircraft moves. The loaded scenery airport joins with its
+runways.
+
+Routes enter through --flight-plan 'LOWK KFT GRZ LOWW', the
+script route action, or calculator writes: the FMC direct-to
+flow (FlightPlanNewWaypointICAO then
+FlightPlanDirectToDestination), FlightPlanAddWaypointICAO to
+insert after the FlightPlanWaypointIndex cursor, and
+FlightPlanDeleteWaypoint to remove the cursor waypoint.
+FlightPlanActiveWaypoint writes activate a leg. The active
+waypoint sequences within half a nautical mile. Reads cover
+title, waypoint count, cursor ident, lat, lon and altitude,
+leg distance and magnetic heading, remaining distance and
+total, ETE and ETA, departure and destination, search matches
+(IcaoSearchEnterChar and friends), nearest airport, VOR, NDB
+and intersection lists, waypoint airport runways and
+frequencies, and GeoCalc distance and bearing. Unknown
+fs9gps variables still store gauge state, because FMC macros
+park their own variables in the same namespace.
+
+The A:GPS variables ND and PFD gauges read publish from the
+same plan: WP NEXT ID, LAT, LON and ALT, WP DISTANCE,
+BEARING, DESIRED TRACK, CROSS TRK and ETE, flight plan count
+and index, direct-to flags. Route legs also publish as
+OPENESP ROUTE LEG IDENT, LAT, LON, BEARING, DISTANCE and
+ACTIVE, indexed from 1, for map drawing. The fs9gps CustomDraw
+map element itself is not rendered yet, and no approach
+procedures exist in the database, so approach variables
+honestly report none loaded.
+
+Ground handling: breakaway resistance is about 1.8 times
+rolling resistance at a standstill and fades by walking
+speed, so idle thrust neither creeps a parked aircraft nor
+needs brakes to hold it, while the same thrust sustains a
+slow taxi. Nosewheel steering is full travel to 8 m/s and
+fades to a fifth by 35 m/s.
+
+Sounds: engine level follows N1 and wind level follows
+airspeed through the authored envelopes. With no audio device
+the sim runs silent instead of failing.
 
 ## Known gaps
 
@@ -120,12 +175,8 @@ autopilot modes, gear, flaps, lights).
   click is logged and ignored instead of ending the flight.
 - CG PERCENT publishes a fixed 25 percent; the loading model
   does not compute a live centre of gravity yet.
-- C:fs9gps is storage only: no GPS flight plan engine, so FMC
-  gauges that build routes through fs9gps search variables
-  cannot resolve waypoints. Pages, scratchpad and L: state
-  respond; route activation and ND route drawing need a real
-  navigation database and flight plan model.
+- fs9gps CustomDraw maps (ND route drawing) are not rendered;
+  route legs publish as variables instead. No approach
+  procedures in the nav database yet.
 - No IRS alignment, ADIRU, bleed/pack/pressurization model
   beyond published variables, or fire detection beyond switches.
-- Sounds need an audio device; on a headless VM the ALSA
-  backend reports no card and the sim runs silent.

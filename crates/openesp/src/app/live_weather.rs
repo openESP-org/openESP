@@ -218,6 +218,8 @@ pub(super) fn apply(variables: &mut Variables, report: &esp_weather::Observation
         rain * 25.0 + snow * 10.0,
     );
     variables.set_number("OPENESP TURBULENCE", "number", report.turbulence);
+    variables.set_number("OPENESP FOG", "number", f64::from(report.fog));
+    variables.set_number("OPENESP HAZE", "number", f64::from(report.haze));
     if let Some(dewpoint) = report.dewpoint_c {
         variables.set_number("AMBIENT DEW POINT", "celsius", dewpoint);
     }
@@ -445,5 +447,57 @@ mod tests {
                 .iter()
                 .all(Option::is_none)
         );
+    }
+
+    #[test]
+    fn weather_presets_apply_deterministically() {
+        for (preset, visibility, rain, snow) in [
+            (esp_weather::preset::Preset::Clear, 50_000.0, 0.0, 0.0),
+            (esp_weather::preset::Preset::Rain, 6_000.0, 0.65, 0.0),
+            (esp_weather::preset::Preset::Storm, 4_000.0, 0.9, 0.0),
+            (esp_weather::preset::Preset::Fog, 350.0, 0.0, 0.0),
+            (esp_weather::preset::Preset::Snow, 2_500.0, 0.0, 0.7),
+        ] {
+            let mut variables = Variables::default();
+            variables.set_number("WORLD ORIGIN ALTITUDE", "meters", 446.0);
+            apply(&mut variables, &preset.observation());
+            let read = |variables: &mut Variables, name, unit| {
+                variables
+                    .read(&Reference::new('A', name, Some(unit)))
+                    .unwrap()
+                    .number()
+                    .unwrap()
+            };
+            assert_eq!(
+                read(&mut variables, "AMBIENT VISIBILITY", "meters"),
+                visibility
+            );
+            assert_eq!(weather::precipitation(&mut variables), [rain, snow]);
+            println!(
+                "weather preset {} vis_m={:.0} rain={:.2} snow={:.2} wind_kt={:.0} cloud1_base_m={:.0} cover={:.2} convective={:.0} fog={:.0}",
+                preset.name(),
+                read(&mut variables, "AMBIENT VISIBILITY", "meters"),
+                rain,
+                snow,
+                read(&mut variables, "AMBIENT WIND VELOCITY", "knots"),
+                read(&mut variables, "OPENESP CLOUD BASE:1", "meters"),
+                read(&mut variables, "OPENESP CLOUD COVER:1", "number"),
+                read(&mut variables, "OPENESP CLOUD CONVECTIVE:1", "number"),
+                read(&mut variables, "OPENESP FOG", "number"),
+            );
+            if preset == esp_weather::preset::Preset::Storm {
+                assert_eq!(
+                    read(&mut variables, "OPENESP CLOUD CONVECTIVE:1", "number"),
+                    1.0
+                );
+                assert_eq!(
+                    read(&mut variables, "OPENESP CLOUD BASE:1", "meters"),
+                    446.0 + 700.0
+                );
+            }
+            if preset == esp_weather::preset::Preset::Fog {
+                assert_eq!(read(&mut variables, "OPENESP FOG", "number"), 1.0);
+            }
+        }
     }
 }
