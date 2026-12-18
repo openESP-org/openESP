@@ -32,6 +32,13 @@ pub(crate) struct Arguments {
     )]
     pub(crate) live_weather: bool,
     #[arg(
+        long = "weather-preset",
+        value_parser = ["clear", "overcast", "rain", "cb", "fog"],
+        conflicts_with = "live_weather",
+        help = "Deterministic weather preset for testing: clear, overcast, rain, cb or fog"
+    )]
+    pub(crate) weather_preset: Option<String>,
+    #[arg(
         long,
         allow_hyphen_values = true,
         help = "Weather and start location: lat,lon or ICAO code, for example 36.299,32.300 or LTFG; implies live weather"
@@ -117,7 +124,7 @@ pub(crate) struct Arguments {
     pub(crate) simconnect_pipe: Option<String>,
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true, value_parser = parse_exposure, help = "Exposure compensation in stops, on top of eye adaptation")]
     pub(crate) exposure: f64,
-    #[arg(long, default_value_t = 1.0, value_parser = parse_saturation, help = "Colour saturation trim, 1 is calibrated")]
+    #[arg(long, default_value_t = 1.08, value_parser = parse_saturation, help = "Colour saturation trim, 1 is calibrated")]
     pub(crate) saturation: f64,
     #[arg(long, default_value_t = 1.0, value_parser = parse_contrast, help = "Contrast trim, 1 is calibrated")]
     pub(crate) contrast: f64,

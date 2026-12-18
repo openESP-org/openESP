@@ -72,7 +72,7 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         limit = min(limit, ground_distance);
     }
     let beta_r = vec3(5.8e-6, 13.5e-6, 33.1e-6);
-    let beta_m = vec3(1.6e-6, 1.9e-6, 2.6e-6);
+    let beta_m = vec3(1.1e-6, 1.3e-6, 1.8e-6);
     var depth_r = 0.0;
     var depth_m = 0.0;
     var scatter_r = vec3(0.0);
@@ -112,7 +112,7 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     // with sun depth; seat it that way. Sun above the horizon
     // is untouched, so morning does not move.
     if sun.y < 0.0 {
-        radiance *= clamp(exp(sun.y * 9.0), 0.10, 1.0);
+        radiance *= clamp(exp(sun.y * 13.0), 0.008, 1.0);
     }
     // Sun disc at its true angular radius (0.265 degrees) with a
     // limb-darkened profile, plus a glare halo that the Mie term
@@ -225,7 +225,7 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let twilight = smoothstep(-0.30, -0.04, sun.y)
         * (1.0 - smoothstep(0.0, 0.18, sun.y));
     if twilight > 0.001 {
-        colour += vec3(0.008, 0.013, 0.026) * twilight
+        colour += vec3(0.002, 0.004, 0.012) * twilight
             * exp(-max(ray.y, 0.0) * 2.5);
     }
     let pollution = night_factor(sun.y);
@@ -233,7 +233,7 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         // Soft on both sides of the horizon line: a hard lower
         // edge drew a visible band across the airfield.
         let horizon = exp(-abs(ray.y) * 7.0);
-        colour += vec3(0.007, 0.0045, 0.0022) * horizon * pollution;
+        colour += vec3(0.004, 0.0026, 0.0014) * horizon * pollution;
     }
     return colour;
 }
@@ -260,6 +260,16 @@ fn finish(color_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>, screen: vec2<f32>
     if camera.lighting.y > 0.0 {
         let haze = (1.0 - exp(-5000.0 / max(camera.lighting.y, 1.0))) * exp(-max(ray.y, 0.0) * 6.0) * 0.55;
         color = mix(color, sky_lut_colour(ray), haze);
+    }
+    // Night sky is blue-grey, never olive: the scattering march
+    // leaves green highest at the horizon once blue is absorbed
+    // on the long path. Pull night radiance toward a blue-grey
+    // of the same luminance.
+    let night_sky = night_factor(sun.y);
+    if night_sky > 0.001 {
+        let lum = dot(color, vec3(0.2126, 0.7152, 0.0722));
+        color = mix(color, lum * vec3(0.72, 0.88, 1.25),
+            night_sky * 0.65);
     }
     color = optics(color, ray, sun);
     return vec4(photo_grade(precipitation(color, screen)), 1.0);

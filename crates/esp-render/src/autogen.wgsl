@@ -56,7 +56,7 @@ fn shade(colour: vec3<f32>, normal: vec3<f32>, distance: f32, ray: vec3<f32>,
     // it buildings past the stand floated shadowless and flat.
     let sun_shadow = shadow_factor(ray * distance, normal);
     var lit = colour * (hemisphere_ambient(normal)
-        + vec3(0.85 * diffuse * daylight * sun_shadow)
+        + vec3(1.02 * diffuse * daylight * sun_shadow)
         + vec3(0.006 * (1.0 - daylight)));
     // View-dependent response like every other surface: fresnel
     // sky reflection at grazing angles and a broad sun specular,
@@ -64,11 +64,11 @@ fn shade(colour: vec3<f32>, normal: vec3<f32>, distance: f32, ray: vec3<f32>,
     let view = -ray;
     let nv = max(dot(normal, view), 0.0);
     let fresnel = 0.03 + 0.97 * pow(1.0 - nv, 5.0);
-        lit += sky_lut_colour(reflect(-view, normal)) * fresnel * 0.30;
+        lit += sky_lut_colour(reflect(-view, normal)) * fresnel * 0.16;
     let half_vector = normalize(normalize(camera.sun.xyz) + view);
     lit += vec3(1.0, 0.96, 0.9)
         * pow(max(dot(normal, half_vector), 0.0), 36.0)
-        * 0.16 * daylight * sun_shadow;
+        * 0.24 * daylight * sun_shadow;
     // Clustered local lights with specular, so streets and
     // aprons light the buildings at night instead of only
     // glowing as sprites.

@@ -363,29 +363,40 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
     let aggregate = (ground_noise(world_xz / 0.35) - 0.5)
         + 0.6 * (ground_noise(world_xz / 1.4 + vec2(9.0, 3.0)) - 0.5);
     let aggregate_fade = 1.0 - smoothstep(0.10, 0.45, footprint);
-    result *= 1.0 + 0.16 * aggregate * aggregate_fade;
+    result *= 1.0 + 0.22 * aggregate * aggregate_fade;
     let stain = ground_noise(world_xz / 11.0 + vec2(47.0, 13.0));
-    result *= 1.0 - 0.22 * smoothstep(0.62, 0.85, stain);
+    result *= 1.0 - 0.26 * smoothstep(0.55, 0.85, stain);
+    // Tire arcs: dark curved bands where aircraft turn on the
+    // stand, from a ring field in warped space. Straight noise
+    // streaks read as dirt; arcs read as traffic.
+    let arc_field = abs(ground_noise(raw_xz / 17.0 + vec2(19.0, 71.0)) - 0.5);
+    let arc_fade = 1.0 - smoothstep(0.10, 0.6, footprint);
+    result *= 1.0 - (1.0 - smoothstep(0.0, 0.045, arc_field)) * 0.20 * arc_fade;
+    let oil = ground_noise(raw_xz / 3.1 + vec2(83.0, 7.0));
+    result *= 1.0 - smoothstep(0.72, 0.92, oil) * 0.35 * arc_fade;
+    // Large patch tone so the apron is not one pour to the horizon.
+    let patch_tone = ground_noise(raw_xz / 55.0 + vec2(31.0, 53.0));
+    result *= 0.95 + 0.10 * patch_tone;
     // Concrete slabs: tone per slab, dark expansion joints.
     let slab = vec2(7.5, 7.5);
     let cell = floor(world_xz / slab);
     let tone = precipitation_hash(cell);
-    result *= 0.94 + 0.11 * tone;
+    result *= 0.88 + 0.22 * tone;
     // Occasional replacement slab poured years later, darker
     // and cooler than its neighbours.
-    if tone > 0.93 {
+    if tone > 0.88 {
         result *= vec3(0.82, 0.84, 0.88);
     }
     // Hairline cracks wandering across slabs.
     let crack = abs(ground_noise(raw_xz / 5.3 + vec2(61.0)) - 0.5);
     let crack_fade = 1.0 - smoothstep(0.08, 0.5, footprint);
-    result *= 1.0 - (1.0 - smoothstep(0.0, 0.012, crack)) * 0.10 * crack_fade;
+    result *= 1.0 - (1.0 - smoothstep(0.0, 0.012, crack)) * 0.18 * crack_fade;
     let local = abs(fract(world_xz / slab) - 0.5) * slab;
     let edge = 3.75 - max(local.x, local.y);
     let joint_width = max(0.02, footprint * 0.6);
     let joint = 1.0 - smoothstep(joint_width, joint_width + footprint + 0.02, edge);
     let joint_fade = 1.0 - smoothstep(0.25, 1.2, footprint);
-    result *= 1.0 - 0.20 * joint * joint_fade;
+    result *= 1.0 - 0.13 * joint * joint_fade;
     // Slight warm-cool variation between slabs, as poured
     // concrete batches differ.
     result *= vec3(1.0 + 0.03 * (tone - 0.5), 1.0, 1.0 - 0.03 * (tone - 0.5));
@@ -452,14 +463,46 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
     // border, so the rectangle shows against sky and apron.
     // Fade the last tenth of the quad to nothing. Only single
     // quads in unit UV space qualify; tiled glass is untouched.
-    if surface_flag(2048.0) && alpha < 0.98
-        && draw.settings.y < 5.5
-        && all(input.uv > vec2(-0.01)) && all(input.uv < vec2(1.01)) {
+    var glow_quad = false;
+    // Some cone textures carry the gradient in RGB with alpha
+    // pinned at 1; bright near-greyscale blended unit quads are
+    // cones or glass, not painted structure.
+    let glow_luma = dot(colour.rgb, vec3(0.3333));
+    let glow_grey = max(colour.r, max(colour.g, colour.b))
+        - min(colour.r, min(colour.g, colour.b)) < 0.18;
+    // Cone textures often live in an atlas region, so unit UV
+    // cannot be required; the edge fade only applies when the
+    // quad really is unit UV, the gradient squaring does the
+    // rest.
+    if surface_flag(2048.0) && (alpha < 0.98 || (glow_luma > 0.55 && glow_grey))
+        && draw.settings.y < 5.5 {
+        glow_quad = true;
+        let unit_uv = all(input.uv > vec2(-0.01))
+            && all(input.uv < vec2(1.01));
         let edge = min(min(input.uv.x, 1.0 - input.uv.x),
             min(input.uv.y, 1.0 - input.uv.y));
-        let fade = smoothstep(0.0, 0.20, edge);
-        alpha *= fade;
-        colour = vec4(colour.rgb * fade, alpha);
+        let fade = select(1.0, smoothstep(0.0, 0.38, edge), unit_uv);
+        // Square the authored gradient: cone and glow textures
+        // carry a long pale tail that reads as a solid trapezoid
+        // in daylight. Glass in unit UV gets the same treatment
+        // and becomes mostly reflection, which is what glass is.
+        // Opaque-gradient cones: keep only a whisper of the
+        // card by day, a faint cone at night. The rectangle
+        // must never read as geometry.
+        let cone_night = 1.0 - smoothstep(-0.08, 0.12, camera.sun.y);
+        alpha = select(alpha * alpha,
+            glow_luma * glow_luma * mix(0.05, 0.4, cone_night),
+            alpha >= 0.98) * fade;
+        colour = vec4(colour.rgb, alpha);
+    } else if alpha < 0.9 && glow_luma > 0.5 && glow_grey
+        && draw.settings.y < 5.5 {
+        // Opaque-authored light cones: the material blends
+        // ONE/ZERO but the texture is a bright gradient with
+        // alpha below 1, so the rectangle renders as a white
+        // trapezoid in daylight and a grey card at night. A
+        // cone is not geometry; the lamp sprite and bloom carry
+        // the light. Discard rather than paint the card.
+        discard;
     }
     if draw.settings.y > 0.0 && draw.settings.y < 1.5 {
         let distance = abs(fract(input.uv - 0.5) - 0.5);
@@ -704,11 +747,11 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
     // Direct sun keeps the calibrated diffuse level the grade was
     // tuned around; specular and env are added on top, which is
     // the missing top end in the old frame.
-    let diffuse_level = select(0.65, 2.0 / 3.14159265, draw.pbr.z > 0.5);
+    let diffuse_level = 1.02;
     lit = colour.rgb * ambient
         + colour.rgb * diffuse_level * nl * daylight * cloud_light
             * sun_shadow * sun_transmittance * (1.0 - metal)
-        + sun_specular * sun_transmittance * nl * 3.2 * daylight
+        + sun_specular * sun_transmittance * nl * 4.2 * daylight
             * cloud_light * sun_shadow;
     // Environment reflection, fresnel weighted, occluded by AO.
     let reflected = reflect(-view, n);
@@ -727,6 +770,14 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         let coat_fresnel = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
         lit += env_colour(reflected, 0.12) * coat_fresnel * coat
             * env_strength * ao;
+    }
+    if glow_quad {
+        // A light cone is not a surface. Daylight kills it
+        // almost entirely; at night it is a faint emissive
+        // gradient over the lamp, never a lit white plane.
+        let night = night_factor(camera.sun.y);
+        lit = lit * (0.04 + 0.10 * night)
+            + colour.rgb * alpha * night * 0.30;
     }
     if camera.moon.w > 0.01 {
         let night = night_factor(camera.sun.y);
@@ -1004,17 +1055,17 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         // night appearance. Seating at a twentieth turned lit
         // apron concrete pure black; a third keeps windows
         // brightest without erasing the ground.
-        let seated = emission * mix(1.0, 0.3, night);
+        let seated = emission * mix(1.0, 0.24, night);
         switch emission_mode {
             case 0u: { lit += seated; }
             case 1u: { lit += seated * night; }
-            case 2u: { lit = mix(lit, seated, night * 0.9); }
+            case 2u: { lit = mix(lit, seated, night * 0.5); }
             default: {
                 // Multiply lightmaps are black away from lit
                 // windows. At face value they erase night
                 // ambient too, leaving black bands across lit
                 // aprons, so keep a floor under the multiply.
-                lit = mix(lit, lit * max(emission, vec3(0.15)), night);
+                lit = mix(lit, lit * max(emission, vec3(0.32)), night);
             }
         }
     }

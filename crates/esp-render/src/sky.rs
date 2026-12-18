@@ -73,8 +73,8 @@ pub fn sky_irradiance(sun_y: f32, coverage: f32, visibility_m: f32) -> ([f32; 4]
     let cover = coverage.clamp(0.0, 1.0);
     // Haze whitens the sky dome and lifts ambient a little.
     let haze = (1.0 - (visibility_m / 40_000.0).clamp(0.0, 1.0)) * 0.5;
-    let clear_sky = [0.28, 0.37, 0.53];
-    let overcast_sky = [0.46, 0.48, 0.51];
+    let clear_sky = [0.085, 0.125, 0.21];
+    let overcast_sky = [0.30, 0.32, 0.36];
     let mut sky = [0.0; 4];
     for i in 0..3 {
         let base = clear_sky[i] + (overcast_sky[i] - clear_sky[i]) * cover;
@@ -87,12 +87,12 @@ pub fn sky_irradiance(sun_y: f32, coverage: f32, visibility_m: f32) -> ([f32; 4]
     sky[0] *= 1.0 - 0.25 * low;
     sky[1] *= 1.0 - 0.35 * low;
     sky[2] *= 1.0 - 0.30 * low;
-    let ground_albedo = [0.34, 0.31, 0.24];
+    let ground_albedo = [0.15, 0.13, 0.10];
     let mut ground = [0.0; 4];
     for i in 0..3 {
         // Bounce is sun and sky light off the surface below,
         // greyed by overcast like the sky term.
-        let tint = ground_albedo[i] + (0.27 - ground_albedo[i]) * cover;
+        let tint = ground_albedo[i] + (0.16 - ground_albedo[i]) * cover;
         ground[i] = tint * daylight * (0.75 + 0.25 * cover);
     }
     (sky, ground)
@@ -148,7 +148,7 @@ pub fn target_exposure(sun_y: f32, coverage: f32, visibility_m: f32, cockpit: bo
     // Bounded hard: deep night sits only 0.3 stops above noon.
     // The old +1.35/-0.85 pair left night half a stop brighter
     // than noon, lifting every ambient floor with it.
-    let mut ev = -0.1 + 0.85 * dusk - 0.55 * night;
+    let mut ev = 0.2 + 0.85 * dusk - 0.85 * night;
     ev += 0.25 * coverage.clamp(0.0, 1.0) * (1.0 - dusk);
     if visibility_m < 3000.0 {
         ev -= 0.3 * (1.0 - visibility_m.max(0.0) / 3000.0);

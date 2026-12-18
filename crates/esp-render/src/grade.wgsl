@@ -106,7 +106,7 @@ fn haze_colour(ray: vec3<f32>) -> vec3<f32> {
     var colour = mix(vec3(0.0008, 0.0011, 0.0019), vec3(0.50, 0.58, 0.66),
         pow(daylight, 1.6));
     let night = night_factor(sun.y);
-    colour += vec3(0.009, 0.0055, 0.0022) * night * exp(-max(ray.y, 0.0) * 6.0);
+    colour += vec3(0.005, 0.0032, 0.0016) * night * exp(-max(ray.y, 0.0) * 6.0);
     let mu = dot(ray, sun);
     // Henyey-Greenstein forward lobe, g 0.65, scaled to a glow
     // rather than a second sun.

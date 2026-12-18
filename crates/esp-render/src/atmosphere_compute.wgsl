@@ -146,7 +146,7 @@ fn sky_view_main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     var colour = scatter * 8.0;
     if sun.y < 0.0 {
-        colour *= clamp(exp(sun.y * 9.0), 0.06, 1.0);
+        colour *= clamp(exp(sun.y * 13.0), 0.008, 1.0);
     }
     // Overcast: cloud deck replaces the scattering sky with a
     // grey dome, brighter overhead, darker at the horizon, with
@@ -166,7 +166,7 @@ fn sky_view_main(@builtin(global_invocation_id) id: vec3<u32>) {
         colour = mix(colour, overcast, cover * 0.92);
     }
     let night = night_factor(sun.y);
-    colour += vec3(0.005, 0.0038, 0.0028) * night
+    colour += vec3(0.0035, 0.0024, 0.0014) * night
         * exp(-abs(ray.y) * 7.0);
     textureStore(sky_view_out, vec2<i32>(id.xy), vec4(colour, 1.0));
 }

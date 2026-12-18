@@ -410,7 +410,7 @@ fn apron_floodlights(
     let night = 1.0 - sky::daylight_factor(sun_y);
     let parked = (1.0 - (speed / 4.0).clamp(0.0, 1.0))
         * (1.0 - ((origin.y as f32 - 6.0) / 14.0).clamp(0.0, 1.0));
-    let intensity = 3900.0 * night.powf(1.5) * parked;
+    let intensity = 3300.0 * night.powf(1.5) * parked;
     if intensity < 50.0 {
         return;
     }
@@ -424,10 +424,10 @@ fn apron_floodlights(
         lights.push([
             // Wide pools: a 70 m cutoff left scenery concrete
             // strips pure black against the lit fallback apron.
-            [position.x, position.y, position.z, 130.0],
+            [position.x, position.y, position.z, 115.0],
             [0.0, -1.0, 0.0, 1.0],
             [colour[0], colour[1], colour[2], intensity],
-            [1.0, 1.65, 1.0, 0.0],
+            [1.0, 1.5, 1.0, 0.0],
         ]);
     }
 }

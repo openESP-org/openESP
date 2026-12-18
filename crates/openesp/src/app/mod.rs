@@ -1936,6 +1936,36 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         arguments.sea_level_temperature,
     );
     variables.set_number("AMBIENT VISIBILITY", "meters", 100_000.0);
+    if let Some(preset) = &arguments.weather_preset {
+        // Deterministic sky for render testing; live weather
+        // cannot be asked for rain on demand.
+        let (visibility, layers, rain): (f64, &[(f64, f64, f64)], f64) = match preset.as_str() {
+            "overcast" => (9_000.0, &[(700.0, 1.0, 0.0), (2_400.0, 0.9, 0.0)], 0.0),
+            "rain" => (4_000.0, &[(500.0, 1.0, 0.0), (1_800.0, 1.0, 0.0)], 0.75),
+            "cb" => (12_000.0, &[(900.0, 0.55, 1.0), (3_000.0, 0.4, 0.0)], 0.35),
+            "fog" => (350.0, &[(120.0, 1.0, 0.0)], 0.0),
+            _ => (100_000.0, &[], 0.0),
+        };
+        variables.set_number("AMBIENT VISIBILITY", "meters", visibility);
+        for (index, (base, cover, convective)) in layers.iter().enumerate() {
+            variables.set_number(
+                &format!("OPENESP CLOUD BASE:{}", index + 1),
+                "meters",
+                *base,
+            );
+            variables.set_number(
+                &format!("OPENESP CLOUD COVER:{}", index + 1),
+                "number",
+                *cover,
+            );
+            variables.set_number(
+                &format!("OPENESP CLOUD CONVECTIVE:{}", index + 1),
+                "number",
+                *convective,
+            );
+        }
+        variables.set_number("OPENESP PRECIPITATION RAIN", "number", rain);
+    }
     let weather_position = arguments.live_weather.then(|| {
         Arc::new(std::sync::Mutex::new((
             arguments.latitude,

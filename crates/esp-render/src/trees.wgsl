@@ -194,17 +194,17 @@ fn tree_hash(p: vec2<f32>) -> f32 {
             input.species < 0.5 || input.species > 1.5);
         if length(p) + (noise - 0.5) * 0.30 + bare * noise * 0.85 > 1.0 { discard; }
         let leaf = 0.75 + 0.5 * noise;
-        var low = vec3(0.035, 0.085, 0.028);
-        var high = vec3(0.09, 0.20, 0.06);
+        var low = vec3(0.018, 0.052, 0.015);
+        var high = vec3(0.045, 0.125, 0.032);
         if input.species > 0.5 && input.species < 1.5 {
-            low = vec3(0.02, 0.06, 0.03);
-            high = vec3(0.07, 0.17, 0.07);
+            low = vec3(0.010, 0.038, 0.017);
+            high = vec3(0.032, 0.105, 0.040);
             // Snow dusting on conifer tops in winter.
             high = mix(high, vec3(0.55, 0.60, 0.65),
                 (1.0 - smoothstep(-0.95, -0.4, season)) * input.uv.y * 0.55);
         } else if input.species > 1.5 {
-            low = vec3(0.10, 0.16, 0.05);
-            high = vec3(0.18, 0.30, 0.09);
+            low = vec3(0.055, 0.095, 0.028);
+            high = vec3(0.10, 0.19, 0.05);
         }
         // Autumn colour on the way into winter, spring green on
         // the way out; summer is the base palette.
