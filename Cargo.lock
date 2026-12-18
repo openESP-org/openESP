@@ -926,6 +926,7 @@ dependencies = [
  "anyhow",
  "esp-script",
  "esp-sim",
+ "roxmltree 0.21.2",
 ]
 
 [[package]]

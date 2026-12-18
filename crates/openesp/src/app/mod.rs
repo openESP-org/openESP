@@ -63,6 +63,9 @@ struct App {
     simconnect_facilities_centre: Option<(f64, f64)>,
     simconnect_overlay: simconnect_overlay::Painter,
     simconnect_ai: ai::AiTraffic,
+    // Held for their Drop: stop external apps, restore registry.
+    _external_apps: Option<esp_simconnect::Launcher>,
+    _simconnect_registry: Option<esp_simconnect::RegistryPort>,
     simconnect_open_menu: Option<u32>,
     live_weather: Option<LiveWeatherReceiver>,
     weather_position: Option<Arc<std::sync::Mutex<(f64, f64)>>>,
@@ -1838,7 +1841,13 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
                     if height > 0.0 { flight.add_initial_wind(starting_wind); }
                     let limits = SpeedLimits::from_data(&data)?;
                     Ok::<_,anyhow::Error>((flight, limits))
-                }).transpose()?;
+                }).transpose().unwrap_or_else(|error| {
+                    // MSFS packages carry no .air flight model yet.
+                    // The aircraft still renders parked at the spawn
+                    // origin instead of failing the whole load.
+                    eprintln!("flight model unavailable, static placement: {error:#}");
+                    None
+                });
                 if let Some((flight, _)) = &flight {
                     if flight.is_helicopter() {
                         eprintln!("flight: helicopter; arrows control cyclic, Z/X pedals, F1-F4 collective, B brakes");
@@ -2075,35 +2084,138 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
             )
         })
         .collect();
-    let (simconnect_facilities_scan, simconnect_facilities_centre) =
-        if arguments.simconnect_port.is_some() || arguments.simconnect_pipe.is_some() {
-            let centre = arguments
-                .scenery_airport
-                .as_ref()
-                .map(|airport| (airport.latitude, airport.longitude))
-                .unwrap_or((arguments.latitude, arguments.longitude));
-            (
-                Some(spawn_facilities_scan(&arguments, centre)),
-                Some(centre),
-            )
+    let simconnect_enabled = arguments.simconnect
+        || arguments.simconnect_port.is_some()
+        || arguments.simconnect_pipe.is_some()
+        || arguments.simconnect_xml.is_some()
+        || arguments.exe_xml.is_some();
+    let (simconnect_facilities_scan, simconnect_facilities_centre) = if simconnect_enabled {
+        let centre = arguments
+            .scenery_airport
+            .as_ref()
+            .map(|airport| (airport.latitude, airport.longitude))
+            .unwrap_or((arguments.latitude, arguments.longitude));
+        (
+            Some(spawn_facilities_scan(&arguments, centre)),
+            Some(centre),
+        )
+    } else {
+        (None, None)
+    };
+    let (simconnect, external_apps, simconnect_registry) = if simconnect_enabled {
+        let mut hub = esp_simconnect::Hub::new();
+        hub.set_diagnostic(arguments.simconnect_log);
+        let mut comms = if let Some(path) = &arguments.simconnect_xml {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("read SimConnect.xml {}", path.display()))?;
+            esp_simconnect::parse_simconnect_xml(&text).map_err(anyhow::Error::msg)?
+        } else if arguments.simconnect || arguments.exe_xml.is_some() {
+            esp_simconnect::default_msfs()
         } else {
-            (None, None)
+            Vec::new()
         };
-    let simconnect = if arguments.simconnect_port.is_some() || arguments.simconnect_pipe.is_some() {
-        let hub = esp_simconnect::Hub::new();
         if let Some(port) = arguments.simconnect_port {
-            let listener = std::net::TcpListener::bind(("127.0.0.1", port))
-                .expect("bind SimConnect loopback port");
-            eprintln!("simconnect: listening on 127.0.0.1:{port}");
-            hub.add_listener(listener);
+            comms.push(esp_simconnect::CommConfig {
+                description: "command line".into(),
+                protocol: esp_simconnect::CommProtocol::Ipv4,
+                scope: "local".into(),
+                port: port.to_string(),
+                address: None,
+                max_clients: 64,
+                max_recv_size: 41088,
+                disabled: false,
+            });
         }
         if let Some(pipe) = &arguments.simconnect_pipe {
-            hub.add_pipe(pipe).expect("create SimConnect named pipe");
-            eprintln!("simconnect: listening on named pipe {pipe}");
+            comms.push(esp_simconnect::CommConfig {
+                description: "command line".into(),
+                protocol: esp_simconnect::CommProtocol::Pipe,
+                scope: "local".into(),
+                port: pipe.clone(),
+                address: None,
+                max_clients: 64,
+                max_recv_size: 41088,
+                disabled: false,
+            });
         }
-        Some(hub)
+        let mut registry = None;
+        for comm in &comms {
+            if let Some(pipe) = comm.pipe_name() {
+                match hub.add_pipe(&pipe) {
+                    Ok(()) => eprintln!("simconnect: listening on named pipe {pipe}"),
+                    Err(error) => {
+                        eprintln!("simconnect: named pipe {pipe} unavailable: {error}")
+                    }
+                }
+            }
+            if let Some(port) = comm.tcp_port() {
+                if port == 0 {
+                    continue;
+                }
+                let bind: std::net::SocketAddr = match comm.protocol {
+                    esp_simconnect::CommProtocol::Ipv6 => {
+                        (std::net::Ipv6Addr::LOCALHOST, port).into()
+                    }
+                    _ if comm.scope.eq_ignore_ascii_case("global") => {
+                        (std::net::Ipv4Addr::UNSPECIFIED, port).into()
+                    }
+                    _ => (std::net::Ipv4Addr::LOCALHOST, port).into(),
+                };
+                match std::net::TcpListener::bind(bind) {
+                    Ok(listener) => {
+                        eprintln!("simconnect: listening on {bind}");
+                        hub.add_listener(listener);
+                        if registry.is_none() && comm.protocol == esp_simconnect::CommProtocol::Ipv4
+                        {
+                            match esp_simconnect::RegistryPort::write(port) {
+                                Ok(guard) => registry = Some(guard),
+                                Err(error) => eprintln!(
+                                    "simconnect: registry port discovery unavailable: {error}"
+                                ),
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("simconnect: cannot bind {bind}: {error}");
+                    }
+                }
+            }
+        }
+        // exe.xml external apps: opt-in allowlist only. The
+        // programs are the user's own installs, never bundled.
+        let external_apps = if let Some(path) = &arguments.exe_xml {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("read exe.xml {}", path.display()))?;
+            let entries = esp_formats::launch::parse(&text)
+                .with_context(|| format!("parse exe.xml {}", path.display()))?;
+            let apps: Vec<esp_simconnect::ExternalApp> = entries
+                .into_iter()
+                .map(|entry| esp_simconnect::ExternalApp {
+                    name: entry.name,
+                    disabled: entry.disabled,
+                    manual_load: entry.manual_load,
+                    path: entry.path,
+                    command_line: entry.command_line,
+                })
+                .collect();
+            let policy = if arguments.leave_external_running {
+                esp_simconnect::ExitPolicy::LeaveRunning
+            } else {
+                esp_simconnect::ExitPolicy::KillOnExit
+            };
+            let mut launcher = esp_simconnect::Launcher::new(policy);
+            for (name, result) in launcher.launch_all(&apps, &arguments.allow_external) {
+                if let Err(error) = result {
+                    eprintln!("simconnect: external app {name:?} not launched: {error}");
+                }
+            }
+            Some(launcher)
+        } else {
+            None
+        };
+        (Some(hub), external_apps, registry)
     } else {
-        None
+        (None, None, None)
     };
     let controls_path = arguments
         .controls
@@ -2138,6 +2250,8 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         simconnect_facilities_centre,
         simconnect_overlay: simconnect_overlay::Painter::new(),
         simconnect_ai,
+        _external_apps: external_apps,
+        _simconnect_registry: simconnect_registry,
         simconnect_open_menu: None,
         live_weather,
         weather_position,
@@ -2629,6 +2743,8 @@ mod tests {
             script_time: 0.0,
             panel_window_image: None,
             error: None,
+            _external_apps: None,
+            _simconnect_registry: None,
         };
         app.cockpit_mouse(MouseEvent::LeftRelease).unwrap();
         assert!(app.pressed_panel.is_none());

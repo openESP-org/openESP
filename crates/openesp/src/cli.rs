@@ -122,6 +122,36 @@ pub(crate) struct Arguments {
         help = "Serve SimConnect clients on this Windows named pipe (for example openESP/SimConnect); off by default"
     )]
     pub(crate) simconnect_pipe: Option<String>,
+    #[arg(
+        long,
+        help = "Serve SimConnect with MSFS discovery: default named pipe on Windows, IPv4 port 500, registry port value; external apps find openESP with no SimConnect.cfg"
+    )]
+    pub(crate) simconnect: bool,
+    #[arg(
+        long = "simconnect-xml",
+        help = "Serve SimConnect per this SimConnect.xml server configuration"
+    )]
+    pub(crate) simconnect_xml: Option<PathBuf>,
+    #[arg(
+        long = "simconnect-log",
+        help = "Log every SimConnect packet id, name and exception to stderr"
+    )]
+    pub(crate) simconnect_log: bool,
+    #[arg(
+        long = "exe-xml",
+        help = "exe.xml whose Launch.Addon external apps may be launched; only --allow-external names run, implies --simconnect discovery"
+    )]
+    pub(crate) exe_xml: Option<PathBuf>,
+    #[arg(
+        long = "allow-external",
+        help = "Allow launching this exe.xml Launch.Addon name (repeatable); your own installed program, never bundled"
+    )]
+    pub(crate) allow_external: Vec<String>,
+    #[arg(
+        long = "leave-external-running",
+        help = "Leave launched external apps running when openESP exits; default stops them"
+    )]
+    pub(crate) leave_external_running: bool,
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true, value_parser = parse_exposure, help = "Exposure compensation in stops, on top of eye adaptation")]
     pub(crate) exposure: f64,
     #[arg(long, default_value_t = 1.08, value_parser = parse_saturation, help = "Colour saturation trim, 1 is calibrated")]
