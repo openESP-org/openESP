@@ -5,6 +5,7 @@ use std::time::Duration;
 pub mod aloft;
 pub mod cache;
 pub mod model;
+pub mod preset;
 pub mod sky;
 pub mod taf;
 
