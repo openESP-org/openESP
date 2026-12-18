@@ -35,8 +35,14 @@ struct Camera {
 @group(1) @binding(0) var scene_texture: texture_2d<f32>;
 @group(1) @binding(1) var history_texture: texture_2d<f32>;
 @group(1) @binding(2) var post_sampler: sampler;
-// History weight, texel width, texel height, unused.
+// History weight, texel width, texel height, bloom strength.
 @group(1) @binding(3) var<uniform> post_params: vec4<f32>;
+// Half-resolution SSAO factor, 1 is unoccluded.
+@group(1) @binding(4) var ao_texture: texture_2d<f32>;
+// Half-resolution bloom pyramid result, linear HDR.
+@group(1) @binding(5) var bloom_texture: texture_2d<f32>;
+// SSAO strength, unused, unused, unused.
+@group(1) @binding(6) var<uniform> post_params2: vec4<f32>;
 
 // grade.wgsl expects this hash for fog patchiness; the post pass
 // only needs the grade itself.

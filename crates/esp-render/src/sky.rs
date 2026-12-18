@@ -535,6 +535,7 @@ fn halton(mut index: u32, base: u32) -> f32 {
 /// involved either way.
 pub(super) struct Sky {
     direct: RenderPipeline,
+    direct_env: RenderPipeline,
     march: RenderPipeline,
     composite: RenderPipeline,
     cloud_layout: wgpu::BindGroupLayout,
@@ -623,6 +624,41 @@ impl Sky {
             immediate_size: 0,
         });
         let direct = scene_pipeline("sky", "fs_main", &direct_layout);
+        // Environment cubemap faces render single-sampled with
+        // the direct path, which marches clouds inline along
+        // the face ray instead of sampling the main camera's
+        // reduced cloud target.
+        let direct_env = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky env"),
+            layout: Some(&direct_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let composite = scene_pipeline("sky composite", "fs_composite", &composite_layout);
         let march = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("cloud march"),
@@ -692,6 +728,7 @@ impl Sky {
         });
         let mut sky = Self {
             direct,
+            direct_env,
             march,
             composite,
             cloud_layout,
@@ -869,6 +906,13 @@ impl Sky {
         pass.set_pipeline(&self.march);
         pass.set_bind_group(0, camera_bind, &[]);
         pass.set_bind_group(1, &history.bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Draw sky and inline-marched clouds into an environment
+    /// cubemap face. The caller has bound group 0.
+    pub(super) fn draw_env(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.direct_env);
         pass.draw(0..3, 0..1);
     }
 

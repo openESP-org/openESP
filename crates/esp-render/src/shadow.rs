@@ -11,8 +11,9 @@ use wgpu::{Device, RenderPipeline, TextureFormat};
 const SHADOW_SIZE: u32 = 2048;
 const SHADOW_RADIUS: f32 = 190.0;
 
-/// Camera bind group layout: the uniform plus the shadow map, so
-/// every pipeline that binds the camera can receive shadows.
+/// Camera bind group layout: the uniform, the shadow map and
+/// the environment cubemap, so every pipeline that binds the
+/// camera can receive shadows and reflect the world.
 pub(super) fn camera_layout(device: &Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("camera"),
@@ -43,6 +44,22 @@ pub(super) fn camera_layout(device: &Device) -> wgpu::BindGroupLayout {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::Cube,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ],
     })
 }
@@ -53,6 +70,8 @@ pub(super) fn camera_bind(
     buffer: &wgpu::Buffer,
     shadow_view: &wgpu::TextureView,
     shadow_sampler: &wgpu::Sampler,
+    env_view: &wgpu::TextureView,
+    env_sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("camera"),
@@ -69,6 +88,14 @@ pub(super) fn camera_bind(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(shadow_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(env_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(env_sampler),
             },
         ],
     })

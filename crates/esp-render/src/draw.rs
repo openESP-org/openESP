@@ -12,7 +12,7 @@ pub(super) fn make_draw(
         vertices,
         indices,
         transform,
-        uniform,
+        mut uniform,
         blended,
         node,
         pipeline,
@@ -24,6 +24,13 @@ pub(super) fn make_draw(
         reflection_map,
         fresnel_map,
     } = data;
+    if blended {
+        // Flag bit the material shader reads as blended: glow
+        // planes and glass must not answer floodlights and env
+        // like solid paint, or authored light cones turn into
+        // grey quads with hard edges at night.
+        uniform.surface[3] += 2048.0;
+    }
     let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("draw"),
         contents: bytemuck::bytes_of(&uniform),

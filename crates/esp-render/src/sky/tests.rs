@@ -1131,19 +1131,7 @@ fn geometry_samples_cloud_target_offscreen() {
     });
     // Explicit layouts matching the renderer, so the sky cloud bind
     // group is compatible with the geometry pipeline.
-    let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: None,
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        }],
-    });
+    let camera_layout = crate::shadow::camera_layout(device);
     let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
         entries: &[
@@ -1252,14 +1240,17 @@ fn geometry_samples_cloud_target_offscreen() {
         multiview_mask: None,
         cache: None,
     });
-    let plane_camera_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &camera_layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: offscreen.buffer.as_entire_binding(),
-        }],
-    });
+    let (shadow_view, shadow_sampler) = crate::shadow::dummy_shadow(device);
+    let (env_view, env_sampler) = crate::env::dummy_cube(device);
+    let plane_camera_bind = crate::shadow::camera_bind(
+        device,
+        &camera_layout,
+        &offscreen.buffer,
+        &shadow_view,
+        &shadow_sampler,
+        &env_view,
+        &env_sampler,
+    );
     let white = device
         .create_texture(&wgpu::TextureDescriptor {
             label: None,

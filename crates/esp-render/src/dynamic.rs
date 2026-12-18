@@ -19,7 +19,8 @@ pub(super) struct DynamicModel {
 
 pub(super) struct Uploader {
     pub(super) pipelines: Vec<wgpu::RenderPipeline>,
-    indices: HashMap<PipelineKey, usize>,
+    indices: HashMap<(PipelineKey, u32), usize>,
+    keys: Vec<PipelineKey>,
     textures: HashMap<String, (wgpu::TextureView, bool, bool, bool)>,
     pub(super) panels: HashMap<String, wgpu::Texture>,
     layout: wgpu::PipelineLayout,
@@ -43,6 +44,7 @@ impl Uploader {
         let mut uploader = Self {
             pipelines: Vec::new(),
             indices: HashMap::new(),
+            keys: Vec::new(),
             textures: HashMap::new(),
             panels: HashMap::new(),
             layout,
@@ -56,7 +58,26 @@ impl Uploader {
     }
 
     pub(super) fn pipeline(&mut self, device: &wgpu::Device, key: PipelineKey) -> Result<usize> {
-        if let Some(&index) = self.indices.get(&key) {
+        self.pipeline_samples(device, key, self.sample_count)
+    }
+
+    /// Same material pipeline at another MSAA count, for the
+    /// environment cubemap faces which render single-sampled
+    /// whatever the main pass uses.
+    /// Single-sample variant of an existing pipeline index, for
+    /// environment cubemap faces.
+    pub(super) fn env_pipeline(&mut self, device: &wgpu::Device, index: usize) -> Result<usize> {
+        let key = self.keys[index];
+        self.pipeline_samples(device, key, 1)
+    }
+
+    pub(super) fn pipeline_samples(
+        &mut self,
+        device: &wgpu::Device,
+        key: PipelineKey,
+        samples: u32,
+    ) -> Result<usize> {
+        if let Some(&index) = self.indices.get(&(key, samples)) {
             return Ok(index);
         }
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -89,7 +110,7 @@ impl Uploader {
                 bias: Default::default(),
             }),
             multisample: wgpu::MultisampleState {
-                count: self.sample_count,
+                count: samples,
                 ..Default::default()
             },
             fragment: Some(wgpu::FragmentState {
@@ -107,7 +128,8 @@ impl Uploader {
         });
         let index = self.pipelines.len();
         self.pipelines.push(pipeline);
-        self.indices.insert(key, index);
+        self.keys.push(key);
+        self.indices.insert((key, samples), index);
         Ok(index)
     }
 

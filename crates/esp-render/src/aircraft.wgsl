@@ -36,6 +36,11 @@ struct Draw {
     surface2: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
+// Sun shadow map and dynamic environment cubemap, bound with
+// the camera. shadow.wgsl declares the shadow pair; the cube
+// is declared here where env_colour samples it.
+@group(0) @binding(3) var env_cube: texture_cube<f32>;
+@group(0) @binding(4) var env_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: Draw;
 @group(1) @binding(1) var diffuse_texture: texture_2d<f32>;
 @group(1) @binding(2) var texture_sampler: sampler;
@@ -176,12 +181,31 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
         * vec3(1.0 + 0.04 * coarse, 1.0, 1.0 - 0.04 * coarse);
 }
 
-// Analytic environment probe: sky gradient, horizon haze, ground
-// bounce and a sun lobe, blurred toward the hemisphere average as
-// roughness rises. This is the reflection every dry surface was
-// missing; a rendered cubemap can replace the probe later without
-// changing the material code that consumes it.
+// Environment reflection. The dynamic cubemap at the aircraft
+// carries the real world: terminal, apron, runway, terrain,
+// clouds and sky, mip-blurred by roughness. The analytic probe
+// underneath it is the fallback before the cube is ready and
+// keeps the tight sun lobe the 128 pixel cube cannot hold.
+// camera.gi_sky.w is the cube blend, gi_ground.w the mip count.
 fn env_colour(reflected: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let analytic = env_analytic(reflected, roughness);
+    let blend = camera.gi_sky.w;
+    if blend <= 0.001 {
+        return analytic;
+    }
+    let mip = roughness * roughness * camera.gi_ground.w;
+    let cube = textureSampleLevel(env_cube, env_sampler, reflected, mip).rgb;
+    // Keep the analytic sun glint: at low roughness the cube sun
+    // is a few texels wide and mip blur spreads it into haze.
+    let sun = normalize(camera.sun.xyz);
+    let mu = max(dot(reflected, sun), 0.0);
+    let glint = vec3(1.0, 0.95, 0.88)
+        * pow(mu, mix(900.0, 24.0, roughness))
+        * mix(2.6, 0.35, roughness) * daylight_factor(camera.sun.y);
+    return mix(analytic, cube + glint, blend);
+}
+
+fn env_analytic(reflected: vec3<f32>, roughness: f32) -> vec3<f32> {
     let daylight = daylight_factor(camera.sun.y);
     let up = clamp(reflected.y * 0.5 + 0.5, 0.0, 1.0);
     var colour = mix(camera.gi_ground.rgb, camera.gi_sky.rgb, pow(up, 1.6));
@@ -231,8 +255,20 @@ fn map_uv(uv: vec2<f32>, flip_bit: f32) -> vec2<f32> {
 // and aggregate grain, all world anchored and footprint faded.
 // Returns albedo multiplier and a roughness offset so the sun
 // specular breaks up instead of sheeting over a flat grey sheet.
+// Low-frequency warp so slab joints wander like poured
+// concrete instead of ruling a perfect graph-paper grid across
+// the apron. Shared by both pavement paths so albedo and
+// roughness joints line up.
+fn slab_warp(world_xz: vec2<f32>) -> vec2<f32> {
+    let warp = vec2(
+        ground_noise(world_xz / 23.0 + vec2(3.0, 17.0)),
+        ground_noise(world_xz / 27.0 + vec2(29.0, 5.0)),
+    ) - 0.5;
+    return world_xz + warp * 2.4;
+}
+
 fn pavement_breakup(position: vec3<f32>) -> vec2<f32> {
-    let world_xz = position.xz + camera.ground.xy;
+    let world_xz = slab_warp(position.xz + camera.ground.xy);
     let footprint = length(fwidth(world_xz));
     var albedo = 1.0;
     var rough_offset = 0.0;
@@ -246,7 +282,7 @@ fn pavement_breakup(position: vec3<f32>) -> vec2<f32> {
     // Per-slab tone shift, so neighbouring slabs differ like
     // poured concrete sections do.
     let slab_tone = ground_noise(floor(slab) * 0.37 + vec2(11.0));
-    albedo *= 0.965 + slab_tone * 0.07;
+    albedo *= 0.945 + slab_tone * 0.11;
     // Tire wear and rubber deposits in broad streaks.
     let wear = ground_noise(world_xz / 13.0 + vec2(47.0, 3.0));
     albedo *= 1.0 - smoothstep(0.58, 0.85, wear) * 0.20;
@@ -270,7 +306,8 @@ fn pavement_breakup(position: vec3<f32>) -> vec2<f32> {
 // stand distance and fade out with pixel footprint so they do
 // not alias from altitude.
 fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
-    let world_xz = position.xz + camera.ground.xy;
+    let raw_xz = position.xz + camera.ground.xy;
+    let world_xz = slab_warp(raw_xz);
     let footprint = length(fwidth(world_xz));
     var result = colour;
     // Aggregate and staining, mean preserving.
@@ -284,7 +321,16 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
     let slab = vec2(7.5, 7.5);
     let cell = floor(world_xz / slab);
     let tone = precipitation_hash(cell);
-    result *= 0.97 + 0.06 * tone;
+    result *= 0.94 + 0.11 * tone;
+    // Occasional replacement slab poured years later, darker
+    // and cooler than its neighbours.
+    if tone > 0.93 {
+        result *= vec3(0.82, 0.84, 0.88);
+    }
+    // Hairline cracks wandering across slabs.
+    let crack = abs(ground_noise(raw_xz / 5.3 + vec2(61.0)) - 0.5);
+    let crack_fade = 1.0 - smoothstep(0.08, 0.5, footprint);
+    result *= 1.0 - (1.0 - smoothstep(0.0, 0.012, crack)) * 0.10 * crack_fade;
     let local = abs(fract(world_xz / slab) - 0.5) * slab;
     let edge = 3.75 - max(local.x, local.y);
     let joint_width = max(0.02, footprint * 0.6);
@@ -338,7 +384,7 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
                 colour.a);
         }
     }
-    let alpha = colour.a;
+    var alpha = colour.a;
     let threshold = draw.settings.z;
     var passes = true;
     switch u32(draw.settings.w) {
@@ -352,6 +398,20 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         default: {}
     }
     if !passes { discard; }
+    // Authored light-cone and glow planes: blended scenery
+    // quads whose texture gradient does not reach zero at the
+    // border, so the rectangle shows against sky and apron.
+    // Fade the last tenth of the quad to nothing. Only single
+    // quads in unit UV space qualify; tiled glass is untouched.
+    if surface_flag(2048.0) && alpha < 0.98
+        && draw.settings.y < 5.5
+        && all(input.uv > vec2(-0.01)) && all(input.uv < vec2(1.01)) {
+        let edge = min(min(input.uv.x, 1.0 - input.uv.x),
+            min(input.uv.y, 1.0 - input.uv.y));
+        let fade = smoothstep(0.0, 0.20, edge);
+        alpha *= fade;
+        colour = vec4(colour.rgb * fade, alpha);
+    }
     if draw.settings.y > 0.0 && draw.settings.y < 1.5 {
         let distance = abs(fract(input.uv - 0.5) - 0.5);
         let width = max(fwidth(input.uv), vec2(0.0001));
@@ -523,6 +583,11 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
             coat *= 0.25;
         }
     }
+    let blended = surface_flag(2048.0);
+    if blended {
+        env_strength *= alpha;
+        coat = 0.0;
+    }
     let ambient_scale = select(1.0, draw.surface.z, draw.surface.z > 0.001);
     // Contact and cavity darkening on ambient only: downward and
     // grazing surfaces gather less sky, which seats objects on
@@ -540,8 +605,11 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
             vec2(nv, 0.5)).rgb;
         fresnel = clamp(ramp, vec3(0.0), vec3(1.0));
     }
-    let sun_specular = ggx_specular(n, view, sun_dir, roughness, f0)
+    var sun_specular = ggx_specular(n, view, sun_dir, roughness, f0)
         + coat * ggx_specular(n, view, sun_dir, 0.12, vec3(0.04));
+    if blended {
+        sun_specular *= alpha;
+    }
     let diffuse_brdf = (vec3(1.0) - fresnel) * (1.0 - metal)
         * colour.rgb / 3.14159265;
     // Direct sun keeps the calibrated diffuse level the grade was
@@ -624,12 +692,12 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
                     normalize(vec3(ripple.x, 1.0, ripple.y)),
                     puddle,
                 ));
-                lit *= 1.0 - 0.30 * puddle;
+                lit *= 1.0 - 0.45 * puddle;
             }
         }
         let view = normalize(-input.camera_relative_position);
         let fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(surface_n, view), 0.0), 5.0);
-        let reflectivity = water + wet * 0.8 + puddle * 0.9;
+        let reflectivity = min(water + wet * 0.55 + puddle * 0.6, 0.95);
         let sun_half = normalize(normalize(camera.sun.xyz) + view);
         let shininess = mix(mix(48.0, 320.0, puddle), 260.0, water);
         let glint = pow(max(dot(surface_n, sun_half), 0.0), shininess);
@@ -642,10 +710,15 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
             lit += vec3(0.55, 0.65, 0.85) * moon_glint * fresnel * reflectivity
                 * camera.moon.w * night * 0.45;
         }
-        // Sky reflection at grazing angles, the wet sheen that
-        // makes pavement read as soaked even away from the sun.
+        // Reflected world at grazing angles: the env cubemap
+        // at the aircraft puts terminal, masts and sky into
+        // puddles and wet pavement, the planar-reflection look
+        // without a mirrored scene pass. Roughness follows
+        // puddle coverage so standing water mirrors and damp
+        // concrete only sheens.
         let reflected = reflect(-view, surface_n);
-        lit += haze_colour(reflected) * fresnel * reflectivity * mix(0.55, 0.95, puddle);
+        lit += env_colour(reflected, mix(0.38, 0.05, max(puddle, water)))
+            * fresnel * reflectivity * mix(0.30, 0.50, max(puddle, water));
         // Lamp streaks: rough wet asphalt smears a floodlight
         // toward the camera. Anisotropic specular with the
         // half-vector stretched along the view azimuth gives the
@@ -839,8 +912,12 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         if distance < 0.001 || distance >= light[0].w { continue; }
         let direction = offset / distance;
         let cone = select(smoothstep(light[1].w, light[3].x, dot(-direction, light[1].xyz)), 1.0, light[3].z > 0.5);
-        let edge = pow(max(1.0 - distance / light[0].w, 0.0), 2.0);
-        let falloff = edge / pow(max(distance, 1.0), light[3].y);
+        // Pool shaping: a cubic edge and a softened near field
+        // keep the pool bright at the stand and falling to
+        // dark between masts, instead of one even sheet of
+        // light across the whole apron.
+        let edge = pow(max(1.0 - distance / light[0].w, 0.0), 3.0);
+        let falloff = edge / pow(max(distance, 6.0), light[3].y);
         // Wrap term: floodlight scatter and bounce lift the
         // fuselage side facing away from the mast a little,
         // instead of a hard terminator to pure black.
@@ -853,11 +930,21 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
             + coat * ggx_specular(n, view, direction, 0.12, vec3(0.04));
         var response = colour.rgb * (1.0 - metal)
             + lamp_specular * 3.14159265;
+        if blended {
+            response *= alpha;
+        }
         lit += response * light[2].rgb * light[2].w * diffuse / 12.56637;
     }
     let fogged = weather_fog(weather_volume(lit, input.camera_relative_position, input.position.xy), input.camera_relative_position);
     let in_cockpit = camera.world.w > 0.5 && draw.settings.y < 0.5;
     var result = fogged;
     if !in_cockpit { result = precipitation(result, input.position.xy); }
-    return vec4(photo_grade(result), colour.a);
+    // Scene alpha above 1 encodes the authored specular bloom
+    // floor for the bloom extraction pass. Only near-opaque
+    // pixels carry it, so blended materials keep real alpha.
+    var out_alpha = colour.a;
+    if colour.a > 0.99 && draw.surface2.y > 0.001 {
+        out_alpha = 1.0 + clamp(draw.surface2.y, 0.0, 1.0);
+    }
+    return vec4(photo_grade(result), out_alpha);
 }

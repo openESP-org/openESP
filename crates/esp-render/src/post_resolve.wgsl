@@ -47,8 +47,20 @@ struct PostFragment {
         let clamped = clamp(history, centre - extent, centre + extent);
         blended = mix(current, clamped, weight);
     }
+    // SSAO and bloom apply to the display frame only, never to
+    // history, or occlusion and glow would accumulate through
+    // the temporal blend. AO is luminance-gated: it occludes
+    // ambient gathering, so sunlit and lamp-lit pixels keep
+    // their light while contact areas darken.
+    let ao = textureSample(ao_texture, post_sampler, input.uv).r;
+    let luminance = dot(blended, vec3(0.2126, 0.7152, 0.0722));
+    let gate = 1.0 / (1.0 + luminance * 1.4);
+    var display = blended
+        * (1.0 - (1.0 - ao) * post_params2.x * gate);
+    display += textureSample(bloom_texture, post_sampler, input.uv).rgb
+        * post_params.w;
     var out: PostFragment;
-    out.display = vec4(photo_grade_apply(blended), 1.0);
+    out.display = vec4(photo_grade_apply(display), 1.0);
     out.history = vec4(blended, 1.0);
     return out;
 }

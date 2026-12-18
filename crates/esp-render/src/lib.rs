@@ -14,6 +14,7 @@ pub mod camera;
 mod draw;
 mod dynamic;
 mod effects;
+mod env;
 mod grass;
 mod ground;
 mod material;
@@ -156,6 +157,9 @@ pub struct Renderer {
     pub cockpit_eye: Option<DVec3>,
     scene_overlay: overlay::SceneOverlay,
     post: post::Post,
+    env: env::EnvProbe,
+    env_buffers: Vec<wgpu::Buffer>,
+    env_binds: Vec<wgpu::BindGroup>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -332,7 +336,7 @@ fn apron_floodlights(
     let night = 1.0 - sky::daylight_factor(sun_y);
     let parked = (1.0 - (speed / 4.0).clamp(0.0, 1.0))
         * (1.0 - ((origin.y as f32 - 6.0) / 14.0).clamp(0.0, 1.0));
-    let intensity = 3800.0 * night.powf(1.5) * parked;
+    let intensity = 3900.0 * night.powf(1.5) * parked;
     if intensity < 50.0 {
         return;
     }
@@ -353,10 +357,10 @@ fn apron_floodlights(
         *slot = [
             // Wide pools: a 70 m cutoff left scenery concrete
             // strips pure black against the lit fallback apron.
-            [position.x, position.y, position.z, 150.0],
+            [position.x, position.y, position.z, 130.0],
             [0.0, -1.0, 0.0, 1.0],
             [colour[0], colour[1], colour[2], intensity],
-            [1.0, 1.5, 1.0, 0.0],
+            [1.0, 1.65, 1.0, 0.0],
         ];
     }
 }
@@ -684,13 +688,43 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let shadow = shadow::Shadow::new(&device, &draw_layout, &camera_buffer);
+        let env = env::EnvProbe::new(&device);
         let camera_bind = shadow::camera_bind(
             &device,
             &camera_layout,
             &camera_buffer,
             shadow.view(),
             shadow.sampler(),
+            env.cube_view(),
+            env.sampler(),
         );
+        // Environment faces bind a dummy cube: binding the real
+        // cube while rendering into it would be a feedback loop,
+        // and the face uniform zeroes the cube blend anyway.
+        // One uniform and bind group per face: queue writes land
+        // before the encoder submits, so faces sharing a buffer
+        // would all render with the last face matrix written.
+        let (env_dummy_view, env_dummy_sampler) = env::dummy_cube(&device);
+        let mut env_buffers = Vec::new();
+        let mut env_binds = Vec::new();
+        for _ in 0..6 {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("env camera"),
+                size: size_of::<sky::CameraUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            env_binds.push(shadow::camera_bind(
+                &device,
+                &camera_layout,
+                &buffer,
+                shadow.view(),
+                shadow.sampler(),
+                &env_dummy_view,
+                &env_dummy_sampler,
+            ));
+            env_buffers.push(buffer);
+        }
         let aero = aero::Aero::new(&device, &camera_layout, config.format, sample_count);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -1071,6 +1105,7 @@ impl Renderer {
             config.format,
             config.width,
             config.height,
+            sample_count,
         );
         let depth = depth_target(&device, &config, sample_count);
         let multisampled_color = color_target(&device, &config, sample_count);
@@ -1121,6 +1156,9 @@ impl Renderer {
             cockpit_eye,
             scene_overlay,
             post,
+            env,
+            env_buffers,
+            env_binds,
         })
     }
 
@@ -1261,6 +1299,12 @@ impl Renderer {
             self.camera_velocity,
         );
         self.previous_camera = Some((camera.position, weather.simulation_seconds));
+        // Spawning into rain means it has already been raining:
+        // the apron starts soaked instead of drying in over the
+        // first twenty seconds of the session.
+        if dt == 0.0 && weather.precipitation[0] > 0.02 {
+            self.wetness = (weather.precipitation[0] as f32).clamp(0.0, 1.0);
+        }
         self.wetness = update_wetness(self.wetness, weather.precipitation[0], dt);
         // Drops move with the wind and fall; relative to the camera
         // they also carry the aircraft's own motion, which is what
@@ -1380,6 +1424,10 @@ impl Renderer {
             height_above,
             coverage,
         );
+        // Environment cubemap blend and mip count ride in the
+        // unused w components of the GI probe fields.
+        camera_uniform.gi_sky[3] = self.env.blend();
+        camera_uniform.gi_ground[3] = (env::ENV_MIPS - 1) as f32;
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera_uniform));
         if let Some(effects) = &mut self.effects {
@@ -1484,6 +1532,112 @@ impl Renderer {
         }
         self.sky
             .march_clouds(&mut encoder, &self.camera_bind, has_clouds);
+        // Screenshots render every face in one frame so a
+        // two-frame capture still reflects the world.
+        let faces = if screenshot.is_some() { 6 } else { 1 };
+        for _ in 0..faces {
+            // Dynamic environment cubemap: one face per frame at
+            // the aircraft, sky and inline-marched clouds plus the
+            // opaque world (terrain, runway, apron, buildings,
+            // traffic), never the aircraft itself. Paint and glass
+            // sample it next frame; six frames to a full refresh.
+            {
+                let probe_offset =
+                    (self.aircraft_origin + DVec3::new(0.0, 2.0, 0.0) - camera.position).as_vec3();
+                let (face, face_matrix) = self.env.next_face(probe_offset);
+                let mut env_uniform = camera_uniform;
+                env_uniform.view_projection = face_matrix.to_cols_array_2d();
+                env_uniform.inverse_view_projection = face_matrix.inverse().to_cols_array_2d();
+                env_uniform.sun[3] = (weather.origin_msl + self.aircraft_origin.y + 2.0) as f32;
+                // No cube sampling inside the cube, no reduced cloud
+                // target from the main camera, no cockpit veil, no
+                // rainbow or halo optics, no windshield rain.
+                env_uniform.gi_sky[3] = 0.0;
+                env_uniform.temporal = [0.0; 4];
+                env_uniform.world[3] = 0.0;
+                env_uniform.effects[0] = 0.0;
+                env_uniform.effects[2] = 0.0;
+                env_uniform.lighting[2] = 0.0;
+                self.queue.write_buffer(
+                    &self.env_buffers[face],
+                    0,
+                    bytemuck::bytes_of(&env_uniform),
+                );
+                let mut env_pipelines: HashMap<usize, usize> = HashMap::new();
+                let mut env_draws: Vec<&Draw> = Vec::new();
+                // Photo tiles stay out: hundreds of draws for
+                // ground detail a 128 pixel reflection cannot
+                // resolve, and the ground plane covers the same
+                // apron and fields at probe scale.
+                env_draws.push(&self.ground);
+                env_draws.extend(self.terrain_draws.iter());
+                env_draws.extend(self.runway.iter());
+                env_draws.extend(self.objects.iter());
+                env_draws.extend(self.placement_statics.iter());
+                for dynamic in &self.dynamic {
+                    env_draws.extend(dynamic.draws.iter().filter(|d| d.visible && !d.blended));
+                }
+                for draw in &env_draws {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        env_pipelines.entry(draw.pipeline)
+                    {
+                        let variant = self.uploader.env_pipeline(&self.device, draw.pipeline)?;
+                        entry.insert(variant);
+                    }
+                }
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("environment face"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: self.env.face_view(face),
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: self.env.depth_view(),
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(0.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_bind_group(0, &self.env_binds[face], &[]);
+                    self.sky.draw_env(&mut pass);
+                    pass.set_bind_group(2, self.sky.cloud_bind(), &[]);
+                    for draw in env_draws {
+                        if !draw.visible || draw.count == 0 {
+                            continue;
+                        }
+                        pass.set_pipeline(&self.uploader.pipelines[env_pipelines[&draw.pipeline]]);
+                        pass.set_bind_group(1, &draw.bind, &[]);
+                        pass.set_vertex_buffer(0, draw.vertices.slice(..));
+                        pass.set_index_buffer(draw.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..draw.count, 0, 0..1);
+                    }
+                }
+                self.env.finish_face(&self.device, &mut encoder, face);
+            }
+            if faces > 1 {
+                // Screenshot captures refresh every face in one
+                // frame. Submit and wait per face so a software
+                // rasterizer does not hold six scene renders of
+                // command state in memory at once.
+                let done = std::mem::replace(
+                    &mut encoder,
+                    self.device.create_command_encoder(&Default::default()),
+                );
+                self.queue.submit([done.finish()]);
+                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            }
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("aircraft scene"),
@@ -1615,6 +1769,7 @@ impl Renderer {
             &mut encoder,
             &self.camera_bind,
             &view,
+            &self.depth,
             self.config.width,
             self.config.height,
         );
@@ -1720,7 +1875,8 @@ fn depth_target(
             sample_count,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // SSAO in the post pass samples the scene depth.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         })
         .create_view(&Default::default())

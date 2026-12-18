@@ -53,16 +53,19 @@ struct VertexOutput {
     let texel = textureSample(image, image_sampler, input.uv);
     let alpha = select(texel.a * sprite.colour.a, sprite.colour.a, sprite.right.w > 0.5);
     var colour = texel.rgb * sprite.colour.rgb;
-    // Analytic glare halo: a real lamp at dusk or night blooms
-    // in the eye and in a camera long before it blooms in a
-    // renderer with no HDR target. Radial falloff around the
-    // sprite centre, gated by darkness so noon stays clean.
-    // This is the placeholder for pyramid bloom over HDR.
+    // Lamp core glow. The HDR bloom pyramid does the wide
+    // skirt now; this only lifts the sprite centre, windowed
+    // to zero at the quad edge so the billboard rectangle
+    // never shows as a grey card against the night sky.
     let night = 1.0 - smoothstep(-0.10, 0.18, camera.sun.y);
+    var out_alpha = alpha;
     if night > 0.01 {
         let d = length(input.uv - vec2(0.5)) * 2.0;
-        let halo = exp(-d * d * 5.5) * 0.55 + exp(-d * d * 1.6) * 0.16;
+        let window = pow(clamp(1.0 - d * d, 0.0, 1.0), 2.0);
+        let halo = (exp(-d * d * 5.5) * 0.30 + exp(-d * d * 1.6) * 0.07)
+            * window;
         colour += sprite.colour.rgb * halo * night * sprite.colour.a;
+        out_alpha = clamp(alpha + halo * night * sprite.colour.a, 0.0, 1.0);
     }
-    return vec4(colour, alpha);
+    return vec4(colour, out_alpha);
 }

@@ -581,12 +581,15 @@ mod tests {
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             let (shadow_view, shadow_sampler) = crate::shadow::dummy_shadow(&device);
+            let (env_view, env_sampler) = crate::env::dummy_cube(&device);
             let camera_bind = crate::shadow::camera_bind(
                 &device,
                 &pipeline.get_bind_group_layout(0),
                 &camera_buffer,
                 &shadow_view,
                 &shadow_sampler,
+                &env_view,
+                &env_sampler,
             );
             let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                 address_mode_u: wgpu::AddressMode::Repeat,
@@ -1184,12 +1187,15 @@ mod tests {
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             let (shadow_view, shadow_sampler) = crate::shadow::dummy_shadow(&device);
+            let (env_view, env_sampler) = crate::env::dummy_cube(&device);
             let camera_bind = crate::shadow::camera_bind(
                 &device,
                 &pipeline.get_bind_group_layout(0),
                 &camera_buffer,
                 &shadow_view,
                 &shadow_sampler,
+                &env_view,
+                &env_sampler,
             );
             let corners = [(-200.0, 2.0), (200.0, 2.0), (200.0, 400.0), (-200.0, 400.0)];
             let vertices: Vec<Vertex> = corners
