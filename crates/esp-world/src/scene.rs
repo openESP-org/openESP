@@ -18,6 +18,8 @@ pub struct FetchJob {
     pub distance_m: f64,
 }
 
+pub type FetchOutcome = (HashMap<(String, TileId), Vec<u8>>, Vec<String>);
+
 /// Nearest-first fetch queue with dedupe. Processing is budgeted so
 /// a frame never stalls on the network; cache hits are free.
 #[derive(Default)]
@@ -53,7 +55,7 @@ impl FetchQueue {
         cache: &mut RollingCache,
         budget: usize,
         offline: bool,
-    ) -> (HashMap<(String, TileId), Vec<u8>>, Vec<String>) {
+    ) -> FetchOutcome {
         let mut jobs: Vec<_> = self.jobs.drain(..).collect();
         jobs.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
         let mut done = HashMap::new();
@@ -207,8 +209,7 @@ pub fn buildings_from_geojson(
             .unwrap_or(8.0)
             .clamp(2.0, 400.0);
         let geometry = feature.get("geometry").unwrap_or(feature);
-        let polygons: Vec<Vec<[f64; 2]>> = match geometry.get("type").and_then(|v| v.as_str())
-        {
+        let polygons: Vec<Vec<[f64; 2]>> = match geometry.get("type").and_then(|v| v.as_str()) {
             Some("Polygon") => geometry
                 .get("coordinates")
                 .and_then(|v| v.as_array())
@@ -490,7 +491,7 @@ pub fn build_scene(
             let mut height = height_at(east, north);
             let is_water = !synthetic && height <= 0.5;
             if is_water {
-                height = height.max(-2.0).min(0.0);
+                height = height.clamp(-2.0, 0.0);
                 water += 1;
             }
             if let Some(flatten) = flatten {
