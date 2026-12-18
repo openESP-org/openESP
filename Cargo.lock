@@ -1146,6 +1146,7 @@ dependencies = [
  "fontdb",
  "image",
  "rquickjs",
+ "serde_json",
  "tempfile",
  "wasmtime",
  "wasmtime-wasi",

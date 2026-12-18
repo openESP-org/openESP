@@ -13,10 +13,17 @@ fn main() -> anyhow::Result<()> {
         let package = Path::new(&args[1]);
         let html = Path::new(&args[2]);
         let mut instrument = HtmlInstrument::load(package, html, 512, 512)?;
-        instrument
-            .bank
-            .borrow_mut()
-            .set_number('A', "AIRSPEED INDICATED", 250.0);
+        {
+            let mut bank = instrument.bank.borrow_mut();
+            bank.set_number('A', "AIRSPEED INDICATED", 250.0);
+            bank.set_number('L', "A32NX_ELEC_DC_ESS_BUS_IS_POWERED", 1.0);
+            bank.set_number('L', "A32NX_ELEC_DC_HOT_1_BUS_IS_POWERED", 1.0);
+            bank.set_number('L', "A32NX_ELEC_DC_2_BUS_IS_POWERED", 1.0);
+            bank.set_number('E', "ABSOLUTE TIME", 3600.0);
+            bank.set_number('E', "ZULU TIME", 12.0 * 3600.0 + 34.0 * 60.0);
+            bank.set_number('E', "TIME OF DAY", 1.0);
+            bank.set_number('L', "A32NX_OVHD_INTLT_ANN", 1.0);
+        }
         for _ in 0..30 {
             if let Err(error) = instrument.update(0.016) {
                 println!("update error: {error:#}");
@@ -24,6 +31,16 @@ fn main() -> anyhow::Result<()> {
             }
         }
         println!("lit pixels: {}", instrument.canvas.lit_pixels());
+        if let Some(out) = args.get(3) {
+            let mut image = image::RgbaImage::new(512, 512);
+            for y in 0..512 {
+                for x in 0..512 {
+                    image.put_pixel(x, y, image::Rgba(instrument.canvas.pixel(x, y)));
+                }
+            }
+            image.save(out)?;
+            println!("wrote {out}");
+        }
         for line in instrument.log() {
             println!("{line}");
         }

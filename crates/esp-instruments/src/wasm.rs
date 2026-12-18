@@ -65,7 +65,9 @@ pub struct HostState {
     system_events: Vec<(i32, String)>,
     commbus: HashMap<String, i32>,
     pub commbus_calls: Vec<(String, Vec<u8>)>,
-    dispatch_callback: Option<i32>,
+    dispatch_callback: Option<(i32, i32)>,
+    dispatch_open_sent: bool,
+    system_events_sent: Vec<i32>,
     nvg_color: [u8; 4],
     nvg_path: Vec<(f32, f32, f32, f32)>,
     wasi: WasiP1Ctx,
@@ -85,7 +87,7 @@ pub struct WasmModule {
     instance: Instance,
     gauge: Option<String>,
     time: f64,
-    scratch: Option<i32>,
+    scratch: Option<(i32, i32)>,
     pub name: String,
 }
 
@@ -148,6 +150,8 @@ impl WasmModule {
             commbus: HashMap::new(),
             commbus_calls: Vec::new(),
             dispatch_callback: None,
+            dispatch_open_sent: false,
+            system_events_sent: Vec::new(),
             nvg_color: [255, 255, 255, 255],
             nvg_path: Vec::new(),
             wasi: wasi.build_p1(),
@@ -379,7 +383,14 @@ impl WasmModule {
     }
 
     fn scratch(&mut self, size: i32) -> Result<i32> {
-        if let Some(ptr) = self.scratch {
+        // The buffer is reused across install, draw and dispatch,
+        // so it must grow: writing a dispatch payload larger than
+        // the 64 byte install struct into the old allocation
+        // corrupts the guest heap and later call_indirect traps
+        // on a null table element (FBW systems.wasm).
+        if let Some((ptr, capacity)) = self.scratch
+            && capacity >= size
+        {
             return Ok(ptr);
         }
         let Some(malloc) = self.instance.get_func(&mut self.store, "malloc") else {
@@ -388,7 +399,7 @@ impl WasmModule {
         let mut results = [Val::I32(0)];
         malloc.call(&mut self.store, &[Val::I32(size)], &mut results)?;
         let ptr = results[0].unwrap_i32();
-        self.scratch = Some(ptr);
+        self.scratch = Some((ptr, size));
         Ok(ptr)
     }
 
@@ -411,15 +422,35 @@ impl WasmModule {
     }
 
     fn deliver_dispatch(&mut self) -> Result<()> {
-        let Some(callback_index) = self.store.data().dispatch_callback else {
+        let Some((callback_index, dispatch_context)) = self.store.data().dispatch_callback else {
             return Ok(());
         };
         let requests = self.store.data().requests.clone();
         let system_events = self.store.data().system_events.clone();
         let mut payloads: Vec<Vec<u8>> = Vec::new();
+        if !self.store.data().dispatch_open_sent {
+            // SIMCONNECT_RECV_OPEN must arrive before data or
+            // events; guests initialize their handler tables on
+            // it and trap on uninitialized entries without it.
+            let mut buf = vec![0u8; 24 + 256 + 32];
+            let total = buf.len() as i32;
+            put_i32(&mut buf, 0, total);
+            put_i32(&mut buf, 4, 6);
+            put_i32(&mut buf, 8, 2);
+            buf[12..19].copy_from_slice(b"openESP");
+            put_i32(&mut buf, 12 + 256, 1);
+            put_i32(&mut buf, 12 + 256 + 16, 6);
+            payloads.push(buf);
+            self.store.data_mut().dispatch_open_sent = true;
+        }
         for (event_id, _name) in &system_events {
+            if self.store.data().system_events_sent.contains(event_id) {
+                continue;
+            }
+            self.store.data_mut().system_events_sent.push(*event_id);
             let mut buf = vec![0u8; 24];
             put_i32(&mut buf, 0, 24);
+            put_i32(&mut buf, 4, 6);
             put_i32(&mut buf, 8, 4);
             put_i32(&mut buf, 16, *event_id);
             payloads.push(buf);
@@ -477,17 +508,35 @@ impl WasmModule {
                     }
                 }
             }
-            let header = 40usize;
+            // SIMCONNECT_RECV_SIMOBJECT_DATA has dwObjectID at
+            // 16 and data at 40; RECV_CLIENT_DATA drops the
+            // object id, data at 36.
+            let header = if request.client_data {
+                36usize
+            } else {
+                40usize
+            };
             let mut buf = vec![0u8; header + data.len()];
             let total = buf.len() as i32;
             put_i32(&mut buf, 0, total);
+            put_i32(&mut buf, 4, 6);
             put_i32(&mut buf, 8, if request.client_data { 16 } else { 8 });
             put_i32(&mut buf, 12, request.request_id);
-            put_i32(&mut buf, 20, request.define_id);
-            put_i32(&mut buf, 36, define_count);
+            if request.client_data {
+                put_i32(&mut buf, 16, request.define_id);
+                put_i32(&mut buf, 32, define_count);
+            } else {
+                put_i32(&mut buf, 20, request.define_id);
+                put_i32(&mut buf, 36, define_count);
+            }
             buf[header..].copy_from_slice(&data);
             payloads.push(buf);
         }
+        // Period ONCE (1) requests deliver a single dispatch.
+        self.store
+            .data_mut()
+            .requests
+            .retain(|request| request.period != 1);
         if payloads.is_empty() {
             return Ok(());
         }
@@ -505,7 +554,11 @@ impl WasmModule {
             let mut results = vec![Val::I32(0); func.ty(&self.store).results().len()];
             func.call(
                 &mut self.store,
-                &[Val::I32(ptr), Val::I32(payload.len() as i32), Val::I32(0)],
+                &[
+                    Val::I32(ptr),
+                    Val::I32(payload.len() as i32),
+                    Val::I32(dispatch_context),
+                ],
                 &mut results,
             )
             .context("simconnect dispatch callback")?;
@@ -883,7 +936,7 @@ fn simconnect(caller: &mut Caller<'_, HostState>, name: &str, args: &[Val], resu
                 .retain(|(known, _)| *known != event_id);
         }
         "SimConnect_CallDispatch" => {
-            caller.data_mut().dispatch_callback = Some(arg_i32(args, 1));
+            caller.data_mut().dispatch_callback = Some((arg_i32(args, 1), arg_i32(args, 2)));
         }
         "SimConnect_GetNextDispatch" => {
             set_result(results, Val::I32(-1));
@@ -924,6 +977,9 @@ fn simconnect(caller: &mut Caller<'_, HostState>, name: &str, args: &[Val], resu
                 period: arg_i32(args, 4),
                 client_data: true,
             };
+            // RequestClientData(handle, clientDataID, requestID,
+            // defineID, period, ...): client data is keyed by
+            // clientDataID here, matching SetClientData.
             let state = caller.data_mut();
             state
                 .requests
@@ -1077,6 +1133,76 @@ mod tests {
         assert!(module.state().canvas.lit_pixels() > 10_000);
         module.mouse(10.0, 10.0, 1).unwrap();
         module.kill().unwrap();
+    }
+
+    #[test]
+    fn simconnect_dispatch_open_then_large_payload() {
+        // Regression: install scratch is 64 bytes, dispatch
+        // payload here is 40 + 32*8 = 296 bytes. Reusing the
+        // small allocation corrupted the guest heap and trapped
+        // call_indirect on a null table element in FBW systems.
+        let mut datums = String::new();
+        for _ in 0..32 {
+            datums.push_str(
+                "(drop (call $add (i32.const 1) (i32.const 7) (i32.const 100) (i32.const 200) (i32.const 4) (f64.const 0) (i32.const 0)))\n",
+            );
+        }
+        let wat = format!(
+            r#"(module
+          (import "env" "register_named_variable" (func $reg (param i32) (result i32)))
+          (import "env" "set_named_variable_value" (func $set (param i32 f64)))
+          (import "env" "SimConnect_Open" (func $open (param i32 i32 i32 i32 i32 i32) (result i32)))
+          (import "env" "SimConnect_AddToDataDefinition" (func $add (param i32 i32 i32 i32 i32 f64 i32) (result i32)))
+          (import "env" "SimConnect_RequestDataOnSimObject" (func $req (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+          (import "env" "SimConnect_CallDispatch" (func $dispatch (param i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (table (export "__indirect_function_table") 2 funcref)
+          (elem (i32.const 1) $callback)
+          (global $bump (mut i32) (i32.const 4096))
+          (global $id (mut i32) (i32.const 0))
+          (global $seen (mut f64) (f64.const 0))
+          (func (export "malloc") (param i32) (result i32)
+            (local $ptr i32)
+            (local.set $ptr (global.get $bump))
+            (global.set $bump (i32.add (global.get $bump)
+              (i32.and (i32.add (local.get 0) (i32.const 15)) (i32.const -16))))
+            (local.get $ptr))
+          (data (i32.const 100) "AIRSPEED INDICATED\00")
+          (data (i32.const 200) "knots\00")
+          (data (i32.const 300) "DISPATCH_SEEN\00")
+          (func $callback (param i32 i32 i32)
+            (global.set $seen (f64.add (global.get $seen)
+              (f64.convert_i32_s (i32.load (i32.add (local.get 0) (i32.const 8))))))
+            (call $set (global.get $id) (global.get $seen)))
+          (func (export "synth_gauge_callback") (param i64 i32 i32) (result i32)
+            (if (i32.eq (local.get 1) (i32.const 2))
+              (then
+                (global.set $id (call $reg (i32.const 300)))
+                (drop (call $open (i32.const 512) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+                {datums}
+                (drop (call $req (i32.const 1) (i32.const 9) (i32.const 7) (i32.const 0) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+                (drop (call $dispatch (i32.const 1) (i32.const 1) (i32.const 0)))))
+            (i32.const 1)))
+        "#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (mut module, _) = WasmModule::load(
+            wat.as_bytes(),
+            "dispatch.wasm",
+            dir.path(),
+            Some("synth"),
+            64,
+            64,
+        )
+        .unwrap();
+        module
+            .state()
+            .bank
+            .set_number('A', "AIRSPEED INDICATED", 250.0);
+        module.update(0.016).unwrap();
+        module.update(0.016).unwrap();
+        // RECV_OPEN (2) once, then SIMOBJECT_DATA (8) per update.
+        assert_eq!(module.state().bank.number('L', "DISPATCH_SEEN"), 18.0);
     }
 
     #[test]

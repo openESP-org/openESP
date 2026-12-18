@@ -189,6 +189,10 @@ impl HtmlInstrument {
         })
     }
 
+    fn eval_string(&mut self, code: &str) -> Option<String> {
+        self.context.with(|ctx| ctx.eval::<String, _>(code).ok())
+    }
+
     fn eval(&mut self, code: &str, name: &str) -> Result<()> {
         self.context.with(|ctx| -> Result<()> {
             ctx.eval::<(), _>(code)
@@ -205,6 +209,7 @@ impl HtmlInstrument {
         );
         self.eval(&code, "update")?;
         self.render();
+        self.draw_js_tree();
         Ok(())
     }
 
@@ -226,6 +231,7 @@ impl HtmlInstrument {
         );
         self.eval(&code, "click")?;
         self.render();
+        self.draw_js_tree();
         Ok(true)
     }
 
@@ -251,6 +257,38 @@ impl HtmlInstrument {
             &mut boxes,
         );
         dom.boxes = boxes;
+    }
+
+    /// Draw the JS-built DOM tree (FSComponent and friends build
+    /// SVG/div trees with createElement/appendChild rather than
+    /// template HTML). Serialized from the shim each frame.
+    fn draw_js_tree(&mut self) {
+        let Some(json) = self
+            .eval_string("typeof __openespSerialize === 'function' ? __openespSerialize() : '[]'")
+        else {
+            return;
+        };
+        let Ok(roots) = serde_json::from_str::<serde_json::Value>(&json) else {
+            return;
+        };
+        let Some(roots) = roots.as_array() else {
+            return;
+        };
+        let (w, h) = (self.canvas.width as f32, self.canvas.height as f32);
+        let css = self.dom.borrow().css.clone();
+        for root in roots {
+            draw_node(
+                root,
+                &mut self.canvas,
+                Transform::identity(),
+                w,
+                h,
+                [255, 255, 255, 255],
+                16.0,
+                &css,
+                &[],
+            );
+        }
     }
 
     pub fn log(&self) -> Vec<String> {
@@ -777,7 +815,7 @@ fn layout(
         .get("background-color")
         .or_else(|| style.get("background"))
     {
-        let bg = parse_color(background.split_whitespace().next().unwrap_or_default());
+        let bg = parse_color(background.trim());
         if bg[3] > 0 {
             canvas.fill_rect(node_x, node_y, width, height.max(font_size * 1.4), bg);
         }
@@ -871,6 +909,580 @@ fn layout(
     if absolute { 0.0 } else { height }
 }
 
+#[derive(Clone, Copy)]
+struct Transform {
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    e: f32,
+    f: f32,
+}
+
+impl Transform {
+    fn identity() -> Self {
+        Self {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: 0.0,
+            f: 0.0,
+        }
+    }
+    fn mul(self, other: Self) -> Self {
+        Self {
+            a: self.a * other.a + self.c * other.b,
+            b: self.b * other.a + self.d * other.b,
+            c: self.a * other.c + self.c * other.d,
+            d: self.b * other.c + self.d * other.d,
+            e: self.a * other.e + self.c * other.f + self.e,
+            f: self.b * other.e + self.d * other.f + self.f,
+        }
+    }
+    fn point(self, x: f32, y: f32) -> (f32, f32) {
+        (
+            self.a * x + self.c * y + self.e,
+            self.b * x + self.d * y + self.f,
+        )
+    }
+    fn scale_factor(self) -> f32 {
+        ((self.a * self.a + self.b * self.b).sqrt()).max(0.01)
+    }
+}
+
+fn parse_transform(text: &str) -> Transform {
+    let mut result = Transform::identity();
+    let mut rest = text;
+    while let Some(open) = rest.find('(') {
+        let name = rest[..open]
+            .trim()
+            .rsplit(|c: char| c.is_whitespace() || c == ')')
+            .next()
+            .unwrap_or("");
+        let Some(close) = rest[open..].find(')') else {
+            break;
+        };
+        let args: Vec<f32> = rest[open + 1..open + close]
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|part| part.trim().parse().ok())
+            .collect();
+        let get = |index: usize, fallback: f32| args.get(index).copied().unwrap_or(fallback);
+        let step = match name {
+            "translate" => Transform {
+                e: get(0, 0.0),
+                f: get(1, 0.0),
+                ..Transform::identity()
+            },
+            "scale" => Transform {
+                a: get(0, 1.0),
+                d: get(1, get(0, 1.0)),
+                ..Transform::identity()
+            },
+            "rotate" => {
+                let angle = get(0, 0.0).to_radians();
+                let (sin, cos) = angle.sin_cos();
+                let rot = Transform {
+                    a: cos,
+                    b: sin,
+                    c: -sin,
+                    d: cos,
+                    e: 0.0,
+                    f: 0.0,
+                };
+                if args.len() >= 3 {
+                    let (cx, cy) = (get(1, 0.0), get(2, 0.0));
+                    Transform {
+                        e: cx,
+                        f: cy,
+                        ..Transform::identity()
+                    }
+                    .mul(rot)
+                    .mul(Transform {
+                        e: -cx,
+                        f: -cy,
+                        ..Transform::identity()
+                    })
+                } else {
+                    rot
+                }
+            }
+            "matrix" if args.len() >= 6 => Transform {
+                a: get(0, 1.0),
+                b: get(1, 0.0),
+                c: get(2, 0.0),
+                d: get(3, 1.0),
+                e: get(4, 0.0),
+                f: get(5, 0.0),
+            },
+            _ => Transform::identity(),
+        };
+        result = result.mul(step);
+        rest = &rest[open + close + 1..];
+    }
+    result
+}
+
+fn attr_f32(node: &serde_json::Value, name: &str) -> f32 {
+    node["attrs"][name]
+        .as_str()
+        .and_then(|value| value.trim().trim_end_matches("px").parse().ok())
+        .unwrap_or(0.0)
+}
+
+fn node_color(node: &serde_json::Value, name: &str) -> Option<[u8; 4]> {
+    let value = node["attrs"][name]
+        .as_str()
+        .or_else(|| node["style"][name].as_str())?;
+    if value == "none" || value == "transparent" {
+        return None;
+    }
+    Some(parse_color(value))
+}
+
+fn fill_polygon(canvas: &mut Canvas, points: &[(f32, f32)], color: [u8; 4]) {
+    if points.len() < 3 {
+        return;
+    }
+    let min_y = points.iter().map(|p| p.1).fold(f32::MAX, f32::min).floor() as i32;
+    let max_y = points.iter().map(|p| p.1).fold(f32::MIN, f32::max).ceil() as i32;
+    for y in min_y..=max_y {
+        let scan = y as f32 + 0.5;
+        let mut crossings: Vec<f32> = Vec::new();
+        for index in 0..points.len() {
+            let (x0, y0) = points[index];
+            let (x1, y1) = points[(index + 1) % points.len()];
+            if (y0 <= scan) != (y1 <= scan) {
+                crossings.push(x0 + (scan - y0) / (y1 - y0) * (x1 - x0));
+            }
+        }
+        crossings.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for pair in crossings.chunks(2) {
+            if pair.len() == 2 {
+                canvas.fill_rect(pair[0], y as f32, (pair[1] - pair[0]).max(0.0), 1.0, color);
+            }
+        }
+    }
+}
+
+fn stroke_polyline(
+    canvas: &mut Canvas,
+    points: &[(f32, f32)],
+    width: f32,
+    color: [u8; 4],
+    close: bool,
+) {
+    for pair in points.windows(2) {
+        canvas.line(pair[0].0, pair[0].1, pair[1].0, pair[1].1, width, color);
+    }
+    if close && points.len() > 2 {
+        let first = points[0];
+        let last = points[points.len() - 1];
+        canvas.line(last.0, last.1, first.0, first.1, width, color);
+    }
+}
+
+/// SVG path subset: M L H V C Q A Z, absolute and relative,
+/// flattened to polylines per subpath.
+fn parse_path(data: &str) -> Vec<Vec<(f32, f32)>> {
+    let mut tokens: Vec<PathToken> = Vec::new();
+    let chars: Vec<char> = data.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch.is_ascii_alphabetic() {
+            tokens.push(PathToken::Cmd(ch));
+            index += 1;
+        } else if ch.is_ascii_digit() || ch == '-' || ch == '+' || ch == '.' {
+            let start = index;
+            if ch == '-' || ch == '+' {
+                index += 1;
+            }
+            let mut seen_dot = false;
+            while index < chars.len() {
+                let c = chars[index];
+                if c.is_ascii_digit() {
+                    index += 1;
+                } else if c == '.' && !seen_dot {
+                    seen_dot = true;
+                    index += 1;
+                } else if (c == 'e' || c == 'E')
+                    && index + 1 < chars.len()
+                    && (chars[index + 1].is_ascii_digit() || chars[index + 1] == '-')
+                {
+                    index += 2;
+                } else {
+                    break;
+                }
+            }
+            let text: String = chars[start..index].iter().collect();
+            if let Ok(value) = text.parse() {
+                tokens.push(PathToken::Num(value));
+            }
+        } else {
+            index += 1;
+        }
+    }
+    let mut subpaths: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut current: Vec<(f32, f32)> = Vec::new();
+    let mut pos = (0.0f32, 0.0f32);
+    let mut start = pos;
+    let mut cmd = 'M';
+    let mut i = 0;
+    let num = |tokens: &[PathToken], i: &mut usize| -> f32 {
+        match tokens.get(*i) {
+            Some(PathToken::Num(value)) => {
+                *i += 1;
+                *value
+            }
+            _ => 0.0,
+        }
+    };
+    while i < tokens.len() {
+        if let PathToken::Cmd(next) = tokens[i] {
+            cmd = next;
+            i += 1;
+            if cmd == 'Z' || cmd == 'z' {
+                if !current.is_empty() {
+                    current.push(start);
+                    subpaths.push(std::mem::take(&mut current));
+                }
+                pos = start;
+                continue;
+            }
+            if i >= tokens.len() {
+                break;
+            }
+        }
+        let relative = cmd.is_ascii_lowercase();
+        let base = if relative { pos } else { (0.0, 0.0) };
+        match cmd.to_ascii_uppercase() {
+            'M' => {
+                if !current.is_empty() {
+                    subpaths.push(std::mem::take(&mut current));
+                }
+                pos = (base.0 + num(&tokens, &mut i), base.1 + num(&tokens, &mut i));
+                start = pos;
+                current.push(pos);
+                cmd = if relative { 'l' } else { 'L' };
+            }
+            'L' => {
+                pos = (base.0 + num(&tokens, &mut i), base.1 + num(&tokens, &mut i));
+                current.push(pos);
+            }
+            'H' => {
+                pos.0 = base.0 + num(&tokens, &mut i);
+                current.push(pos);
+            }
+            'V' => {
+                pos.1 = base.1 + num(&tokens, &mut i);
+                current.push(pos);
+            }
+            'C' => {
+                let p1 = (base.0 + num(&tokens, &mut i), base.1 + num(&tokens, &mut i));
+                let p2 = (base.0 + num(&tokens, &mut i), base.1 + num(&tokens, &mut i));
+                let end = (base.0 + num(&tokens, &mut i), base.1 + num(&tokens, &mut i));
+                for step in 1..=16 {
+                    let t = step as f32 / 16.0;
+                    let u = 1.0 - t;
+                    current.push((
+                        u * u * u * pos.0
+                            + 3.0 * u * u * t * p1.0
+                            + 3.0 * u * t * t * p2.0
+                            + t * t * t * end.0,
+                        u * u * u * pos.1
+                            + 3.0 * u * u * t * p1.1
+                            + 3.0 * u * t * t * p2.1
+                            + t * t * t * end.1,
+                    ));
+                }
+                pos = end;
+            }
+            'Q' | 'S' | 'T' => {
+                let p1 = (base.0 + num(&tokens, &mut i), base.1 + num(&tokens, &mut i));
+                let end = (base.0 + num(&tokens, &mut i), base.1 + num(&tokens, &mut i));
+                for step in 1..=12 {
+                    let t = step as f32 / 12.0;
+                    let u = 1.0 - t;
+                    current.push((
+                        u * u * pos.0 + 2.0 * u * t * p1.0 + t * t * end.0,
+                        u * u * pos.1 + 2.0 * u * t * p1.1 + t * t * end.1,
+                    ));
+                }
+                pos = end;
+            }
+            'A' => {
+                let _rx = num(&tokens, &mut i);
+                let _ry = num(&tokens, &mut i);
+                let _rot = num(&tokens, &mut i);
+                let _large = num(&tokens, &mut i);
+                let _sweep = num(&tokens, &mut i);
+                pos = (base.0 + num(&tokens, &mut i), base.1 + num(&tokens, &mut i));
+                current.push(pos);
+            }
+            _ => break,
+        }
+    }
+    if !current.is_empty() {
+        subpaths.push(current);
+    }
+    subpaths
+}
+
+enum PathToken {
+    Cmd(char),
+    Num(f32),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn css_for(
+    node: &serde_json::Value,
+    css: &[(String, HashMap<String, String>)],
+    ancestors: &[String],
+) -> HashMap<String, String> {
+    let tag = node["tag"].as_str().unwrap_or("");
+    let classes: Vec<&str> = node["cls"]
+        .as_str()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    let mut style = HashMap::new();
+    for (selector, decls) in css {
+        for part in selector.split(',') {
+            let words: Vec<&str> = part.split_whitespace().collect();
+            let Some(last) = words.last() else { continue };
+            let matches = if let Some(class) = last.strip_prefix('.') {
+                classes.contains(&class)
+            } else if let Some((want_tag, class)) = last.split_once('.') {
+                tag == want_tag && classes.contains(&class)
+            } else {
+                tag == *last
+            };
+            if !matches {
+                continue;
+            }
+            // Descendant selectors like ".day text": every
+            // earlier word must match an ancestor class or tag.
+            let ancestors_match = words[..words.len() - 1].iter().all(|word| {
+                let want = word.strip_prefix('.').unwrap_or(word);
+                ancestors.iter().any(|known| known == want)
+            });
+            if ancestors_match {
+                style.extend(decls.clone());
+            }
+        }
+    }
+    style
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_node(
+    node: &serde_json::Value,
+    canvas: &mut Canvas,
+    transform: Transform,
+    panel_w: f32,
+    panel_h: f32,
+    inherited_fill: [u8; 4],
+    font_size: f32,
+    css: &[(String, HashMap<String, String>)],
+    ancestors: &[String],
+) {
+    let tag = node["tag"].as_str().unwrap_or("");
+    if node["style"]["display"].as_str() == Some("none")
+        || node["attrs"]["display"].as_str() == Some("none")
+        || node["style"]["visibility"].as_str() == Some("hidden")
+    {
+        return;
+    }
+    let mut transform = transform;
+    if let Some(text) = node["attrs"]["transform"].as_str() {
+        transform = transform.mul(parse_transform(text));
+    }
+    if let Some(text) = node["style"]["transform"].as_str() {
+        transform = transform.mul(parse_transform(text));
+    }
+    let css_style = css_for(node, css, ancestors);
+    if css_style
+        .get("opacity")
+        .is_some_and(|value| value.trim() == "0")
+    {
+        return;
+    }
+    let fill = node_color(node, "fill")
+        .or_else(|| css_style.get("fill").map(|value| parse_color(value)))
+        .unwrap_or(inherited_fill);
+    let font_size = node["attrs"]["font-size"]
+        .as_str()
+        .and_then(|value| value.trim().trim_end_matches("px").parse().ok())
+        .or_else(|| {
+            css_style
+                .get("font-size")
+                .and_then(|value| value.trim().trim_end_matches("px").parse().ok())
+        })
+        .unwrap_or(font_size);
+    let stroke_width = {
+        let raw = attr_f32(node, "stroke-width");
+        if raw > 0.0 {
+            raw * transform.scale_factor()
+        } else {
+            1.0
+        }
+    };
+    let map = |points: &[(f32, f32)]| -> Vec<(f32, f32)> {
+        points.iter().map(|p| transform.point(p.0, p.1)).collect()
+    };
+    match tag {
+        "svg" => {
+            if let Some(background) = css_style
+                .get("background")
+                .or_else(|| css_style.get("background-color"))
+            {
+                let color = parse_color(background.trim());
+                canvas.fill_rect(0.0, 0.0, panel_w, panel_h, color);
+            }
+            if let Some(view_box) = node["attrs"]["viewBox"].as_str() {
+                let parts: Vec<f32> = view_box
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter_map(|part| part.trim().parse().ok())
+                    .collect();
+                if parts.len() == 4 && parts[2] > 0.0 && parts[3] > 0.0 {
+                    let scale = (panel_w / parts[2]).min(panel_h / parts[3]);
+                    transform = Transform {
+                        a: scale,
+                        d: scale,
+                        e: -parts[0] * scale,
+                        f: -parts[1] * scale,
+                        ..Transform::identity()
+                    }
+                    .mul(transform);
+                }
+            }
+        }
+        "path" => {
+            if let Some(data) = node["attrs"]["d"].as_str() {
+                for subpath in parse_path(data) {
+                    let points = map(&subpath);
+                    if node_color(node, "fill").is_some() {
+                        fill_polygon(canvas, &points, fill);
+                    }
+                    if let Some(stroke) = node_color(node, "stroke") {
+                        stroke_polyline(canvas, &points, stroke_width, stroke, false);
+                    }
+                }
+            }
+        }
+        "circle" | "ellipse" => {
+            let (cx, cy) = transform.point(attr_f32(node, "cx"), attr_f32(node, "cy"));
+            let radius = attr_f32(node, "r").max(attr_f32(node, "rx")) * transform.scale_factor();
+            if node_color(node, "fill").is_some() || node["attrs"]["fill"].is_null() {
+                canvas.fill_circle(cx, cy, radius, fill);
+            }
+            if let Some(stroke) = node_color(node, "stroke") {
+                for step in 0..64 {
+                    let a0 = step as f32 / 64.0 * std::f32::consts::TAU;
+                    let a1 = (step + 1) as f32 / 64.0 * std::f32::consts::TAU;
+                    canvas.line(
+                        cx + radius * a0.cos(),
+                        cy + radius * a0.sin(),
+                        cx + radius * a1.cos(),
+                        cy + radius * a1.sin(),
+                        stroke_width,
+                        stroke,
+                    );
+                }
+            }
+        }
+        "rect" => {
+            let (x, y) = transform.point(attr_f32(node, "x"), attr_f32(node, "y"));
+            let w = attr_f32(node, "width") * transform.scale_factor();
+            let h = attr_f32(node, "height") * transform.scale_factor();
+            if node_color(node, "fill").is_some() {
+                canvas.fill_rect(x, y, w, h, fill);
+            }
+            if let Some(stroke) = node_color(node, "stroke") {
+                canvas.stroke_rect(x, y, w, h, stroke);
+            }
+        }
+        "line" => {
+            let (x0, y0) = transform.point(attr_f32(node, "x1"), attr_f32(node, "y1"));
+            let (x1, y1) = transform.point(attr_f32(node, "x2"), attr_f32(node, "y2"));
+            let stroke = node_color(node, "stroke").unwrap_or(fill);
+            canvas.line(x0, y0, x1, y1, stroke_width, stroke);
+        }
+        "polyline" | "polygon" => {
+            if let Some(raw) = node["attrs"]["points"].as_str() {
+                let nums: Vec<f32> = raw
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter_map(|part| part.trim().parse().ok())
+                    .collect();
+                let points: Vec<(f32, f32)> = nums
+                    .chunks(2)
+                    .filter(|pair| pair.len() == 2)
+                    .map(|pair| transform.point(pair[0], pair[1]))
+                    .collect();
+                if tag == "polygon" && node_color(node, "fill").is_some() {
+                    fill_polygon(canvas, &points, fill);
+                }
+                if let Some(stroke) = node_color(node, "stroke") {
+                    stroke_polyline(canvas, &points, stroke_width, stroke, tag == "polygon");
+                }
+            }
+        }
+        "text" | "tspan" => {
+            let mut owned = node["text"].as_str().unwrap_or("").to_owned();
+            if let Some(children) = node["children"].as_array() {
+                for child in children {
+                    owned.push_str(child["text"].as_str().unwrap_or(""));
+                }
+            }
+            let text = owned.trim();
+            if !text.is_empty() {
+                let (x, y) = transform.point(attr_f32(node, "x"), attr_f32(node, "y"));
+                let size = font_size * transform.scale_factor();
+                let anchor = node["attrs"]["text-anchor"].as_str().unwrap_or("start");
+                let width = text.len() as f32 * size * 0.55;
+                let x = match anchor {
+                    "middle" => x - width / 2.0,
+                    "end" => x - width,
+                    _ => x,
+                };
+                canvas.text(x, y - size, size, fill, text);
+            }
+        }
+        _ => {
+            let text = node["text"].as_str().unwrap_or("").trim();
+            if !text.is_empty() && tag != "#text" {
+                let color = node_color(node, "color").unwrap_or(fill);
+                let (x, y) = transform.point(0.0, 0.0);
+                canvas.text(x + 8.0, y + 8.0, font_size, color, text);
+            }
+        }
+    }
+    if let Some(children) = node["children"].as_array() {
+        let mut child_ancestors: Vec<String> = ancestors.to_vec();
+        child_ancestors.push(tag.to_owned());
+        for class in node["cls"].as_str().unwrap_or("").split_whitespace() {
+            child_ancestors.push(class.to_owned());
+        }
+        for child in children {
+            if child["tag"].as_str() == Some("#text") && (tag == "text" || tag == "tspan") {
+                continue;
+            }
+            draw_node(
+                child,
+                canvas,
+                transform,
+                panel_w,
+                panel_h,
+                fill,
+                font_size,
+                css,
+                &child_ancestors,
+            );
+        }
+    }
+}
+
 const SHIM: &str = r#"
 var __timers = [];
 var __now = 0;
@@ -885,58 +1497,251 @@ var console = {
   warn: function() { __host('log', 'warn: ' + Array.prototype.join.call(arguments, ' '), '', ''); },
   error: function() { __host('log', 'error: ' + Array.prototype.join.call(arguments, ' '), '', ''); }
 };
-function __element(id) {
-  if (!id) return null;
-  var el = { id: id, style: {}, dataset: {}, children: [] };
+var __elementCache = {};
+var __elementSeq = 0;
+class Node {}
+class HTMLElement extends Node {}
+class SVGElement extends HTMLElement {}
+class Text extends Node {}
+function __makeElement(id, tag) {
+  var el = new HTMLElement();
+  el.id = id || '';
+  el.nodeType = 1;
+  el.tagName = String(tag || 'div').toUpperCase();
+  el.localName = String(tag || 'div').toLowerCase();
+  el.children = [];
+  el.childNodes = el.children;
+  el.parentNode = null;
+  el.dataset = {};
+  el.__attrs = {};
+  el.__classes = {};
+  el.__style = {};
+  el.__text = '';
+  el.__listeners = {};
   Object.defineProperty(el, 'textContent', {
-    get: function() { return __host('getText', id, '', ''); },
-    set: function(v) { __host('setText', id, String(v), ''); }
+    get: function() {
+      var own = el.__text || (el.id ? __host('getText', el.id, '', '') : '');
+      return own + el.children.map(function(c) { return c.textContent || ''; }).join('');
+    },
+    set: function(v) {
+      el.__text = String(v);
+      el.children.length = 0;
+      if (el.id) __host('setText', el.id, String(v), '');
+    }
   });
   Object.defineProperty(el, 'innerText', {
-    get: function() { return __host('getText', id, '', ''); },
-    set: function(v) { __host('setText', id, String(v), ''); }
+    get: function() { return el.textContent; },
+    set: function(v) { el.textContent = v; }
   });
   Object.defineProperty(el, 'innerHTML', {
-    get: function() { return __host('getText', id, '', ''); },
-    set: function(v) { __host('setHtml', id, String(v), ''); }
+    get: function() { return el.__text; },
+    set: function(v) {
+      el.__text = '';
+      el.children.length = 0;
+      if (el.id) __host('setHtml', el.id, String(v), '');
+      if (v) el.__text = String(v).replace(/<[^>]*>/g, ' ');
+    }
   });
-  el.setAttribute = function(name, value) { __host('setAttr', id, name, String(value)); };
-  el.getAttribute = function(name) { return null; };
+  Object.defineProperty(el, 'className', {
+    get: function() { return Object.keys(el.__classes).join(' '); },
+    set: function(v) {
+      el.__classes = {};
+      String(v).split(/\s+/).forEach(function(c) { if (c) el.__classes[c] = true; });
+    }
+  });
+  Object.defineProperty(el, 'nodeValue', {
+    get: function() { return el.__text; },
+    set: function(v) { el.__text = String(v); }
+  });
+  Object.defineProperty(el, 'data', {
+    get: function() { return el.__text; },
+    set: function(v) { el.__text = String(v); }
+  });
+  Object.defineProperty(el, 'lastChild', {
+    get: function() { return el.children.length ? el.children[el.children.length - 1] : null; }
+  });
+  Object.defineProperty(el, 'firstChild', {
+    get: function() { return el.children.length ? el.children[0] : null; }
+  });
+  Object.defineProperty(el, 'nextSibling', {
+    get: function() {
+      if (!el.parentNode) return null;
+      var at = el.parentNode.children.indexOf(el);
+      return el.parentNode.children[at + 1] || null;
+    }
+  });
+  Object.defineProperty(el, 'previousSibling', {
+    get: function() {
+      if (!el.parentNode) return null;
+      var at = el.parentNode.children.indexOf(el);
+      return at > 0 ? el.parentNode.children[at - 1] : null;
+    }
+  });
+  el.classList = {
+    add: function() { for (var i = 0; i < arguments.length; i++) el.__classes[arguments[i]] = true; },
+    remove: function() { for (var i = 0; i < arguments.length; i++) delete el.__classes[arguments[i]]; },
+    toggle: function(c, force) {
+      var on = force !== undefined ? !!force : !el.__classes[c];
+      if (on) el.__classes[c] = true; else delete el.__classes[c];
+      return on;
+    },
+    contains: function(c) { return !!el.__classes[c]; }
+  };
+  el.setAttribute = function(name, value) {
+    el.__attrs[name] = String(value);
+    if (name === 'id') { el.id = String(value); __elementCache[el.id] = el; }
+    if (name === 'class') el.className = value;
+    if (el.id) __host('setAttr', el.id, name, String(value));
+  };
+  el.setAttributeNS = function(ns, name, value) { el.setAttribute(name, value); };
+  el.getAttribute = function(name) { return name in el.__attrs ? el.__attrs[name] : null; };
+  el.removeAttribute = function(name) { delete el.__attrs[name]; };
+  el.hasAttribute = function(name) { return name in el.__attrs; };
   el.addEventListener = function(name, fn) {
-    if (name === 'click') { (__clickHandlers[id] = __clickHandlers[id] || []).push(fn); }
+    (el.__listeners[name] = el.__listeners[name] || []).push(fn);
+    if (name === 'click' && el.id) (__clickHandlers[el.id] = __clickHandlers[el.id] || []).push(fn);
   };
   el.removeEventListener = function() {};
-  el.classList = { add: function() {}, remove: function() {}, toggle: function() {}, contains: function() { return false; } };
-  el.querySelector = function(sel) { return __element(__host('query', sel, '', '')); };
-  el.querySelectorAll = function(sel) { var found = __element(__host('query', sel, '', '')); return found ? [found] : []; };
-  el.getContext = function() { return __canvasContext(id); };
-  el.appendChild = function(child) { return child; };
-  el.removeChild = function(child) { return child; };
-  return new Proxy(el, {
+  el.appendChild = function(child) {
+    if (!child || typeof child !== 'object') return child;
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = el;
+    el.children.push(child);
+    return child;
+  };
+  el.insertBefore = function(child, ref) {
+    if (!child || typeof child !== 'object') return child;
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = el;
+    var at = ref ? el.children.indexOf(ref) : -1;
+    if (at < 0) el.children.push(child); else el.children.splice(at, 0, child);
+    return child;
+  };
+  el.removeChild = function(child) {
+    var at = el.children.indexOf(child);
+    if (at >= 0) el.children.splice(at, 1);
+    if (child) child.parentNode = null;
+    return child;
+  };
+  el.replaceChild = function(child, old) { el.insertBefore(child, old); el.removeChild(old); return old; };
+  el.remove = function() { if (el.parentNode) el.parentNode.removeChild(el); };
+  el.querySelector = function(sel) { return __queryWithin(el, sel) || __makeElement('', __selectorTag(sel)); };
+  el.querySelectorAll = function(sel) { var f = __queryWithin(el, sel); return f ? [f] : []; };
+  el.getElementsByTagName = function(tag) {
+    return el.children.filter(function(c) { return c.localName === String(tag).toLowerCase(); });
+  };
+  el.getContext = function() { return __canvasContext(el.id); };
+  el.getBoundingClientRect = function() {
+    return { x: 0, y: 0, left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight,
+             width: window.innerWidth, height: window.innerHeight };
+  };
+  el.insertAdjacentHTML = function(position, html) {
+    var text = String(html).replace(/<[^>]*>/g, ' ');
+    var node = document.createTextNode(text);
+    if (position === 'afterbegin') el.insertBefore(node, el.children[0] || null);
+    else if (position === 'beforebegin' && el.parentNode) el.parentNode.insertBefore(node, el);
+    else if (position === 'afterend' && el.parentNode) el.parentNode.appendChild(node);
+    else el.appendChild(node);
+  };
+  el.insertAdjacentElement = function(position, child) {
+    if (position === 'beforeend') el.appendChild(child);
+    else if (position === 'afterbegin') el.insertBefore(child, el.children[0] || null);
+    else if (el.parentNode) el.parentNode.insertBefore(child, position === 'afterend' ? null : el);
+    return child;
+  };
+  el.before = function(child) { if (el.parentNode) el.parentNode.insertBefore(child, el); };
+  el.after = function(child) { if (el.parentNode) el.parentNode.appendChild(child); };
+  el.replaceWith = function(child) { el.before(child); el.remove(); };
+  el.cloneNode = function(deep) {
+    var copy = __makeElement('', el.localName);
+    copy.__attrs = Object.assign({}, el.__attrs);
+    copy.__classes = Object.assign({}, el.__classes);
+    copy.__text = el.__text;
+    if (deep) el.children.forEach(function(c) { copy.appendChild(c.cloneNode(true)); });
+    return copy;
+  };
+  el.contains = function(other) {
+    if (other === el) return true;
+    return el.children.some(function(c) { return c.contains && c.contains(other); });
+  };
+  el.closest = function(sel) {
+    var node = el;
+    while (node) { if (__matches(node, sel)) return node; node = node.parentNode; }
+    return null;
+  };
+  el.matches = function(sel) { return __matches(el, sel); };
+  el.focus = function() {}; el.blur = function() {}; el.click = function() {};
+  el.style = new Proxy(el.__style, {
     set: function(target, prop, value) {
-      if (prop === 'style') { target.style = value; return true; }
       target[prop] = value;
+      if (el.id) {
+        var cssName = String(prop).replace(/([A-Z])/g, '-$1').toLowerCase();
+        __host('setStyle', el.id, cssName, String(value));
+      }
       return true;
     },
     get: function(target, prop) {
-      if (prop === 'style') {
-        return new Proxy(target.style, {
-          set: function(styleTarget, styleProp, styleValue) {
-            styleTarget[styleProp] = styleValue;
-            var cssName = String(styleProp).replace(/([A-Z])/g, '-$1').toLowerCase();
-            __host('setStyle', id, cssName, String(styleValue));
-            return true;
-          },
-          get: function(styleTarget, styleProp) {
-            if (styleProp in styleTarget) return styleTarget[styleProp];
-            var cssName = String(styleProp).replace(/([A-Z])/g, '-$1').toLowerCase();
-            return __host('getStyle', id, cssName, '');
-          }
-        });
+      if (prop === 'setProperty') return function(name, value) {
+        target[name] = value;
+        if (el.id) __host('setStyle', el.id, String(name), String(value));
+      };
+      if (prop === 'getPropertyValue') return function(name) { return target[name] || ''; };
+      if (prop === 'removeProperty') return function(name) { delete target[name]; return ''; };
+      if (prop in target) return target[prop];
+      if (el.id) {
+        var cssName = String(prop).replace(/([A-Z])/g, '-$1').toLowerCase();
+        return __host('getStyle', el.id, cssName, '');
       }
-      return target[prop];
+      return '';
     }
   });
+  return el;
+}
+function __selectorTag(sel) {
+  var m = /([a-zA-Z][a-zA-Z0-9-]*)\s*$/.exec(String(sel).trim());
+  return m ? m[1] : 'div';
+}
+function __matches(el, sel) {
+  sel = String(sel).trim().replace(/^:scope\s*>\s*/, '');
+  if (sel.charAt(0) === '#') return el.id === sel.slice(1);
+  if (sel.charAt(0) === '.') return !!el.__classes[sel.slice(1)];
+  var parts = sel.split('.');
+  if (el.localName !== parts[0].toLowerCase()) return false;
+  return parts.slice(1).every(function(c) { return el.__classes[c]; });
+}
+function __queryWithin(el, sel) {
+  for (var i = 0; i < el.children.length; i++) {
+    if (__matches(el.children[i], sel)) return el.children[i];
+    var found = __queryWithin(el.children[i], sel);
+    if (found) return found;
+  }
+  return null;
+}
+function __element(id, tag) {
+  if (!id) return null;
+  if (__elementCache[id]) return __elementCache[id];
+  var el = __makeElement(id, tag || 'div');
+  __elementCache[id] = el;
+  return el;
+}
+function __serializeElement(el, depth) {
+  if (!el || depth > 24) return null;
+  var style = {};
+  Object.keys(el.__style).forEach(function(k) { style[k] = String(el.__style[k]); });
+  return {
+    tag: el.localName, id: el.id, cls: el.className,
+    attrs: el.__attrs, style: style, text: el.__text || '',
+    children: el.children.map(function(c) { return __serializeElement(c, depth + 1); })
+      .filter(function(c) { return c; })
+  };
+}
+function __openespSerialize() {
+  var roots = [];
+  Object.keys(__elementCache).forEach(function(id) {
+    var el = __elementCache[id];
+    if (el.children.length && !el.parentNode) roots.push(__serializeElement(el, 0));
+  });
+  return JSON.stringify(roots);
 }
 function __canvasContext(id) {
   var ctx = { fillStyle: '#fff', strokeStyle: '#fff', font: '16px sans-serif', lineWidth: 1, textAlign: 'left' };
@@ -966,7 +1771,9 @@ var document = {
   getElementById: function(id) { return __element(id); },
   querySelector: function(sel) { return __element(__host('query', sel, '', '')); },
   querySelectorAll: function(sel) { var found = __element(__host('query', sel, '', '')); return found ? [found] : []; },
-  createElement: function(tag) { return __element('created-' + tag + '-' + Math.floor(Math.random()*1e9)); },
+  createElement: function(tag) { return __makeElement('', tag); },
+  createElementNS: function(ns, tag) { return __makeElement('', tag); },
+  createTextNode: function(text) { var n = __makeElement('', '#text'); Object.setPrototypeOf(n, Text.prototype); n.nodeType = 3; n.__text = String(text); return n; },
   addEventListener: function() {},
   body: null
 };
@@ -978,6 +1785,14 @@ window.innerHeight = 1024;
 var SimVar = {
   GetSimVarValue: function(name, unit) {
     var raw = __host('getVar', String(name), String(unit || 'number'), '');
+    if (unit === 'xyz') {
+      var parts = String(raw).split(',').map(parseFloat);
+      return { x: parts[0] || 0, y: parts[1] || 0, z: parts[2] || 0 };
+    }
+    if (unit === 'latlonalt') {
+      var ll = String(raw).split(',').map(parseFloat);
+      return { lat: ll[0] || 0, long: ll[1] || 0, alt: ll[2] || 0 };
+    }
     var number = parseFloat(raw);
     return isNaN(number) ? raw : number;
   },
@@ -991,6 +1806,30 @@ var SimVar = {
   GetSimVarArrayValues: function() { return []; }
 };
 function GetSimVarValue(name, unit) { return SimVar.GetSimVarValue(name, unit); }
+var __registeredVars = [];
+SimVar.GetRegisteredId = function(name, unit) {
+  for (var i = 0; i < __registeredVars.length; i++) {
+    if (__registeredVars[i].name === name) return i + 1;
+  }
+  __registeredVars.push({ name: String(name), unit: String(unit || 'number') });
+  return __registeredVars.length;
+};
+SimVar.GetSimVarValueFastReg = function(id) {
+  var entry = __registeredVars[id - 1];
+  if (!entry) return 0;
+  var raw = __host('getVar', entry.name, entry.unit, '');
+  var number = parseFloat(raw);
+  return isNaN(number) ? raw : number;
+};
+var simvar = {
+  getValueReg: function(id) { return SimVar.GetSimVarValueFastReg(id); },
+  setValueReg: function(id, value) { SimVar.SetSimVarValueFastReg(id, value); }
+};
+SimVar.SetSimVarValueFastReg = function(id, value) {
+  var entry = __registeredVars[id - 1];
+  if (entry) __host('setVar', entry.name, entry.unit, String(value));
+};
+
 var Coherent = {
   call: function(name) { __host('event', 'COHERENT_' + name, '0', ''); return Promise.resolve(null); },
   on: function() {},
@@ -999,9 +1838,75 @@ var Coherent = {
 function Include(path) {
   var code = __host('include', String(path), '', '');
   if (code) (0, eval)(code);
-  else console.error('Include missing: ' + path);
+  else __host('log', 'base script missing (shimmed): ' + path, '', '');
 }
+Include.addScript = function(path) { Include(path); };
+Include.addCSS = function() {};
+Include.addImport = function(path) { Include(path); };
+// Base-sim globals from fs-base-ui /JS and avionics scripts,
+// reimplemented from documented SDK behaviour. Instruments
+// import those files by absolute VFS path; the package does not
+// ship them, so the host provides the surface instead.
+var __storedData = {};
+function GetStoredData(key) {
+  return key in __storedData ? __storedData[key] : null;
+}
+function SetStoredData(key, data) { __storedData[key] = String(data); }
+function DeleteStoredData(key) { delete __storedData[key]; }
+var localStorage = {
+  getItem: function(k) { return GetStoredData(k); },
+  setItem: function(k, v) { SetStoredData(k, v); },
+  removeItem: function(k) { DeleteStoredData(k); },
+  clear: function() { __storedData = {}; }
+};
+var sessionStorage = localStorage;
+var RunwayDesignator = {
+  RUNWAY_DESIGNATOR_NONE: 0, RUNWAY_DESIGNATOR_LEFT: 1,
+  RUNWAY_DESIGNATOR_RIGHT: 2, RUNWAY_DESIGNATOR_CENTER: 3,
+  RUNWAY_DESIGNATOR_WATER: 4, RUNWAY_DESIGNATOR_A: 5,
+  RUNWAY_DESIGNATOR_B: 6
+};
+Object.keys(RunwayDesignator).forEach(function(k) {
+  RunwayDesignator[RunwayDesignator[k]] = k;
+});
+var GameState = { briefing: 2, ingame: 3 };
+class Vec2 {
+  constructor(x, y) { this.x = x || 0; this.y = y || 0; }
+}
+class Vec3 {
+  constructor(x, y, z) { this.x = x || 0; this.y = y || 0; this.z = z || 0; }
+}
+class LatLong {
+  constructor(lat, lon) { this.lat = lat || 0; this.long = lon || 0; this.lon = this.long; }
+}
+var Avionics = {
+  Utils: {
+    DEG: 180 / Math.PI,
+    RAD: Math.PI / 180,
+    clamp: function(v, min, max) { return Math.min(max, Math.max(min, v)); },
+    lerp: function(a, b, t) { return a + (b - a) * t; }
+  },
+  Curve: class { constructor() { this.points = []; } },
+  CurveTool: {
+    StringColorRGBInterpolation: function() { return '#ffffff'; }
+  }
+};
+function requestAnimationFrame(fn) { return setTimeout(function() { fn(__now); }, 16); }
+function cancelAnimationFrame(id) { clearTimeout(id); }
+var performance = { now: function() { return __now; } };
+var location = { href: 'coui://html_ui/', pathname: '/', search: '', hash: '' };
+var navigator = { userAgent: 'openESP', language: 'en-US' };
+class XMLHttpRequest {
+  open() {} setRequestHeader() {}
+  send() { if (this.onerror) this.onerror(new Error('network disabled in instrument host')); }
+}
+class Image { constructor() { this.width = 0; this.height = 0; } }
+class ResizeObserver { observe() {} unobserve() {} disconnect() {} }
+class MutationObserver { observe() {} disconnect() {} }
+class IntersectionObserver { observe() {} disconnect() {} }
 function registerViewListener() { return { on: function() {}, trigger: function() {} }; }
+function RegisterViewListener() { return registerViewListener(); }
+function RegisterGenericDataListener() { return { on: function() {}, trigger: function() {} }; }
 class BaseInstrument extends Object {
   constructor() { super(); this.isInteractive = true; }
   connectedCallback() {}
@@ -1010,6 +1915,7 @@ class BaseInstrument extends Object {
   Update() {}
   onInteractionEvent() {}
   parseXMLConfig() {}
+  getGameState() { return 3; }
   get templateID() { return ''; }
   get isElectricityAvailable() { return true; }
 }
@@ -1109,6 +2015,60 @@ mod tests {
         );
         assert!(instrument.mouse(20.0, 120.0).unwrap());
         assert_eq!(instrument.bank.borrow_mut().number('L', "CLICKS"), 1.0);
+    }
+
+    #[test]
+    fn base_shims_and_svg_tree_light_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path();
+        let html_path = package.join("test.html");
+        let html = r##"<script type="text/html" id="T"><div id="Content"><h1>loading</h1></div></script>
+          <script type="text/html" import-script="/JS/dataStorage.js"></script>
+          <script>
+            Include.addScript("/JS/dataStorage.js");
+            SetStoredData("k", "v");
+            if (GetStoredData("k") !== "v") throw new Error("storage");
+            if (RunwayDesignator.RUNWAY_DESIGNATOR_LEFT !== 1) throw new Error("designator");
+            var cam = SimVar.GetGameVarValue("CAMERA POS IN PLANE", "xyz");
+            var pos = new Vec3(cam.x, cam.y, cam.z);
+            class Clock extends BaseInstrument {
+              connectedCallback() {
+                var root = document.getElementById("Content");
+                root.querySelector(":scope > h1").remove();
+                var svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+                svg.setAttribute("viewBox", "0 0 100 100");
+                var face = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+                face.setAttribute("cx", "50"); face.setAttribute("cy", "50");
+                face.setAttribute("r", "40"); face.setAttribute("fill", "#112244");
+                face.setAttribute("stroke", "#ffffff");
+                var hand = document.createElementNS("http://www.w3.org/2000/svg", "path");
+                hand.setAttribute("d", "M50 50 L50 20");
+                hand.setAttribute("stroke", "#00ff88");
+                hand.setAttribute("stroke-width", "3");
+                var label = document.createElementNS("http://www.w3.org/2000/svg", "text");
+                label.setAttribute("x", "50"); label.setAttribute("y", "90");
+                label.setAttribute("fill", "#ffffff");
+                label.setAttribute("font-size", "12");
+                label.setAttribute("text-anchor", "middle");
+                label.textContent = "12:00";
+                svg.appendChild(face); svg.appendChild(hand); svg.appendChild(label);
+                root.appendChild(svg);
+              }
+              Update() {
+                SimVar.SetSimVarValue("L:POS_X", "meters", pos.x);
+                if (this.getGameState() !== GameState.ingame) throw new Error("state");
+              }
+            }
+            registerInstrument("clock", Clock);
+          </script>"##;
+        let mut instrument =
+            HtmlInstrument::from_html(package, &html_path, html, 256, 256).unwrap();
+        instrument.update(0.016).unwrap();
+        assert!(
+            instrument.canvas.lit_pixels() > 5_000,
+            "{}",
+            instrument.log().join("\n")
+        );
     }
 
     #[test]

@@ -35,9 +35,15 @@ Real FlyByWire A32NX modules: `fbw.wasm` loads, installs,
 updates and writes 47 L vars (throttle mapping, simulation rate
 limits, radio receiver state) and reads its config through the
 sandboxed filesystem, falling back to defaults. `systems.wasm`
-loads and installs, then traps in its SimConnect dispatch
-callback with an uninitialized table element; that is the next
-bug to chase. Displays stay dark because FBW displays are HTML.
+trapped in its SimConnect dispatch callback with an
+uninitialized table element. Root cause was host-side: the
+scratch buffer for install/draw structs was cached at 64 bytes
+and dispatch payloads larger than that were written into the
+same guest allocation, corrupting the guest heap. The buffer
+now grows to fit, RECV_OPEN is delivered before data and
+events, system events deliver once, ONCE requests deliver
+once, the dispatch context pointer is passed through, and
+client-data payloads use the RECV_CLIENT_DATA layout.
 UH-60 `StandaloneModule.wasm` (281 imports, 4099 memory pages)
 loads, runs module_init and updates without trapping.
 
@@ -56,18 +62,37 @@ game and global vars; BaseInstrument and registerInstrument
 lifecycle, timers, Include(), Coherent stubs and mouse click
 dispatch into element handlers all work.
 
+Base-sim globals are provided by the host, reimplemented from
+documented SDK behaviour, because packages import them by
+absolute VFS path and do not ship them: `dataStorage.js`
+(Get/Set/DeleteStoredData, localStorage), RunwayDesignator,
+Vec2/Vec3/LatLong, Avionics.Utils, GameState,
+RegisterGenericDataListener, Include.addScript, and the
+SimVar registered-id fast path (`GetRegisteredId`,
+`GetSimVarValueFastReg`, lowercase `simvar.getValueReg`)
+that Avionics Framework publishers use.
+
+The DOM is a real JS tree: createElement/createElementNS,
+appendChild/insertBefore/insertAdjacentHTML, classList,
+dataset, text nodes with nodeValue binding, querySelector.
+Each frame the tree serializes to the host, which rasterizes
+div text and SVG (viewBox, transforms, path/circle/rect/
+line/polyline/polygon/text, CSS class and descendant
+selectors, opacity, svg background). That is the shape
+FSComponent framework displays render in.
+
 Verified: synthetic instrument reads airspeed through SimVar,
 draws text and a canvas tape, and a click increments an L var,
 all in unit tests and the synthetic screenshot. Real FBW Clock
-loads its CSS and template and lights 1872 pixels, then its
-script stops on missing Avionics Framework globals
-(`RunwayDesignator is not defined`, base-sim `dataStorage.js`
-absent). UH-60 misc instrument stops inside its script. Full
-Avionics Framework displays (PFD, ND, EWD, MCDU) need a real
-web engine with DOM, CSS layout, canvas and WebGL; Coherent GT
-is proprietary and Chromium/WebKit packaging is the open
-decision. Those displays stay dark and are reported as such,
-never faked.
+script loads, registers, powers up and binds its SVG text
+(chronometer and UTC) through the framework publisher; the
+probe renders it to PNG. UH-60 misc script loads and updates
+(Include.addScript, Vec3 and xyz game vars were its blockers).
+Full Avionics Framework displays (PFD, ND, EWD, MCDU) still
+need a real web engine for CSS layout, canvas and WebGL;
+options with sizes and licences are in WEB-ENGINE.md, Servo
+spike recommended, CEF fallback. Displays that need it stay
+dark and are reported as such, never faked.
 
 ## Wwise
 
