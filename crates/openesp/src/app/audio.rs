@@ -65,7 +65,15 @@ impl Prepared {
         if self.banks.is_empty() && self.systems.is_none() {
             return Ok(None);
         }
-        let output = Output::open_default()?;
+        // No audio device (headless VM, no ALSA card) is not a
+        // flight failure: run silent.
+        let output = match Output::open_default() {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("audio unavailable, running silent: {error:#}");
+                return Ok(None);
+            }
+        };
         for command in self.commands {
             output.try_command(command)?;
         }
