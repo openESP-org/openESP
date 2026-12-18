@@ -9,7 +9,7 @@ pub(super) const REQUEST_FACILITIES_LIST: u32 = 0x1f;
 pub(super) const SUBSCRIBE_TO_FACILITIES: u32 = 0x20;
 pub(super) const UNSUBSCRIBE_TO_FACILITIES: u32 = 0x21;
 
-fn recv_id(list_type: u32) -> Option<u32> {
+pub(super) fn recv_id(list_type: u32) -> Option<u32> {
     // SIMCONNECT_FACILITY_LIST_TYPE to SIMCONNECT_RECV_ID.
     match list_type {
         0 => Some(18), // airport
@@ -88,7 +88,7 @@ impl Hub {
         }
     }
 
-    fn send_facilities(
+    pub(super) fn send_facilities(
         &self,
         client: u64,
         list_type: u32,

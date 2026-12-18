@@ -1,28 +1,42 @@
 # SimConnect compatibility
 
-openESP can serve SimConnect clients so existing FSX and Prepar3D
-add-on programs can connect to it. Two transports, both off by
-default:
+openESP can serve SimConnect clients so existing FSX, Prepar3D
+and MSFS add-on programs can connect to it, including external
+study-level apps that run their systems in their own process
+(see FENIX.md). Transports are off by default:
 
-- `--simconnect-port <port>` binds loopback TCP. Point the add-on's
-  SimConnect client configuration at that port, the same way a
-  networked Prepar3D setup is configured.
-- `--simconnect-pipe <name>` (Windows only) serves a named pipe,
-  the local transport Prepar3D clients use by default. Use a name
-  such as `openESP/SimConnect` and point the client configuration
-  at it with `Protocol=Pipe` and `Port=openESP/SimConnect`.
-  Registry-based pipe discovery is not implemented, so a client
-  with no configuration at all will not find openESP.
+- `--simconnect` serves MSFS discovery: the default named pipe
+  `Microsoft Flight Simulator\SimConnect` and the custom pipe on
+  Windows, IPv4 port 500, IPv6 port 501, and the
+  `SimConnect_Port_IPv4` registry value under
+  `HKCU\Software\Microsoft\Microsoft Games\Flight Simulator`
+  (restored on exit), so a client with no SimConnect.cfg finds
+  openESP the way it finds MSFS.
+- `--simconnect-xml <path>` serves per a SimConnect.xml server
+  configuration: SimConnect.Comm sections with Protocol Pipe,
+  IPv4 or IPv6, Scope, Port, MaxClients, MaxRecvSize, Disabled.
+  Pipe port 0 means the default pipe.
+- `--simconnect-port <port>` binds loopback TCP, and
+  `--simconnect-pipe <name>` (Windows only) serves one named pipe.
+- `--exe-xml <path> --allow-external <name>` launches allowlisted
+  Launch.Addon external programs from exe.xml, imply discovery,
+  and stops them on exit unless `--leave-external-running`.
+  Only absolute existing paths run, never through a shell, and
+  disabled or ManualLoad entries never run.
+- `--simconnect-log` (or OPENESP_SIMCONNECT_LOG) logs every
+  packet id, name and exception to stderr.
 
-The server speaks the FSX SP2 wire protocol (protocol version 4)
-that Prepar3D inherited. It is a tested subset, not the whole API.
-Anything outside the subset gets a SIMCONNECT_EXCEPTION reply
-naming the send id, never silence or a faked success.
+The server speaks FSX RTM through MSFS 2024 SunRise wire
+protocols 2 to 6; replies use the protocol the client opened
+with, and RECV_OPEN reports the matching SimConnect version.
+It is a tested subset, not the whole API. Anything outside the
+subset gets a SIMCONNECT_EXCEPTION reply naming the send id,
+never silence or a faked success.
 
 ## Supported
 
-- `SimConnect_Open` (protocol versions 2 to 4 accepted) and
-  `SimConnect_Close`
+- `SimConnect_Open` (protocol versions 2 to 6 accepted, client
+  name and protocol logged) and `SimConnect_Close`
 - `SimConnect_MapClientEventToSimEvent`; an empty event name is a
   client-only custom event
 - `SimConnect_TransmitClientEvent` for the user aircraft; event
@@ -208,13 +222,34 @@ the simulator does not publish, string variables included, is
 rejected at definition time rather than returned as a fake zero
 or empty string.
 
-Packet ids for client data, facilities, weather, AI, mission,
-flight, input, menu, text and camera calls follow the FSX SP2
-function order; they are reconstructed, covered by synthetic
-client tests, and have not been verified against a real add-on
-yet. If an id is wrong, that call is answered as some other call
-or with a generic exception, so this is the first thing a real
-add-on test has to check.
+MSFS calls: `SimConnect_TransmitClientEvent_EX1` (five data
+words, EVENT_EX1 to protocol 5/6 clients, legacy event to
+older), `RequestFacilitiesList_EX1`,
+`SubscribeToFacilities_EX1` and `UnsubscribeToFacilities_EX1`
+(in-range and out-of-range request ids; lists resent whole),
+`AddToFacilityDefinition` with `RequestFacilityData` and
+`RequestFacilityData_EX1` for flat fields (name, ICAO, region,
+latitude, longitude, altitude, magvar, frequency, localizer,
+glide slope; nested runway and taxi structures not modelled),
+and input events: `EnumerateInputEvents`, `GetInputEvent`,
+`SetInputEvent`, `SubscribeInputEvent`,
+`UnsubscribeInputEvent` and `EnumerateInputEventParams` over
+the B:, H: and L: variables the loaded aircraft publishes,
+hash-addressed with a session-stable FNV-1a hash that
+enumeration hands to the client. There is no
+RequestDataOnSimObject_EX1 in the SDK; the EX1 data family is
+the facilities one. B: and H: datums are also accepted in
+ordinary data definitions.
+
+Packet ids were audited against the open node-simconnect
+client, which speaks the wire protocol directly, and the MSFS
+SDK reference. They match through the FSX calls and the MSFS
+additions (TransmitClientEvent_EX1 0x44, facilities EX1
+0x45 to 0x4a, input events 0x4f to 0x54; receive ids
+EVENT_EX1 27, FACILITY_DATA 28, ENUMERATE_INPUT_EVENTS 34).
+They have not been verified against the official SimConnect
+DLL or a real add-on yet; `--simconnect-log` exists so the
+first real test names any mismatch immediately.
 
 ## Not supported
 
@@ -228,20 +263,19 @@ add-on test has to check.
   client event to an AI object returns ILLEGAL_OPERATION.
 - Mission calls, flight load/save and flight plan load, input
   mapping, `SetSystemState`, weather thermals and weather mode
-  calls, the EX1 event calls, and reserved keys. These are
-  parsed and return exceptions (LOAD_FLIGHTPLAN_FAILED for a
-  flight plan load).
+  calls, CommBus, flow and camera-definition calls, and
+  reserved keys. These are parsed where known and return
+  exceptions (LOAD_FLIGHTPLAN_FAILED for a flight plan load).
 - Waypoint, init-position and marker-state datum types, and
   variable-length strings.
-- Loading `dll.xml` modules in-process or launching `exe.xml`
-  programs. Native modules are never executed; external programs
-  connect over TCP or the pipe. `esp-check` reports these entries
-  per package.
+- Loading `dll.xml` modules in-process. Native modules are
+  never executed. exe.xml external programs launch only when
+  allowlisted by name, as above.
 
-No real Prepar3D add-on has been tested against this server yet;
-verification so far is synthetic clients speaking the wire format
-in the `esp-simconnect` tests. The named-pipe module was
-cross-compiled for the Windows MSVC target on its own (a full
-crate check needs the MSVC SDK headers for a C dependency), and
-has not had a runtime test on Windows.
-Report what a real add-on does.
+No real Prepar3D or MSFS add-on has been tested against this
+server yet; verification so far is synthetic clients speaking
+the wire format in the `esp-simconnect` tests, including a
+protocol 6 study-app stand-in. The named-pipe and registry
+code is Windows-only and has not had a runtime test on
+Windows. Report what a real add-on does, with
+`--simconnect-log` output.

@@ -597,6 +597,19 @@ impl Variables {
         );
     }
 
+    /// Sorted snapshot of one variable category, for enumeration
+    /// surfaces such as SimConnect input events (B:, H: and L:).
+    pub fn entries(&self, category: char) -> Vec<(String, Value)> {
+        let mut entries: Vec<(String, Value)> = self
+            .values
+            .iter()
+            .filter(|((cat, _), _)| *cat == category)
+            .map(|((_, name), variable)| (name.clone(), variable.value.clone()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+    }
+
     pub fn set_number(&mut self, name: &str, unit: &str, value: f64) {
         self.set('A', name, Some(unit), Value::Number(value));
     }
