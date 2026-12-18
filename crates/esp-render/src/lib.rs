@@ -691,7 +691,7 @@ impl Renderer {
             shadow.view(),
             shadow.sampler(),
         );
-        let aero = aero::Aero::new(&device, &camera_layout, config.format, sample_count);
+        let aero = aero::Aero::new(&device, &camera_layout, post::SCENE_FORMAT, sample_count);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
