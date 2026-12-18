@@ -840,6 +840,7 @@ dependencies = [
  "petgraph",
  "roxmltree 0.21.2",
  "rust-ini",
+ "serde_json",
  "symphonia",
  "thiserror 2.0.21",
  "uuid",

@@ -12,6 +12,7 @@ pub mod dll_gauge;
 pub mod effects;
 pub mod flight;
 pub mod gauge;
+pub mod msfs;
 pub mod panel;
 mod pbr;
 pub mod sound;
