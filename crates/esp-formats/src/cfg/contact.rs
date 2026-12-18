@@ -59,7 +59,8 @@ impl ContactPoint {
             .into_iter()
             .map(|s| parse_number("contact_points", &key, s))
             .collect::<Result<Vec<_>, _>>()?;
-        if !(14..=16).contains(&fields.len()) {
+        // MSFS appends fields after the FSX sixteen.
+        if !(14..=20).contains(&fields.len()) {
             return Err(invalid(&key, source));
         }
         let nonnegative = |index| -> Result<f64, ValueError> {
