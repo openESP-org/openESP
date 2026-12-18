@@ -62,7 +62,13 @@ pub(super) fn texture(
     let resolved = esp_assets::resolve_texture_in(roots, name);
     match resolved {
         Some(path) => {
-            let image = texture::Texture::load(&path, compressed)?;
+            let image = match texture::Texture::load(&path, compressed) {
+                Ok(image) => image,
+                Err(error) => {
+                    eprintln!("unreadable material data texture {name}: {error:#}");
+                    return Ok(None);
+                }
+            };
             let flip = image.flip_v;
             let alpha = image.normal_x_in_alpha;
             let signed = image.signed;

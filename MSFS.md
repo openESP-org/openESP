@@ -147,3 +147,33 @@ driven; stock MSFS library GUIDs (trees, lights, ground
 equipment) do not resolve without a base install; ground polygon
 and painted-line records are not decoded, so aprons come from
 the outline records only; KTX2/Basis transcoding is still open.
+
+## Real Community packages, second suite
+
+Tested 2026-12-18, personal testing only, assets outside the repo:
+FlyByWire A32NX stable 2024.1.0 (GPLv3 code, CC BY-NC 4.0 assets,
+4.4 GB, 13 glTF models, 15.9M triangles across LODs, 5 WASM
+modules, 43 JS/HTML instrument files), Bagolu Cessna 172M 1.2.0
+freeware (1.0 GB, 5 models, 2.5M triangles), and CaptainVtol
+KCRQ freeware scenery (132 KB, 1 airport, 2 BGLs). esp-check
+passes all three with 0 failures and 0 warnings. EPKK was not
+obtained: its only free source is login-walled, and no direct
+legal KTX2 livery package was found, so neither is claimed
+tested. Downloaded packages contain DDS only, zero KTX2 files.
+
+Both aircraft render parked: the A32NX at F45 and the 172M at
+KCRQ, whose runway and markings draw. Honest state: the A32NX
+fuselage shades far too dark and floats with gear state wrong;
+the 172M reads white and washed out with variant parts showing.
+Behavior XML visibility and animation driving are the common
+blocker, ahead of WASM and JS hosts, which stay dark.
+
+Fixes this suite forced: model.cfg [models] normal= is accepted
+as the exterior entry (FlyByWire spelling); one unreadable
+texture degrades its material instead of killing the render;
+the interior loads a lower LOD and resident texture mips cap at
+2048, because exterior plus interior LOD00 with 8K panel
+textures OOM-killed the A32NX render three times on this
+machine; aero particles use the HDR scene format, not the
+surface format, which was a wgpu validation error on every
+MSFS aircraft render.

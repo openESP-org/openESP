@@ -186,7 +186,16 @@ impl Uploader {
                     let mut is_panel = false;
                     let resolved = esp_assets::resolve_texture_in(texture_roots, name);
                     let texture = match resolved {
-                        Some(path) => texture::Texture::load(&path, self.compressed)?,
+                        // One unreadable texture degrades its
+                        // material, not the whole aircraft.
+                        Some(path) => match texture::Texture::load(&path, self.compressed) {
+                            Ok(texture) => texture,
+                            Err(error) => {
+                                eprintln!("unreadable model texture {name}: {error:#}");
+                                missing_texture = true;
+                                texture::Texture::rgba(1, 1, vec![255; 4], false)
+                            }
+                        },
                         None if name.starts_with('$') => {
                             if let Some(panel) = aircraft
                                 .and_then(|a| a.panel_images.get(&name.to_ascii_uppercase()))

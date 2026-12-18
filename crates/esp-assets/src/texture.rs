@@ -121,7 +121,19 @@ impl Texture {
                     }),
             };
             if compressed && let Some(format) = format {
-                let mips = (0..texture.mip_count())
+                // Cap resident size at 2048: study aircraft ship
+                // 8K panel textures, and keeping every top mip of
+                // every material resident OOM-killed the FlyByWire
+                // render. Lower mips carry the same image.
+                let first = (0..texture.mip_count())
+                    .find(|mip| {
+                        texture
+                            .surface(0, *mip)
+                            .map(|surface| surface.width <= 2048 && surface.height <= 2048)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(0);
+                let mips = (first..texture.mip_count())
                     .map(|mip| {
                         let surface = texture.surface(0, mip).context("missing DDS mip")?;
                         Ok(Mip {

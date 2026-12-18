@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use esp_formats::{cfg, gltf, mdl};
 use glam::{Mat4, Quat, Vec3};
 
@@ -299,17 +299,17 @@ pub fn load_model_file(path: &Path) -> Result<Model> {
     Ok(model_from_gltf(&parsed))
 }
 
-/// ModelInfo XML lists LOD files; the highest detail entry carries
-/// minSize 0 and is listed first in practice. Take the first
-/// ModelFile, which is the LOD00 in every package checked.
-fn model_file_from_xml(xml_path: &Path) -> Result<PathBuf> {
+/// ModelInfo XML lists LOD files highest detail first. The
+/// exterior takes LOD00; the interior takes a lower LOD because
+/// both models and their textures stay resident, and a study
+/// interior at LOD00 beside the exterior is what OOM-killed the
+/// FlyByWire A32NX render on a small machine.
+fn model_file_from_xml(xml_path: &Path, lod: usize) -> Result<PathBuf> {
     let text = std::fs::read_to_string(xml_path)
         .with_context(|| format!("reading {}", xml_path.display()))?;
+    let mut files = Vec::new();
     let mut search = text.as_str();
-    loop {
-        let Some(at) = search.to_ascii_lowercase().find("modelfile") else {
-            bail!("no ModelFile in {}", xml_path.display());
-        };
+    while let Some(at) = search.to_ascii_lowercase().find("modelfile") {
         let rest = &search[at + "modelfile".len()..];
         if let Some(quoted) = rest
             .trim_start()
@@ -318,19 +318,22 @@ fn model_file_from_xml(xml_path: &Path) -> Result<PathBuf> {
             .and_then(|value| value.strip_prefix('"'))
             && let Some(end) = quoted.find('"')
         {
-            let name = &quoted[..end];
-            let dir = xml_path.parent().unwrap_or(Path::new("."));
-            return crate::resolve_path(dir, name);
+            files.push(quoted[..end].to_string());
         }
         search = rest;
     }
+    let name = files
+        .get(lod.min(files.len().saturating_sub(1)))
+        .with_context(|| format!("no ModelFile in {}", xml_path.display()))?;
+    let dir = xml_path.parent().unwrap_or(Path::new("."));
+    crate::resolve_path(dir, name)
 }
 
-fn load_model_entry(model_dir: &Path, entry: &str) -> Result<Model> {
+fn load_model_entry(model_dir: &Path, entry: &str, lod: usize) -> Result<Model> {
     let path = crate::resolve_path(model_dir, entry)?;
     let lower = entry.to_ascii_lowercase();
     if lower.ends_with(".xml") {
-        load_model_file(&model_file_from_xml(&path)?)
+        load_model_file(&model_file_from_xml(&path, lod)?)
     } else {
         load_model_file(&path)
     }
@@ -363,13 +366,18 @@ pub fn load_aircraft(root: &Path, variant_index: u32) -> Result<Aircraft> {
     };
     let model_dir = crate::resolve_path(&simobject, &model_name)?;
     let model_cfg = read_config(&crate::resolve_path(&model_dir, "model.cfg")?)?;
-    let exterior_entry = model_cfg
-        .value("models", "exterior")?
-        .context("model.cfg has no [models] exterior entry")?
-        .to_string();
-    let exterior = load_model_entry(&model_dir, &exterior_entry)?;
+    // Packages name the exterior entry "exterior" or, in the
+    // FSX-descended spelling FlyByWire uses, "normal".
+    let exterior_entry = match model_cfg.value("models", "exterior")? {
+        Some(entry) => entry.to_string(),
+        None => model_cfg
+            .value("models", "normal")?
+            .context("model.cfg has no [models] exterior or normal entry")?
+            .to_string(),
+    };
+    let exterior = load_model_entry(&model_dir, &exterior_entry, 0)?;
     let interior = match model_cfg.value("models", "interior")? {
-        Some(entry) => match load_model_entry(&model_dir, entry) {
+        Some(entry) => match load_model_entry(&model_dir, entry, 2) {
             Ok(model) => Some(model),
             Err(error) => {
                 eprintln!("msfs interior model skipped: {error:#}");
