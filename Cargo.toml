@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/esp-formats",
+    "crates/esp-instruments",
     "crates/esp-installs",
     "crates/esp-assets",
     "crates/esp-audio",

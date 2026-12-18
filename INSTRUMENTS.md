@@ -1,0 +1,77 @@
+# Instrument hosts: WASM, HTML/JS, Wwise placeholder
+
+Crate `esp-instruments`. One variable bank and one RGBA panel
+canvas shared by both hosts, so a WASM systems module and an
+HTML display in the same aircraft talk through the same L vars
+and events the XML and DLL gauges use.
+
+## WASM host
+
+wasmtime 36, sandboxed: fuel per call, 512 MB memory cap, WASI
+preview1 with the package directory preopened read-only, no
+network. Lifecycle covers both documented shapes:
+
+- Gauge modules: `NAME_gauge_callback` with the legacy service
+  ids (install, initialize, update, draw, kill), plus the 2024
+  split callbacks `NAME_gauge_init/update/draw/kill` and mouse
+  handlers when exported. Gauge name comes from panel.cfg
+  `wasm_gauge=` or is auto-detected from exports.
+- Standalone modules: `module_init`, `module_update` and the
+  physics/systems/late update variants, `module_deinit`.
+
+`env` imports bound to the bank: named L vars, aircraft vars by
+enum, calculator code through the same RPN dialect as XML
+gauges, key events, CommBus register/call, and a SimConnect
+subset (open, data definitions, request/set data on sim object
+with dispatch delivery through the module callback, client data
+areas, client events, system events). NanoVG subset draws rect,
+circle and text into the panel canvas. fsRender calls are
+recorded, not rasterized. Anything else traps by name, so the
+log says exactly which call a module needed.
+
+Verified: synthetic WAT gauge lifecycle, calculator write,
+canvas draw, unknown-import trap by name, all in unit tests.
+Real FlyByWire A32NX modules: `fbw.wasm` loads, installs,
+updates and writes 47 L vars (throttle mapping, simulation rate
+limits, radio receiver state) and reads its config through the
+sandboxed filesystem, falling back to defaults. `systems.wasm`
+loads and installs, then traps in its SimConnect dispatch
+callback with an uninitialized table element; that is the next
+bug to chase. Displays stay dark because FBW displays are HTML.
+UH-60 `StandaloneModule.wasm` (281 imports, 4099 memory pages)
+loads, runs module_init and updates without trapping.
+
+Probe: `cargo run -p esp-instruments --example probe -- <module.wasm>`
+prints imports, callbacks, L vars, events, traps and lit pixels.
+`-- synthetic <out.png>` renders the synthetic WASM and HTML
+displays side by side.
+
+## HTML/CSS/JS host
+
+QuickJS (rquickjs) with a minimal DOM, CSS subset and canvas 2D
+rasterizer, rendering to the same panel canvas. Template HTML,
+linked CSS and `import-script` files resolve in the package VFS
+(html_ui for absolute paths). SimVar bridge covers get/set,
+game and global vars; BaseInstrument and registerInstrument
+lifecycle, timers, Include(), Coherent stubs and mouse click
+dispatch into element handlers all work.
+
+Verified: synthetic instrument reads airspeed through SimVar,
+draws text and a canvas tape, and a click increments an L var,
+all in unit tests and the synthetic screenshot. Real FBW Clock
+loads its CSS and template and lights 1872 pixels, then its
+script stops on missing Avionics Framework globals
+(`RunwayDesignator is not defined`, base-sim `dataStorage.js`
+absent). UH-60 misc instrument stops inside its script. Full
+Avionics Framework displays (PFD, ND, EWD, MCDU) need a real
+web engine with DOM, CSS layout, canvas and WebGL; Coherent GT
+is proprietary and Chromium/WebKit packaging is the open
+decision. Those displays stay dark and are reported as such,
+never faked.
+
+## Wwise
+
+Banks are proprietary and unreadable here. `SoundMap` scans the
+package, lists bank files, and maps sound event names to loose
+wav files when the author shipped them. No bank playback is
+claimed.

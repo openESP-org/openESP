@@ -128,7 +128,7 @@ pub fn check(report: &mut Report, path: &Path) {
             report.line(
                 "    ",
                 &format!(
-                    "instruments: {} htmlgauge entries, {} JS/HTML files (JS host not implemented)",
+                    "instruments: {} htmlgauge entries, {} JS/HTML files (QuickJS host: simple instruments light, Avionics Framework dark)",
                     inv.html_gauges, inv.js_instruments
                 ),
             );
@@ -137,7 +137,7 @@ pub fn check(report: &mut Report, path: &Path) {
             report.line(
                 "    ",
                 &format!(
-                    "WASM: {} modules, {} valid headers (host not implemented, see MSFS.md)",
+                    "WASM: {} modules, {} valid headers (wasmtime host in esp-instruments, see INSTRUMENTS.md)",
                     inv.wasm_modules.len(),
                     inv.wasm_valid
                 ),
@@ -147,7 +147,7 @@ pub fn check(report: &mut Report, path: &Path) {
             report.line(
                 "    ",
                 &format!(
-                    "Wwise: {} banks (playback not implemented)",
+                    "Wwise: {} banks (unreadable, loose-wav placeholder mapping only)",
                     inv.wwise_banks
                 ),
             );
@@ -160,7 +160,7 @@ pub fn check(report: &mut Report, path: &Path) {
         }
         report.line(
             "    ",
-            "matrix: package/VFS ok, glTF ok, KTX2 part, BGL part, cfg ok, behavior part, WASM no, JS no, Wwise no",
+            "matrix: package/VFS ok, glTF ok, KTX2 part, BGL part, cfg ok, behavior part, WASM part, JS part, Wwise placeholder",
         );
     }
     if !vfs.overrides.is_empty() {
