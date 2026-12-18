@@ -176,6 +176,51 @@ fn ground_detail(colour: vec3<f32>, position: vec3<f32>, amplitude: f32) -> vec3
         * vec3(1.0 + 0.04 * coarse, 1.0, 1.0 - 0.04 * coarse);
 }
 
+// Macro patch variation at field and valley scale. The 36 m
+// octave in ground_detail stops far short of the scale at which
+// real ground changes: fields, soil moisture and vegetation
+// density vary over hundreds of metres, and without that the
+// midground is one repeating wash to the horizon.
+fn terrain_macro(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
+    let world_xz = position.xz + camera.ground.xy;
+    let footprint = length(fwidth(world_xz));
+    var result = colour;
+    let field = ground_noise(world_xz / 280.0 + vec2(71.0, 19.0));
+    let valley = ground_noise(world_xz / 1400.0 + vec2(13.0, 97.0));
+    let fade = 1.0 - smoothstep(60.0, 220.0, footprint);
+    let patchiness = (field - 0.5) * 0.34 + (valley - 0.5) * 0.22;
+    result *= 1.0 + patchiness * fade;
+    // Warm dry patches against cool damp ones.
+    let warm = (field - 0.5) * fade;
+    result *= vec3(1.0 + 0.07 * warm, 1.0 + 0.02 * warm, 1.0 - 0.08 * warm);
+    return result;
+}
+
+// Procedural detail normal for terrain: two noise-gradient
+// octaves so low sun rakes across ground texture instead of
+// lighting a smooth sheet. Footprint faded like the albedo
+// detail, strongest near the camera where P3D detail maps and
+// MSFS detail layers do their work.
+fn terrain_detail_normal(n: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
+    let world_xz = position.xz + camera.ground.xy;
+    let footprint = length(fwidth(world_xz));
+    var gradient = vec2(0.0);
+    let cells = array(3.0, 14.0);
+    let strengths = array(0.16, 0.10);
+    for (var i = 0; i < 2; i += 1) {
+        let fade = 1.0 - smoothstep(cells[i] * 0.25, cells[i] * 0.8, footprint);
+        if fade <= 0.001 { continue; }
+        let p = world_xz / cells[i] + vec2(f32(i) * 31.0, f32(i) * 47.0);
+        let e = 0.35;
+        gradient += vec2(
+            ground_noise(p + vec2(e, 0.0)) - ground_noise(p - vec2(e, 0.0)),
+            ground_noise(p + vec2(0.0, e)) - ground_noise(p - vec2(0.0, e)),
+        ) * strengths[i] * fade;
+    }
+    if length(gradient) < 0.001 { return n; }
+    return normalize(n + vec3(-gradient.x, 0.0, -gradient.y));
+}
+
 // Analytic environment probe: sky gradient, horizon haze, ground
 // bounce and a sun lobe, blurred toward the hemisphere average as
 // roughness rises. This is the reflection every dry surface was
@@ -397,6 +442,44 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
                 colour.a,
             );
         }
+        if surface_mode > 2.5 {
+            // Break the 1200 m terrain tile: a rotated, rescaled
+            // second sample blended by macro noise, the classic
+            // anti-repeat trick, plus field-scale patch colour.
+            let rotated = vec2(
+                input.uv.x * 0.80 - input.uv.y * 0.60,
+                input.uv.x * 0.60 + input.uv.y * 0.80,
+            ) * 0.37 + vec2(13.7, 7.3);
+            let second = textureSample(diffuse_texture, texture_sampler, rotated);
+            let world_xz = input.camera_relative_position.xz + camera.ground.xy;
+            let blend = smoothstep(0.35, 0.65,
+                ground_noise(world_xz / 420.0 + vec2(53.0, 29.0)));
+            colour = vec4(mix(colour.rgb, second.rgb * draw.diffuse.rgb,
+                blend * 0.45), colour.a);
+            colour = vec4(terrain_macro(colour.rgb,
+                input.camera_relative_position), colour.a);
+            // Steep ground shows rock and scree, not stretched
+            // grass texture: slope tint by face normal.
+            let slope = 1.0 - smoothstep(0.55, 0.85,
+                abs(normalize(input.normal).y));
+            if slope > 0.01 {
+                let rock = vec3(0.30, 0.27, 0.24)
+                    * (0.8 + 0.4 * ground_noise(world_xz / 9.0));
+                colour = vec4(mix(colour.rgb, rock, slope * 0.75), colour.a);
+            }
+        }
+        if surface_mode > 1.9 && surface_mode < 2.1 {
+            // Painted markings wear: rubber, chipping and dirt
+            // break the flat decal colour at stand distance.
+            let world_xz = input.camera_relative_position.xz + camera.ground.xy;
+            let footprint = length(fwidth(world_xz));
+            let fade = 1.0 - smoothstep(0.08, 0.5, footprint);
+            let wear = ground_noise(world_xz / 1.7 + vec2(23.0, 41.0));
+            let chip = ground_noise(world_xz / 0.23 + vec2(5.0, 67.0));
+            colour = vec4(colour.rgb
+                * (1.0 - fade * (smoothstep(0.55, 0.85, wear) * 0.35
+                    + smoothstep(0.78, 0.95, chip) * 0.30)), colour.a);
+        }
     }
     let daylight = daylight_factor(camera.sun.y);
     var emission = vec3(0.0);
@@ -423,6 +506,9 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         n = normalize(t * xy.x + b * xy.y + n * z);
     }
     n *= select(-1.0, 1.0, front_facing);
+    if draw.settings.y > 2.5 && draw.settings.y < 5.5 {
+        n = terrain_detail_normal(n, input.camera_relative_position);
+    }
     let sun_shadow = shadow_factor(input.camera_relative_position, n);
     // Unified surface response. Every solid surface gets specular,
     // fresnel and environment reflection, the X-Plane 12 rule: no
@@ -646,6 +732,29 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         // makes pavement read as soaked even away from the sun.
         let reflected = reflect(-view, surface_n);
         lit += haze_colour(reflected) * fresnel * reflectivity * mix(0.55, 0.95, puddle);
+        if water > 0.01 {
+            // Shoreline foam where the land-class water factor
+            // transitions, plus crest foam on wave tops. MSFS
+            // and P3D both treat shore foam as its own system;
+            // without it the coast is a hard colour edge.
+            let margin = input.tangent.b - input.tangent.r;
+            let shore = (1.0 - smoothstep(0.10, 0.30, margin))
+                * smoothstep(0.0, 0.05, margin);
+            let foam_noise = ground_noise(world_xz / 6.0
+                + vec2(camera.world.z * 0.14, camera.world.z * 0.09))
+                * 0.6 + ground_noise(world_xz / 1.8
+                - vec2(camera.world.z * 0.22, 0.0)) * 0.4;
+            let foam = shore * smoothstep(0.42, 0.72, foam_noise)
+                + smoothstep(0.86, 0.98, foam_noise)
+                    * clamp(camera.ground.w / 14.0, 0.0, 0.6) * water;
+            let foam_colour = mix(vec3(0.05, 0.06, 0.07),
+                vec3(0.85, 0.88, 0.90), daylight);
+            lit = mix(lit, foam_colour, clamp(foam, 0.0, 0.85));
+            // Shallow water near shore reads turquoise over sand,
+            // deep water darkens toward the horizon colour.
+            let shallow = (1.0 - smoothstep(0.12, 0.45, margin)) * water;
+            lit += vec3(0.02, 0.10, 0.09) * shallow * daylight;
+        }
         // Lamp streaks: rough wet asphalt smears a floodlight
         // toward the camera. Anisotropic specular with the
         // half-vector stretched along the view azimuth gives the

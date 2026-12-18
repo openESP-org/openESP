@@ -63,8 +63,8 @@ fn tree_hash(p: vec2<f32>) -> f32 {
     @builtin(vertex_index) vertex: u32,
     @builtin(instance_index) instance: u32,
 ) -> Output {
-    let grid = 112.0;
-    let cell = vec2(f32(instance % 112u), f32(instance / 112u));
+    let grid = 192.0;
+    let cell = vec2(f32(instance % 192u), f32(instance / 192u));
     let spacing = trees.centre.z * 2.0 / grid;
     let world_cell = floor(trees.centre.xy / spacing) + cell - grid * 0.5;
     let jitter = vec2(
@@ -78,7 +78,7 @@ fn tree_hash(p: vec2<f32>) -> f32 {
     // Density decides presence; clumping noise breaks up the grid
     // into woods and clearings at a larger scale.
     let clump = tree_hash(floor(base / 110.0));
-    if tree_hash(world_cell + vec2(7.0, 31.0)) > density * (0.45 + 0.75 * clump) {
+    if tree_hash(world_cell + vec2(7.0, 31.0)) > min(density * (0.65 + 1.05 * clump), 1.0) {
         scale = 0.0;
     }
     if field.b > 0.5 { scale = 0.0; }
@@ -111,15 +111,16 @@ fn tree_hash(p: vec2<f32>) -> f32 {
     let angle = tree_hash(world_cell + vec2(13.0, 5.0)) * 3.14159265
         + f32(quad % 2u) * 1.5707963;
     let direction = vec2(cos(angle), sin(angle));
-    let canopy_width = height * mix(0.34, 0.20, conifer);
+    let canopy_width = height * mix(0.44, 0.24, conifer);
     let width = mix(0.16, canopy_width, canopy);
     let base_height = mix(0.0, height * mix(0.22, 0.08, conifer), canopy);
     let quad_height = mix(height * 0.42, height * mix(0.78, 0.92, conifer), canopy);
     let y = base_height + up * quad_height;
     // Canopy sway in wind, growing with height.
     let wind = clamp(camera.ground.w / 12.0, 0.0, 1.5);
+    let gust = 0.6 + 0.4 * sin(camera.world.z * 0.37 + base.x * 0.008 - base.y * 0.006);
     let sway = sin(camera.world.z * (0.9 + wind * 0.6) + base.x * 0.03 + base.y * 0.021)
-        * (0.04 + 0.16 * wind) * canopy * up;
+        * (0.05 + 0.24 * wind) * gust * canopy * up;
     var local = vec3(
         base.x - trees.camera_position.x + direction.x * side * width + sway,
         field.r + y - trees.camera_position.z,
@@ -190,7 +191,7 @@ fn tree_hash(p: vec2<f32>) -> f32 {
         if length(p) + (noise - 0.5) * 0.30 + bare * noise * 0.85 > 1.0 { discard; }
         let leaf = 0.75 + 0.5 * noise;
         var low = vec3(0.035, 0.085, 0.028);
-        var high = vec3(0.15, 0.29, 0.095);
+        var high = vec3(0.09, 0.20, 0.06);
         if input.species > 0.5 && input.species < 1.5 {
             low = vec3(0.02, 0.06, 0.03);
             high = vec3(0.07, 0.17, 0.07);
@@ -199,7 +200,7 @@ fn tree_hash(p: vec2<f32>) -> f32 {
                 (1.0 - smoothstep(-0.95, -0.4, season)) * input.uv.y * 0.55);
         } else if input.species > 1.5 {
             low = vec3(0.10, 0.16, 0.05);
-            high = vec3(0.30, 0.42, 0.14);
+            high = vec3(0.18, 0.30, 0.09);
         }
         // Autumn colour on the way into winter, spring green on
         // the way out; summer is the base palette.
@@ -217,6 +218,21 @@ fn tree_hash(p: vec2<f32>) -> f32 {
         // Birch trunks are pale; the rest are brown.
         colour = select(vec3(0.16, 0.11, 0.07), vec3(0.62, 0.60, 0.55),
             input.species > 1.5) * input.shade;
+    }
+    // Leaf translucency, the X-Plane 12 vegetation term: sun
+    // through the canopy toward the camera glows yellow-green,
+    // strongest at low sun and in broadleaf crowns. Without it
+    // backlit forest is a black silhouette wall.
+    if input.kind > 0.5 {
+        let sun = normalize(camera.sun.xyz);
+        let through = pow(max(dot(input.ray, sun), 0.0), 4.0);
+        let leafiness = select(1.0, 0.45,
+            input.species > 0.5 && input.species < 1.5);
+        colour += vec3(0.08, 0.13, 0.03) * through * leafiness
+            * daylight * exp(-max(sun.y, 0.0) * 1.8) * input.uv.y;
+        // Sunlit crown top against shaded underside.
+        colour *= 0.78 + 0.34 * input.uv.y
+            * clamp(sun.y * 2.0, 0.15, 1.0);
     }
     colour *= mix(0.005, 1.0, daylight);
     if camera.moon.w > 0.01 {
