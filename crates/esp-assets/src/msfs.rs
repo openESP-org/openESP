@@ -138,7 +138,7 @@ pub fn model_from_gltf(source: &gltf::Model) -> Model {
                     let slot = skin.joints.iter().position(|j| *j == joint_node)?;
                     skin.inverse_bind_matrices
                         .get(slot)
-                        .map(|matrix| Mat4::from_cols_array(matrix))
+                        .map(Mat4::from_cols_array)
                 });
                 if joint.is_some() && inverse_bind.is_none() {
                     behavior_diagnostics.push(format!(

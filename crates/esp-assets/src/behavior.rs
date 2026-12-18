@@ -68,7 +68,12 @@ fn parse_xml(text: &str) -> Result<Element> {
         for child in node.children() {
             if child.is_element() {
                 element.children.push(convert(child));
-            } else if let Some(text) = child.text() {
+            } else if child.is_text()
+                && let Some(text) = child.text()
+            {
+                // Comments also carry text in roxmltree; code
+                // elements with an XML comment inside must not
+                // inherit the comment as calculator tokens.
                 element.text.push_str(text);
             }
         }
@@ -109,8 +114,29 @@ fn strip_unresolved(text: &str) -> String {
 /// In RPN code an unset parameter expands to nothing in the
 /// simulator, which would leave a bare operator and underflow
 /// the calculator stack. Zero keeps the expression evaluable.
+/// A variable reference built from an unset parameter, such as
+/// `(#SIMVAR#, #UNITS#)` or `(#TOGGLE#_LOCK)`, is not a valid
+/// reference at all, so the whole parenthesised group becomes
+/// zero instead of leaving `0, 0` or `0_LOCK` tokens behind.
 fn strip_unresolved_code(text: &str) -> String {
-    strip_unresolved_with(text, "0")
+    let mut cleaned = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('(') {
+        let Some(close) = rest[open..].find(')') else {
+            break;
+        };
+        let group = &rest[open..=open + close];
+        if group.contains('#') && !group.contains('{') {
+            cleaned.push_str(&rest[..open]);
+            cleaned.push('0');
+            rest = &rest[open + close + 1..];
+        } else {
+            cleaned.push_str(&rest[..=open]);
+            rest = &rest[open + 1..];
+        }
+    }
+    cleaned.push_str(rest);
+    strip_unresolved_with(&cleaned, "0")
 }
 
 fn strip_unresolved_with(text: &str, replacement: &str) -> String {
@@ -194,6 +220,13 @@ fn process_value(element: &Element, params: &Params) -> String {
 /// wrappers. Values substitute against params as they accumulate,
 /// so later parameters can build on earlier ones.
 fn collect_params(element: &Element, params: &mut Params, depth: usize) {
+    collect_params_mode(element, params, depth, true);
+}
+
+/// With `overwrite` false, existing values win: template
+/// defaults fill only what the caller did not supply, while
+/// conditions and substitutions still see the caller scope.
+fn collect_params_mode(element: &Element, params: &mut Params, depth: usize, overwrite: bool) {
     if depth > 16 {
         return;
     }
@@ -206,21 +239,23 @@ fn collect_params(element: &Element, params: &mut Params, depth: usize) {
                     child.child("False")
                 };
                 match branch {
-                    Some(branch) => collect_params(branch, params, depth + 1),
+                    Some(branch) => collect_params_mode(branch, params, depth + 1, overwrite),
                     None => {
                         if condition_true(child, params) {
-                            collect_params(child, params, depth + 1);
+                            collect_params_mode(child, params, depth + 1, overwrite);
                         }
                     }
                 }
             }
             "switch" => {
                 if let Some(branch) = switch_branch(child, params) {
-                    collect_params(branch, params, depth + 1);
+                    collect_params_mode(branch, params, depth + 1, overwrite);
                 }
             }
-            "parameters" => collect_params(child, params, depth + 1),
-            "true" | "false" | "case" | "default" => collect_params(child, params, depth + 1),
+            "parameters" => collect_params_mode(child, params, depth + 1, overwrite),
+            "true" | "false" | "case" | "default" => {
+                collect_params_mode(child, params, depth + 1, overwrite)
+            }
             _ => {
                 if child.children.is_empty()
                     || child
@@ -228,8 +263,11 @@ fn collect_params(element: &Element, params: &mut Params, depth: usize) {
                         .iter()
                         .all(|c| c.name.eq_ignore_ascii_case("Condition"))
                 {
-                    let value = process_value(child, params);
-                    params.insert(child.name.to_ascii_uppercase(), value);
+                    let key = child.name.to_ascii_uppercase();
+                    if overwrite || !params.contains_key(&key) {
+                        let value = process_value(child, params);
+                        params.insert(key, value);
+                    }
                 }
             }
         }
@@ -250,31 +288,29 @@ fn condition_true(element: &Element, params: &Params) -> bool {
             .get(&name.to_ascii_uppercase())
             .is_some_and(|value| !value.trim().is_empty());
     }
-    if let Some(test) = element.child("Test") {
-        for comparison in &test.children {
-            let value = comparison
-                .child("Value")
-                .map(|v| substitute(&v.text_trimmed(), params))
-                .unwrap_or_default();
-            let value = params
-                .get(&value.to_ascii_uppercase())
-                .cloned()
-                .unwrap_or(value);
-            let number = comparison
-                .child("Number")
-                .and_then(|n| n.text_trimmed().parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let value = value.trim().parse::<f64>().unwrap_or(0.0);
-            return match comparison.name.to_ascii_lowercase().as_str() {
-                "greater" => value > number,
-                "less" => value < number,
-                "equal" => value == number,
-                "greaterequal" | "greaterorequal" => value >= number,
-                "lessequal" | "lessorequal" => value <= number,
-                "notequal" => value != number,
-                _ => false,
-            };
-        }
+    if let Some(comparison) = element.child("Test").and_then(|t| t.children.first()) {
+        let value = comparison
+            .child("Value")
+            .map(|v| substitute(&v.text_trimmed(), params))
+            .unwrap_or_default();
+        let value = params
+            .get(&value.to_ascii_uppercase())
+            .cloned()
+            .unwrap_or(value);
+        let number = comparison
+            .child("Number")
+            .and_then(|n| n.text_trimmed().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let value = value.trim().parse::<f64>().unwrap_or(0.0);
+        return match comparison.name.to_ascii_lowercase().as_str() {
+            "greater" => value > number,
+            "less" => value < number,
+            "equal" => value == number,
+            "greaterequal" | "greaterorequal" => value >= number,
+            "lessequal" | "lessorequal" => value <= number,
+            "notequal" => value != number,
+            _ => false,
+        };
     }
     true
 }
@@ -304,8 +340,8 @@ fn switch_branch<'a>(element: &'a Element, params: &Params) -> Option<&'a Elemen
 }
 
 struct Template {
-    defaults: Element,
-    overrides: Option<Element>,
+    defaults: Vec<Element>,
+    overrides: Vec<Element>,
     body: Vec<Element>,
 }
 
@@ -324,10 +360,8 @@ fn resolve_include(
         (value, false)
     } else if let Some(value) = element.attr("Path") {
         (value, false)
-    } else if let Some(value) = element.attr("RelativeFile") {
-        (value, true)
     } else {
-        return None;
+        (element.attr("RelativeFile")?, true)
     };
     let normalized = value.replace('\\', "/");
     let base = if relative {
@@ -416,18 +450,43 @@ impl Behavior {
                 }
                 "template" => {
                     if let Some(name) = child.attr("Name") {
+                        // Both spellings occur, sometimes several
+                        // blocks in sequence: the legacy
+                        // Default/OverrideTemplateParameters and
+                        // Parameters Type="Default"/"Override".
+                        let kind = |c: &Element| {
+                            if c.name.eq_ignore_ascii_case("DefaultTemplateParameters")
+                                || (c.name.eq_ignore_ascii_case("Parameters")
+                                    && c.attr("Type")
+                                        .is_some_and(|t| t.eq_ignore_ascii_case("Default")))
+                            {
+                                Some(true)
+                            } else if c.name.eq_ignore_ascii_case("OverrideTemplateParameters")
+                                || (c.name.eq_ignore_ascii_case("Parameters")
+                                    && c.attr("Type")
+                                        .is_some_and(|t| t.eq_ignore_ascii_case("Override")))
+                            {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        };
                         let defaults = child
-                            .child("DefaultTemplateParameters")
+                            .children
+                            .iter()
+                            .filter(|c| kind(c) == Some(true))
                             .cloned()
-                            .unwrap_or_default();
-                        let overrides = child.child("OverrideTemplateParameters").cloned();
+                            .collect();
+                        let overrides = child
+                            .children
+                            .iter()
+                            .filter(|c| kind(c) == Some(false))
+                            .cloned()
+                            .collect();
                         let body = child
                             .children
                             .iter()
-                            .filter(|c| {
-                                !c.name.eq_ignore_ascii_case("DefaultTemplateParameters")
-                                    && !c.name.eq_ignore_ascii_case("OverrideTemplateParameters")
-                            })
+                            .filter(|c| kind(c).is_none())
                             .cloned()
                             .collect();
                         self.templates.insert(
@@ -578,7 +637,7 @@ impl Binder<'_> {
                     .attr("Frequency")
                     .or_else(|| element.attr("Fraquency"))
                     .and_then(|v| substitute(v, params).parse::<f64>().ok());
-                let code = strip_unresolved(&substitute(&element.text_trimmed(), params));
+                let code = strip_unresolved_code(&substitute(&element.text_trimmed(), params));
                 if !code.trim().is_empty() {
                     self.model.updates.push(Update {
                         expression: code,
@@ -592,7 +651,7 @@ impl Binder<'_> {
                 if let Some(code) = element
                     .child("Parameter")
                     .and_then(|p| p.child("Code"))
-                    .map(|c| strip_unresolved(&substitute(&c.text_trimmed(), params)))
+                    .map(|c| strip_unresolved_code(&substitute(&c.text_trimmed(), params)))
                 {
                     self.bind_visibility(node, &code);
                 }
@@ -607,7 +666,7 @@ impl Binder<'_> {
                     element
                         .child("Parameter")
                         .and_then(|p| p.child("Code"))
-                        .map(|c| strip_unresolved(&substitute(&c.text_trimmed(), params))),
+                        .map(|c| strip_unresolved_code(&substitute(&c.text_trimmed(), params))),
                 ) {
                     let mut call_params = params.clone();
                     call_params.insert("ANIM_NAME".into(), name);
@@ -634,21 +693,14 @@ impl Binder<'_> {
         if let Some(template) = self.behavior.templates.get(&upper) {
             let mut params = call_params.clone();
             // Defaults fill only what the caller did not supply,
-            // then overrides replace unconditionally.
-            let mut defaults = Params::new();
-            collect_params(&template.defaults, &mut defaults, 0);
-            for (key, value) in defaults {
-                params.entry(key).or_insert(value);
+            // then overrides replace unconditionally. Both see
+            // the accumulating scope, so a later block can build
+            // on an earlier one and conditions test caller values.
+            for defaults in &template.defaults {
+                collect_params_mode(defaults, &mut params, 0, false);
             }
-            if let Some(overrides) = &template.overrides {
-                let mut values = Params::new();
-                let mut scope = params.clone();
-                collect_params(overrides, &mut values, 0);
-                for (key, value) in values {
-                    let value = substitute(&value, &scope);
-                    scope.insert(key.clone(), value.clone());
-                    params.insert(key, value);
-                }
+            for overrides in &template.overrides {
+                collect_params(overrides, &mut params, 0);
             }
             for child in &template.body.clone() {
                 self.walk(child, &params, node, depth + 1);
@@ -665,7 +717,7 @@ impl Binder<'_> {
         self.bind_generic(call_params, node);
     }
 
-    fn param<'a>(&self, params: &'a Params, key: &str) -> Option<String> {
+    fn param(&self, params: &Params, key: &str) -> Option<String> {
         params
             .get(key)
             .map(|value| {
@@ -683,6 +735,13 @@ impl Binder<'_> {
                 }
             })
             .filter(|value| !value.trim().is_empty())
+    }
+
+    fn target_node(&self, params: &Params, node: Option<&str>) -> Option<String> {
+        self.param(params, "NODE_ID")
+            .or_else(|| self.param(params, "NODE"))
+            .or_else(|| self.param(params, "ANIM_NODE_ID"))
+            .or_else(|| node.map(str::to_string))
     }
 
     fn bind_visibility(&mut self, node: Option<&str>, code: &str) {
@@ -729,12 +788,15 @@ impl Binder<'_> {
             .param(params, "ANIM_LAG")
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| *v > 0.0);
-        let wrap = self
-            .param(params, "ANIM_WRAP")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1");
-        let delta = self
-            .param(params, "ANIM_DELTA")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1");
+        let tire = name.to_ascii_lowercase().contains("tire");
+        let wrap = tire
+            || self
+                .param(params, "ANIM_WRAP")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1");
+        let delta = tire
+            || self
+                .param(params, "ANIM_DELTA")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1");
         let Some(animation) = self
             .model
             .animations
@@ -773,7 +835,42 @@ impl Binder<'_> {
             .param(params, "ANIM_LENGTH")
             .and_then(|v| v.trim().parse::<f64>().ok())
             .unwrap_or(100.0);
-        let code = if lower.contains("gear") && !lower.contains("door") {
+        // Stock push-button and switch templates carry no
+        // ANIM_CODE: the button frame is its down state, the
+        // switch frame is whichever STATE test holds.
+        let state_tests: Vec<(usize, String)> = (0..8)
+            .filter_map(|i| {
+                self.param(params, &format!("STATE{i}_TEST"))
+                    .map(|test| (i, test))
+            })
+            .collect();
+        let state_count = state_tests.last().map(|(i, _)| i + 1).unwrap_or(0);
+        let code = if self
+            .param(params, "LOCK_NODE_ID")
+            .is_some_and(|lock| lock.trim().eq_ignore_ascii_case(name.trim()))
+            && let Some(toggle) = self.param(params, "TOGGLE_SIMVAR")
+        {
+            // Guard cover over a covered push button: its frame
+            // is the lock variable the click code toggles.
+            format!("({}_LOCK, Bool) {length} *", toggle.trim())
+        } else if let Some(down) = self.param(params, "DOWN_STATE_CODE") {
+            format!("{down} {length} *")
+        } else if state_count > 1 {
+            let step = length / (state_count - 1) as f64;
+            let terms: Vec<String> = state_tests
+                .iter()
+                .filter(|(i, _)| *i > 0)
+                .map(|(i, test)| format!("{test} {} *", step * *i as f64))
+                .collect();
+            terms.join(" + ")
+        } else if lower.contains("door") && self.param(params, "ID").is_some() {
+            let id = self.param(params, "ID").unwrap();
+            format!("(A:EXIT OPEN:{}, percent over 100) {length} *", id.trim())
+        } else if lower.contains("tire") {
+            // Rolling increment per frame, integrated by the
+            // delta animation path and wrapped over the keys.
+            "(A:GROUND VELOCITY, knots) (A:ANIMATION DELTA TIME, seconds) * 13.6 *".into()
+        } else if lower.contains("gear") && !lower.contains("door") {
             // Gear down is the full frame in MSFS percent keys.
             let index = if lower.starts_with('c') || lower.contains("center") {
                 0
@@ -820,9 +917,7 @@ impl Binder<'_> {
     }
 
     fn bind_mouse(&mut self, params: &Params, node: Option<&str>) {
-        let node_name = self
-            .param(params, "NODE_ID")
-            .or_else(|| node.map(str::to_string));
+        let node_name = self.target_node(params, node);
         let Some(node_name) = node_name else {
             return;
         };
@@ -905,9 +1000,7 @@ impl Binder<'_> {
     /// Bind the generic parameter vocabulary most templates share.
     fn bind_generic(&mut self, params: &Params, node: Option<&str>) {
         if let Some(code) = self.param(params, "VISIBILITY_CODE") {
-            let target = self
-                .param(params, "NODE_ID")
-                .or_else(|| node.map(str::to_string));
+            let target = self.target_node(params, node);
             self.bind_visibility(target.as_deref(), &code);
         }
         if self.param(params, "ANIM_NAME").is_some() {
@@ -1006,9 +1099,7 @@ impl Binder<'_> {
                 // geometry degrade to off; visibility and mouse
                 // parameters still bind.
                 if let Some(code) = self.param(params, "VISIBILITY_CODE") {
-                    let target = self
-                        .param(params, "NODE_ID")
-                        .or_else(|| node.map(str::to_string));
+                    let target = self.target_node(params, node);
                     self.bind_visibility(target.as_deref(), &code);
                 }
                 self.bind_mouse(params, node);
@@ -1032,6 +1123,10 @@ impl Binder<'_> {
             "ANIM_NAME_RIGHT",
             "ANIM_NAME_TRIM",
             "ANIM_NAME_KNOB",
+            "ANIM_NAME_BUTTON",
+            "ANIM_NAME_SWITCH",
+            "ANIM_NAME_PUSHPULL",
+            "ANIM_NAME_LEVER",
             "ANIM_NAME_PUSH",
             "ANIM_NAME_PULL",
             "ANIM_NAME_YOKE_X",
@@ -1041,10 +1136,10 @@ impl Binder<'_> {
             if let Some(name) = self.param(params, key) {
                 let mut call = params.clone();
                 call.insert("ANIM_NAME".into(), name);
-                if key == "ANIM_NAME_KNOB" {
-                    if let Some(code) = self.param(params, "OVERRIDE_ANIM_CODE") {
-                        call.insert("ANIM_CODE".into(), code);
-                    }
+                if key == "ANIM_NAME_KNOB"
+                    && let Some(code) = self.param(params, "OVERRIDE_ANIM_CODE")
+                {
+                    call.insert("ANIM_CODE".into(), code);
                 }
                 if key == "ANIM_NAME_PULL" {
                     if let Some(code) = self.param(params, "OVERRIDE_PULL_ANIM_CODE") {
@@ -1078,11 +1173,11 @@ impl Binder<'_> {
                 "(A:PROP RPM:1, rpm) 60 >= (A:PROP RPM:1, rpm) 400 < and",
             ),
         ] {
-            if upper.contains("PROPELLER") || upper.contains("TURBINE") {
-                if let Some(target) = self.param(params, key) {
-                    self.bind_visibility(Some(&target), code);
-                    handled = true;
-                }
+            if (upper.contains("PROPELLER") || upper.contains("TURBINE"))
+                && let Some(target) = self.param(params, key)
+            {
+                self.bind_visibility(Some(&target), code);
+                handled = true;
             }
         }
         if upper.contains("GEAR") && upper.contains("TIRE") {
@@ -1145,17 +1240,30 @@ mod tests {
             ],
             materials: vec![],
             lods: vec![],
-            animations: vec![Animation {
-                name: "c_gear".into(),
-                length: 100.0,
-                kind: "MSFS".into(),
-                parameters: String::new(),
-                source: None,
-                tracks: vec![],
-                absolute: true,
-                wrap: false,
-                delta: false,
-            }],
+            animations: vec![
+                Animation {
+                    name: "c_gear".into(),
+                    length: 100.0,
+                    kind: "MSFS".into(),
+                    parameters: String::new(),
+                    source: None,
+                    tracks: vec![],
+                    absolute: true,
+                    wrap: false,
+                    delta: false,
+                },
+                Animation {
+                    name: "PUSH_TEST".into(),
+                    length: 100.0,
+                    kind: "MSFS".into(),
+                    parameters: String::new(),
+                    source: None,
+                    tracks: vec![],
+                    absolute: true,
+                    wrap: false,
+                    delta: false,
+                },
+            ],
             visibility: vec![],
             mouse_rectangles: vec![],
             effects: vec![],
@@ -1181,6 +1289,15 @@ mod tests {
                   </UseTemplate>
                 </Component>
               </Template>
+              <Template Name="Button_Template">
+                <Parameters Type="Default">
+                  <ANIM_NAME>#NODE_ID#</ANIM_NAME>
+                  <ANIM_LENGTH>100</ANIM_LENGTH>
+                </Parameters>
+                <UseTemplate Name="ASOBO_GT_Push_Button">
+                  <DOWN_STATE_CODE><!-- pressed state -->(L:PRESSED, bool)</DOWN_STATE_CODE>
+                </UseTemplate>
+              </Template>
             </ModelBehaviors>"#,
         )
         .unwrap();
@@ -1195,6 +1312,7 @@ mod tests {
                   <ANIM_NAME>c_gear</ANIM_NAME><ANIM_LENGTH>160</ANIM_LENGTH>
                 </UseTemplate>
                 <UseTemplate Name="Cone_Template"><ENABLED>1</ENABLED></UseTemplate>
+                <UseTemplate Name="Button_Template"><NODE_ID>PUSH_TEST</NODE_ID></UseTemplate>
                 <UseTemplate Name="ASOBO_GT_Update">
                   <UPDATE_ONCE>True</UPDATE_ONCE>
                   <UPDATE_CODE>1 (&gt;L:READY, bool)</UPDATE_CODE>
@@ -1214,6 +1332,15 @@ mod tests {
         assert_eq!(model.nodes[1].visibility, Some(0));
         assert_eq!(model.animations[0].length, 160.0);
         assert!(model.animations[0].source.is_some());
+        // Parameters Type="Default" supplies ANIM_NAME from
+        // NODE_ID, the stock push button frame is its down
+        // state, and the XML comment is not a calculator token.
+        match &model.animations[1].source {
+            Some(Source::Code { expression, .. }) => {
+                assert_eq!(expression, "(L:PRESSED, bool) 100 *");
+            }
+            _ => panic!("button animation not bound"),
+        }
         assert_eq!(model.updates.len(), 1);
         assert!(model.updates[0].once);
         assert_eq!(model.input_events.len(), 1);

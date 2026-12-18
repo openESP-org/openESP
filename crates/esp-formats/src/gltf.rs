@@ -730,11 +730,55 @@ pub fn parse(
                 })
                 .collect();
             let indices = match primitive.get("indices").and_then(Value::as_u64) {
-                Some(index) => accessors
-                    .read(index as usize)?
-                    .into_iter()
-                    .map(|row| row.first().copied().unwrap_or(0.0) as u32)
-                    .collect(),
+                Some(index) => {
+                    let raw: Vec<u32> = accessors
+                        .read(index as usize)?
+                        .into_iter()
+                        .map(|row| row.first().copied().unwrap_or(0.0) as u32)
+                        .collect();
+                    // ASOBO optimized primitives share one index
+                    // buffer per mesh; each material group is a
+                    // slice of it, with indices relative to a base
+                    // vertex. Ignoring this draws the whole mesh
+                    // once per material.
+                    let extras = primitive
+                        .get("extras")
+                        .and_then(|extras| extras.get("ASOBO_primitive"));
+                    let start = extras
+                        .and_then(|extras| extras.get("StartIndex"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    let count = extras
+                        .and_then(|extras| extras.get("PrimitiveCount"))
+                        .and_then(Value::as_u64)
+                        .map(|count| count as usize * 3)
+                        .unwrap_or(raw.len());
+                    let base = extras
+                        .and_then(|extras| extras.get("BaseVertexIndex"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32;
+                    let mut indices: Vec<u32> = raw
+                        .into_iter()
+                        .skip(start)
+                        .take(count)
+                        .map(|index| index + base)
+                        .collect();
+                    if extras.is_some() {
+                        // Optimized indices are wound for the
+                        // simulator's left-handed space, opposite
+                        // the vertex normals and glTF convention.
+                        // Measured on the FBW A320: winding agrees
+                        // with vertex normals on 0.1% of exterior
+                        // triangles. Left as-is, backface culling
+                        // keeps the inside of every shell: the
+                        // fuselage renders see-through and the
+                        // cockpit panel disappears.
+                        for triangle in indices.as_chunks_mut::<3>().0 {
+                            triangle.swap(1, 2);
+                        }
+                    }
+                    indices
+                }
                 None => (0..positions.len() as u32).collect(),
             };
             out.primitives.push(Primitive {
@@ -918,10 +962,9 @@ mod tests {
         for value in [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0] {
             bin.extend(value.to_le_bytes());
         }
-        for value in [0u16, 1, 2] {
+        for value in [2u16, 0, 1, 0, 1, 2] {
             bin.extend(value.to_le_bytes());
         }
-        bin.extend([0u8; 2]);
         for value in [0.0f32, 1.0] {
             bin.extend(value.to_le_bytes());
         }
@@ -936,7 +979,8 @@ mod tests {
             "nodes": [{"name": "gear", "mesh": 0}],
             "meshes": [{"name": "tri", "primitives": [{
                 "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
-                "indices": 3, "material": 0
+                "indices": 3, "material": 0,
+                "extras": {"ASOBO_primitive": {"StartIndex": 3, "PrimitiveCount": 1}}
             }]}],
             "materials": [{"name": "paint",
                 "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.1, 0.1, 1.0],
@@ -950,15 +994,15 @@ mod tests {
                 {"buffer": 0, "byteOffset": 0, "byteLength": 36},
                 {"buffer": 0, "byteOffset": 36, "byteLength": 36},
                 {"buffer": 0, "byteOffset": 72, "byteLength": 24},
-                {"buffer": 0, "byteOffset": 96, "byteLength": 6},
-                {"buffer": 0, "byteOffset": 104, "byteLength": 8},
-                {"buffer": 0, "byteOffset": 112, "byteLength": 24}
+                {"buffer": 0, "byteOffset": 96, "byteLength": 12},
+                {"buffer": 0, "byteOffset": 108, "byteLength": 8},
+                {"buffer": 0, "byteOffset": 116, "byteLength": 24}
             ],
             "accessors": [
                 {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
                 {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
                 {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"},
-                {"bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR"},
+                {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
                 {"bufferView": 4, "componentType": 5126, "count": 2, "type": "SCALAR"},
                 {"bufferView": 5, "componentType": 5126, "count": 2, "type": "VEC3"}
             ]
@@ -988,6 +1032,8 @@ mod tests {
     fn parses_synthetic_glb_pbr_and_animation() {
         let model = parse(&synthetic_glb(), &|_| Err("none".into())).unwrap();
         assert_eq!(model.triangle_count(), 1);
+        // Optimized slice, winding flipped back to glTF order.
+        assert_eq!(model.meshes[0].primitives[0].indices, [0, 2, 1]);
         assert_eq!(model.vertex_count(), 3);
         assert_eq!(model.materials[0].roughness, 0.4);
         assert_eq!(model.materials[0].extensions, ["MSFS_material"]);
