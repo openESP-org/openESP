@@ -643,15 +643,33 @@ impl App {
                         self.terrain_stream = Some(stream);
                         mesh
                     });
+                    let world = terrain::world_load(&self.arguments, &scene)?;
+                    let (terrain, world_render, world_photos, world_buildings) =
+                        match (terrain, world) {
+                            (Some(mesh), Some(world)) => {
+                                (Some(mesh), None, world.photos, world.buildings)
+                            }
+                            (None, Some(world)) => (
+                                Some(world.mesh),
+                                Some(world.render),
+                                world.photos,
+                                world.buildings,
+                            ),
+                            (terrain, None) => (terrain, None, Vec::new(), Vec::new()),
+                        };
                     self.terrain_mesh = terrain.clone();
-                    let photos = terrain::photos(&self.arguments, terrain.as_deref())?;
-                    let (autogen, autogen_stream) =
+                    let mut photos = terrain::photos(&self.arguments, terrain.as_deref())?;
+                    photos.extend(world_photos);
+                    let (mut autogen, autogen_stream) =
                         autogen::load(&self.arguments, terrain.as_deref());
+                    autogen.autogen.buildings.extend(world_buildings);
                     self.autogen_stream = Some(autogen_stream);
-                    let render_terrain = terrain
-                        .as_deref()
-                        .zip(self.terrain_stream.as_ref())
-                        .map(|(mesh, stream)| stream.render_mesh(mesh));
+                    let render_terrain = world_render.or_else(|| {
+                        terrain
+                            .as_deref()
+                            .zip(self.terrain_stream.as_ref())
+                            .map(|(mesh, stream)| stream.render_mesh(mesh))
+                    });
                     let ground = terrain
                         .as_ref()
                         .map(|mesh| terrain::ground(mesh.clone(), &scene));

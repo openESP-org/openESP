@@ -5,6 +5,7 @@
 
 pub mod cache;
 pub mod dem;
+pub mod scene;
 pub mod source;
 pub mod tile;
 

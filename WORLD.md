@@ -241,3 +241,19 @@ https://galerigis.com/en/blog/building-footprint-data
 https://docs.ogc.org/cs/18-053r2/18-053r2.html
 [14] 3D Tiles geometric error and screen-space selection:
 https://www.spatialworkflow.io/three-d-tiles-explained/
+
+## Renderer integration (world2)
+
+`--world` streams open data around the airport into the renderer:
+DEM terrain grid (30 km radius, airport flatten polygon from
+runways/aprons blended over 1.2 km, water mask at sea level),
+Sentinel-2 imagery draped as photo tiles over the grid, and
+footprint buildings from `--world-buildings <geojson>` extruded as
+autogen, excluded inside the airport flatten. Tiles go through a
+nearest-first fetch queue into the rolling cache
+(`--world-cache <dir>`, default temp dir); `--world-offline`
+restricts to cache and labelled synthetic relief for missing
+tiles. Attribution lines print at startup and must stay visible
+in the UI while the layer is shown. Where simulator elevation
+exists it wins for terrain; world imagery and buildings still
+layer in. Synthetic fallback is always labelled in the log.

@@ -19,6 +19,7 @@ esp-sim = { path = "../esp-sim" }
 esp-simconnect = { path = "../esp-simconnect" }
 esp-terrain = { path = "../esp-terrain" }
 esp-weather = { path = "../esp-weather" }
+esp-world = { path = "../esp-world" }
 esp-script = { path = "../esp-script" }
 glam = "0.30"
 fontdb = "0.24"

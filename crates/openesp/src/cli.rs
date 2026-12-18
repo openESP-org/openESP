@@ -344,6 +344,26 @@ pub(crate) struct Arguments {
         help = "Joystick, yoke, pedal and throttle profile file; defaults to controls.cfg in the per-user config folder, see CONTROLS.md"
     )]
     pub(crate) controls: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Stream open world data (DEM terrain, Sentinel-2 imagery, rolling cache) around the airport; fills terrain where no simulator elevation exists"
+    )]
+    pub(crate) world: bool,
+    #[arg(
+        long = "world-cache",
+        help = "Rolling cache directory for --world tiles"
+    )]
+    pub(crate) world_cache: Option<PathBuf>,
+    #[arg(
+        long = "world-offline",
+        help = "World data from rolling cache only; missing tiles use labelled synthetic relief"
+    )]
+    pub(crate) world_offline: bool,
+    #[arg(
+        long = "world-buildings",
+        help = "Building footprints GeoJSON (Overture/OSM export) extruded as autogen with --world"
+    )]
+    pub(crate) world_buildings: Option<PathBuf>,
 }
 
 #[derive(Clone)]

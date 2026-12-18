@@ -954,6 +954,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "image",
+ "serde_json",
  "ureq",
 ]
 
@@ -2254,6 +2255,7 @@ dependencies = [
  "esp-simconnect",
  "esp-terrain",
  "esp-weather",
+ "esp-world",
  "fontdb",
  "gilrs",
  "glam 0.30.10",
