@@ -1,6 +1,7 @@
 //! SimConnect-compatible server over TCP and, on Windows, a named
-//! pipe, speaking the FSX SP2 wire
-//! protocol (protocol version 4) that Prepar3D inherited: 16-byte
+//! pipe, speaking the FSX SP2 wire protocol (version 4) that
+//! Prepar3D inherited and the MSFS KittyHawk (5) and SunRise (6)
+//! extensions: 16-byte
 //! send headers with the type ORed with 0xf0000000, 12-byte receive
 //! headers, 256-byte padded strings, arguments in API declaration
 //! order. This is a tested core subset, not the whole API. Supported
@@ -14,9 +15,20 @@
 mod ai;
 mod calls;
 mod client_data;
+mod config;
 mod facilities;
+mod launch;
+mod msfs;
 mod pipe;
 mod weather;
+
+pub use config::{
+    CUSTOM_PIPE, CommConfig, CommProtocol, DEFAULT_PIPE, REGISTRY_KEY, REGISTRY_PORT_VALUE,
+    RegistryPort, default_msfs, parse_simconnect_xml,
+};
+pub use launch::{
+    ExitPolicy, ExternalApp, Launcher, split_command_line, validate as validate_external_app,
+};
 
 pub use ai::{AiCreate, AiKind, AiObject, AiPosition};
 pub use calls::{CameraOffset, MenuItem, Overlay, OverlayText};
@@ -69,9 +81,13 @@ pub const SUPPORTED: &[&str] = &[
     "SimConnect_RequestSystemState (AircraftLoaded, Sim, DialogMode, FlightLoaded, FlightPlan)",
     "SimConnect_MenuAddItem / MenuDeleteItem / MenuAddSubItem / MenuDeleteSubItem (drawn in the sim menu bar)",
     "SimConnect_Text (print, scroll and menu text drawn over the scene; digit keys pick menu choices)",
+    "SimConnect_TransmitClientEvent_EX1 (five data words; EVENT_EX1 to protocol 5/6 clients)",
+    "SimConnect_RequestFacilitiesList_EX1 / SubscribeToFacilities_EX1 / UnsubscribeToFacilities_EX1",
+    "SimConnect_AddToFacilityDefinition / RequestFacilityData / RequestFacilityData_EX1 (flat field subset)",
+    "SimConnect_EnumerateInputEvents / GetInputEvent / SetInputEvent / SubscribeInputEvent / UnsubscribeInputEvent / EnumerateInputEventParams (B:, H: and L: variables)",
 ];
 
-const PROTOCOL: u32 = 4;
+const PROTOCOL: u32 = 6;
 const SEND_MASK: u32 = 0xf000_0000;
 const MAX_PACKET: usize = 1 << 20;
 const OBJECT_USER: u32 = 0;
@@ -231,6 +247,10 @@ struct Request {
 struct Session {
     opened: bool,
     name: String,
+    protocol: u32,
+    input_subscriptions: HashMap<u64, Option<Value>>,
+    facility_definitions: HashMap<u32, Vec<String>>,
+    facility_subscriptions_ex1: HashMap<u32, (u32, u32)>,
     definitions: HashMap<u32, Vec<Datum>>,
     requests: HashMap<u32, Request>,
     events: HashMap<u32, String>,
@@ -256,6 +276,7 @@ enum Message {
 }
 
 pub struct Hub {
+    diagnostic: bool,
     sender: Sender<Message>,
     receiver: Receiver<Message>,
     writers: HashMap<u64, Sender<Vec<u8>>>,
@@ -285,6 +306,7 @@ impl Hub {
     pub fn new() -> Self {
         let (sender, receiver) = mpsc::channel();
         Self {
+            diagnostic: std::env::var_os("OPENESP_SIMCONNECT_LOG").is_some(),
             sender,
             receiver,
             writers: HashMap::new(),
@@ -337,13 +359,31 @@ impl Hub {
             .count()
     }
 
-    fn send(&self, client: u64, packet: Vec<u8>) {
+    /// Log every packet id, name and exception to stderr.
+    /// Also enabled by OPENESP_SIMCONNECT_LOG in the environment.
+    pub fn set_diagnostic(&mut self, enabled: bool) {
+        self.diagnostic = enabled;
+    }
+
+    fn send(&self, client: u64, mut packet: Vec<u8>) {
+        // Reply in the protocol the client opened with.
+        if packet.len() >= 12
+            && let Some(session) = self.sessions.get(&client)
+            && session.protocol != 0
+        {
+            packet[4..8].copy_from_slice(&session.protocol.to_le_bytes());
+        }
         if let Some(writer) = self.writers.get(&client) {
             let _ = writer.send(packet);
         }
     }
 
     fn exception(&self, client: u64, exception: u32, send_id: u32, index: u32) {
+        if self.diagnostic {
+            eprintln!(
+                "simconnect: exception {exception} for send {send_id} index {index} to client {client}"
+            );
+        }
         let mut packet = recv_header(RECV_EXCEPTION);
         packet.extend(exception.to_le_bytes());
         packet.extend(send_id.to_le_bytes());
@@ -378,6 +418,7 @@ impl Hub {
         self.last_title = frame.aircraft_title.to_owned();
         self.last_paused = frame.paused;
         self.facilities_changed(frame);
+        self.input_event_changes(variables);
         self.expire_text(frame.simulation_seconds);
         let clients: Vec<u64> = self.sessions.keys().copied().collect();
         for client in clients {
@@ -509,6 +550,13 @@ impl Hub {
         let kind = u32_at(packet, 8) & !SEND_MASK;
         let send_id = u32_at(packet, 12);
         let body = &packet[16..];
+        if self.diagnostic {
+            eprintln!(
+                "simconnect: packet {} ({kind:#04x}) send {send_id} protocol {protocol} {} bytes from client {client}",
+                packet_name(kind),
+                packet.len()
+            );
+        }
         if kind != OPEN && !self.sessions.get(&client).is_some_and(|s| s.opened) {
             self.exception(client, EXCEPTION_UNOPENED, send_id, 0);
             return;
@@ -863,6 +911,9 @@ impl Hub {
             {
                 self.handle_weather(client, kind, send_id, body, variables, frame)
             }
+            kind if msfs::is_msfs_call(kind) => {
+                self.handle_msfs(client, kind, send_id, body, variables, frame)
+            }
             kind if Self::is_named_call(kind) => {
                 self.handle_named_call(client, kind, send_id, body, frame)
             }
@@ -871,9 +922,10 @@ impl Hub {
     }
 
     fn open(&mut self, client: u64, protocol: u32, send_id: u32, body: &[u8], frame: Frame<'_>) {
-        // Open body: name[256], reserved u32, reserved u8, "XSF",
-        // then client version and build. Accept the FSX SP2 protocol
-        // and its predecessors; Prepar3D clients use the same wire.
+        // Open body: name[256], reserved u32, reserved u8, alias,
+        // then client version and build. Accept FSX RTM through
+        // MSFS 2024 SunRise; external study-level apps built for
+        // MSFS request protocol 5 or 6 and failed here before.
         if !(2..=PROTOCOL).contains(&protocol) || body.len() < 256 + 4 + 4 + 16 {
             self.exception(client, EXCEPTION_VERSION_MISMATCH, send_id, 0);
             return;
@@ -882,14 +934,29 @@ impl Hub {
         if let Some(session) = self.sessions.get_mut(&client) {
             session.opened = true;
             session.name = name.clone();
+            session.protocol = protocol;
         }
-        eprintln!("simconnect: client {name:?} connected");
+        eprintln!("simconnect: client {name:?} connected, protocol {protocol}");
         let mut packet = recv_header(RECV_OPEN);
         packet.extend(fixed_string("openESP", 256));
-        // Application version and build, then SimConnect version and
-        // build. The SimConnect pair names the FSX SP2 interface this
-        // server speaks; the application pair is openESP itself.
-        for value in [0u32, 1, 0, 0, 10, 0, 61637, 0] {
+        // Application version and build, then SimConnect version
+        // and build matching the protocol the client asked for,
+        // then two reserved words. Version tuples follow the
+        // open node-simconnect client table.
+        let simconnect_version: [u32; 4] = match protocol {
+            2 => [10, 0, 60905, 0],
+            3 => [10, 0, 61355, 0],
+            5 => [11, 0, 62651, 3],
+            6 => [12, 2, 282174, 999],
+            _ => [10, 0, 61259, 0],
+        };
+        for value in [0u32, 1, 0, 0] {
+            packet.extend(value.to_le_bytes());
+        }
+        for value in simconnect_version {
+            packet.extend(value.to_le_bytes());
+        }
+        for value in [0u32, 0] {
             packet.extend(value.to_le_bytes());
         }
         self.send(client, finish(packet));
@@ -1296,6 +1363,50 @@ fn read_client(id: u64, mut stream: Box<dyn Read + Send>, sender: Sender<Message
     let _ = sender.send(Message::Closed(id));
 }
 
+fn body_u64(body: &[u8], offset: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        body.get(offset..offset + 8)?.try_into().ok()?,
+    ))
+}
+
+/// Packet kind names for diagnostic logging.
+fn packet_name(kind: u32) -> &'static str {
+    match kind {
+        OPEN => "Open",
+        CLOSE => "Close",
+        MAP_CLIENT_EVENT => "MapClientEventToSimEvent",
+        TRANSMIT_CLIENT_EVENT => "TransmitClientEvent",
+        SET_SYSTEM_EVENT_STATE => "SetSystemEventState",
+        ADD_TO_NOTIFICATION_GROUP => "AddClientEventToNotificationGroup",
+        REMOVE_CLIENT_EVENT => "RemoveClientEvent",
+        SET_NOTIFICATION_GROUP_PRIORITY => "SetNotificationGroupPriority",
+        CLEAR_NOTIFICATION_GROUP => "ClearNotificationGroup",
+        REQUEST_NOTIFICATION_GROUP => "RequestNotificationGroup",
+        ADD_TO_DATA_DEFINITION => "AddToDataDefinition",
+        CLEAR_DATA_DEFINITION => "ClearDataDefinition",
+        REQUEST_DATA => "RequestDataOnSimObject",
+        REQUEST_DATA_BY_TYPE => "RequestDataOnSimObjectType",
+        SET_DATA => "SetDataOnSimObject",
+        SUBSCRIBE_SYSTEM_EVENT => "SubscribeToSystemEvent",
+        UNSUBSCRIBE_SYSTEM_EVENT => "UnsubscribeFromSystemEvent",
+        REQUEST_SYSTEM_STATE => "RequestSystemState",
+        msfs::TRANSMIT_CLIENT_EVENT_EX1 => "TransmitClientEvent_EX1",
+        msfs::ADD_TO_FACILITY_DEFINITION => "AddToFacilityDefinition",
+        msfs::REQUEST_FACILITY_DATA => "RequestFacilityData",
+        msfs::SUBSCRIBE_TO_FACILITIES_EX1 => "SubscribeToFacilities_EX1",
+        msfs::UNSUBSCRIBE_TO_FACILITIES_EX1 => "UnsubscribeToFacilities_EX1",
+        msfs::REQUEST_FACILITIES_LIST_EX1 => "RequestFacilitiesList_EX1",
+        msfs::REQUEST_FACILITY_DATA_EX1 => "RequestFacilityData_EX1",
+        msfs::ENUMERATE_INPUT_EVENTS => "EnumerateInputEvents",
+        msfs::GET_INPUT_EVENT => "GetInputEvent",
+        msfs::SET_INPUT_EVENT => "SetInputEvent",
+        msfs::SUBSCRIBE_INPUT_EVENT => "SubscribeInputEvent",
+        msfs::UNSUBSCRIBE_INPUT_EVENT => "UnsubscribeInputEvent",
+        msfs::ENUMERATE_INPUT_EVENT_PARAMS => "EnumerateInputEventParams",
+        _ => "other",
+    }
+}
+
 fn recv_header(id: u32) -> Vec<u8> {
     let mut packet = Vec::with_capacity(64);
     packet.extend(0u32.to_le_bytes());
@@ -1421,7 +1532,7 @@ fn read_datum(
 /// at definition time rather than read as a fake empty string.
 fn known_string_datum(name: &str) -> bool {
     let (category, name) = datum_category(name);
-    category == 'L'
+    matches!(category, 'L' | 'B' | 'H')
         || matches!(
             name.to_ascii_uppercase().as_str(),
             "TITLE" | "ATC ID" | "ATC AIRLINE" | "ATC FLIGHT NUMBER" | "ATC TYPE" | "ATC MODEL"
@@ -1433,7 +1544,7 @@ fn known_string_datum(name: &str) -> bool {
 /// first publish; anything else is rejected at definition time.
 fn known_datum(name: &str) -> bool {
     let (category, name) = datum_category(name);
-    if category == 'L' {
+    if matches!(category, 'L' | 'B' | 'H') {
         return true;
     }
     let upper = name.to_ascii_uppercase();
@@ -1872,7 +1983,7 @@ mod tests {
         assert_eq!(hub.client_count(), 1);
         let reply = read_packet(&mut client);
         assert_eq!(u32_at(&reply, 8), RECV_OPEN);
-        assert_eq!(reply.len(), 300);
+        assert_eq!(reply.len(), 308);
         assert_eq!(c_string(&reply[12..12 + 256]), "openESP");
 
         // Define airspeed as float64 and altitude as int32, request once.
@@ -2662,6 +2773,163 @@ mod tests {
         let data = read_packet(&mut client);
         assert_eq!(u32_at(&data, 8), RECV_SIMOBJECT_DATA);
         assert_eq!(c_string(&data[40..72]), "TC-JAA");
+    }
+
+    #[test]
+    fn synthetic_study_app_protocol6_end_to_end() {
+        // A stand-in for an external study-level app: protocol 6
+        // open, AircraftLoaded, L: and A: data, client data,
+        // EX1 transmit, input events, facilities EX1.
+        let (mut hub, mut client, mut variables) = connect();
+        hub.set_diagnostic(true);
+        variables.set('B', "BATTERY_1", None, Value::Number(0.0));
+        variables.set('L', "STUDY_READY", None, Value::Number(1.0));
+
+        // Subscribe AircraftLoaded; frame title is already set.
+        let mut body = Vec::new();
+        body.extend(50u32.to_le_bytes());
+        body.extend(fixed_string("AircraftLoaded", 256));
+        client
+            .write_all(&packet(SUBSCRIBE_SYSTEM_EVENT, 1, &body))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let loaded = read_packet(&mut client);
+        assert_eq!(u32_at(&loaded, 4), 6, "reply protocol matches client");
+        assert_eq!(u32_at(&loaded, 8), RECV_EVENT_FILENAME);
+        assert_eq!(c_string(&loaded[24..24 + 260]), "Test Plane");
+
+        // Define L: plus A: and request once.
+        client
+            .write_all(&define_packet(1, "L:STUDY_READY", "number", 4))
+            .unwrap();
+        client
+            .write_all(&define_packet(1, "AIRSPEED INDICATED", "knots", 4))
+            .unwrap();
+        client
+            .write_all(&packet(REQUEST_DATA, 2, &words(&[9, 1, 0, 1, 0, 0, 0, 0])))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let data = read_packet(&mut client);
+        assert_eq!(u32_at(&data, 8), RECV_SIMOBJECT_DATA);
+        assert_eq!(f64::from_le_bytes(data[40..48].try_into().unwrap()), 1.0);
+        assert_eq!(f64::from_le_bytes(data[48..56].try_into().unwrap()), 250.0);
+
+        // Client data area round trip.
+        let mut body = fixed_string("STUDY.BRIDGE", 256);
+        body.extend(3u32.to_le_bytes());
+        client
+            .write_all(&packet(client_data::MAP_CLIENT_DATA_NAME, 3, &body))
+            .unwrap();
+        client
+            .write_all(&packet(
+                client_data::CREATE_CLIENT_DATA,
+                4,
+                &words(&[3, 16, 0]),
+            ))
+            .unwrap();
+        client
+            .write_all(&packet(
+                client_data::ADD_TO_CLIENT_DATA_DEFINITION,
+                5,
+                &words(&[4, 0, 8, 0, 0]),
+            ))
+            .unwrap();
+        let mut set = words(&[3, 4, 0, 0, 8]);
+        set.extend(42f64.to_le_bytes());
+        client
+            .write_all(&packet(client_data::SET_CLIENT_DATA, 6, &set))
+            .unwrap();
+        client
+            .write_all(&packet(
+                client_data::REQUEST_CLIENT_DATA,
+                7,
+                &words(&[3, 10, 4, 1, 0, 0, 0, 0]),
+            ))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let area = read_packet(&mut client);
+        assert_eq!(u32_at(&area, 8), 16, "RECV_CLIENT_DATA");
+        assert_eq!(f64::from_le_bytes(area[40..48].try_into().unwrap()), 42.0);
+
+        // Map an event and transmit EX1 with five words.
+        let mut body = Vec::new();
+        body.extend(60u32.to_le_bytes());
+        body.extend(fixed_string("PARKING_BRAKES", 256));
+        client
+            .write_all(&packet(MAP_CLIENT_EVENT, 8, &body))
+            .unwrap();
+        client
+            .write_all(&packet(
+                msfs::TRANSMIT_CLIENT_EVENT_EX1,
+                9,
+                &words(&[0, 60, 1, 16, 1, 2, 3, 4, 5]),
+            ))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let event = read_packet(&mut client);
+        assert_eq!(u32_at(&event, 8), 27, "RECV_EVENT_EX1");
+        assert_eq!(u32_at(&event, 16), 60);
+        for (index, word) in [1u32, 2, 3, 4, 5].iter().enumerate() {
+            assert_eq!(u32_at(&event, 20 + index * 4), *word);
+        }
+
+        // Enumerate input events, set B:BATTERY_1 by hash, read back.
+        client
+            .write_all(&packet(msfs::ENUMERATE_INPUT_EVENTS, 10, &words(&[70])))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let list = read_packet(&mut client);
+        assert_eq!(u32_at(&list, 8), 34, "RECV_ENUMERATE_INPUT_EVENTS");
+        let count = u32_at(&list, 16) as usize;
+        assert!(count >= 2);
+        let mut battery_hash = None;
+        for index in 0..count {
+            let offset = 28 + index * 76;
+            if c_string(&list[offset..offset + 64]) == "B:BATTERY_1" {
+                battery_hash = Some(u64::from_le_bytes(
+                    list[offset + 64..offset + 72].try_into().unwrap(),
+                ));
+            }
+        }
+        let hash = battery_hash.expect("B:BATTERY_1 enumerated");
+        let mut body = Vec::new();
+        body.extend(hash.to_le_bytes());
+        body.extend(8u32.to_le_bytes());
+        body.extend(1f64.to_le_bytes());
+        client
+            .write_all(&packet(msfs::SET_INPUT_EVENT, 11, &body))
+            .unwrap();
+        let mut body = Vec::new();
+        body.extend(71u32.to_le_bytes());
+        body.extend(hash.to_le_bytes());
+        client
+            .write_all(&packet(msfs::GET_INPUT_EVENT, 12, &body))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let value = read_packet(&mut client);
+        assert_eq!(u32_at(&value, 8), 35, "RECV_GET_INPUT_EVENT");
+        assert_eq!(f64::from_le_bytes(value[20..28].try_into().unwrap()), 1.0);
+        assert_eq!(
+            variables
+                .read(&Reference::new('B', "BATTERY_1", None))
+                .unwrap()
+                .number()
+                .unwrap(),
+            1.0
+        );
+
+        // Facilities EX1 list.
+        client
+            .write_all(&packet(
+                msfs::REQUEST_FACILITIES_LIST_EX1,
+                13,
+                &words(&[0, 80]),
+            ))
+            .unwrap();
+        pump(&mut hub, &mut variables);
+        let airports = read_packet(&mut client);
+        assert_eq!(u32_at(&airports, 8), 18, "RECV_AIRPORT_LIST");
+        assert_eq!(u32_at(&airports, 12), 80);
     }
 
     #[test]
