@@ -14,6 +14,7 @@ pub mod camera;
 mod draw;
 mod dynamic;
 mod effects;
+mod environment;
 mod grass;
 mod ground;
 mod material;
@@ -33,6 +34,10 @@ const AIRCRAFT_SHADER: &str = concat!(
     "\n",
     include_str!("shadow.wgsl"),
     "\n",
+    include_str!("lights.wgsl"),
+    "\n",
+    include_str!("atmosphere.wgsl"),
+    "\n",
     include_str!("clouds.wgsl"),
     "\n",
     include_str!("grade.wgsl"),
@@ -41,6 +46,8 @@ const AIRCRAFT_SHADER: &str = concat!(
 );
 const SKY_SHADER: &str = concat!(
     include_str!("sky.wgsl"),
+    "\n",
+    include_str!("atmosphere.wgsl"),
     "\n",
     include_str!("clouds.wgsl"),
     "\n",
@@ -124,6 +131,8 @@ pub struct Renderer {
     camera_buffer: wgpu::Buffer,
     camera_bind: wgpu::BindGroup,
     shadow: shadow::Shadow,
+    environment: environment::Environment,
+    airfield_lights: Vec<(DVec3, [f32; 3], f32, f32)>,
     aero: aero::Aero,
     exterior: Vec<Draw>,
     interior: Vec<Draw>,
@@ -323,7 +332,7 @@ fn runway_mesh(markings: bool, length: f32, width: f32) -> (Vec<Vertex>, Vec<u32
 /// effects left empty, fades out with speed and height so taxi
 /// and flight never carry the pools along.
 fn apron_floodlights(
-    slots: &mut [[[f32; 4]; 4]; 8],
+    lights: &mut Vec<environment::Light>,
     camera: DVec3,
     origin: DVec3,
     sun_y: f32,
@@ -341,24 +350,87 @@ fn apron_floodlights(
         (DVec3::new(-42.0, 17.0, 26.0), [0.92, 0.96, 1.0]),
         (DVec3::new(6.0, 18.0, -46.0), [1.0, 0.90, 0.78]),
     ];
-    let mut masts = masts.into_iter();
-    for slot in slots.iter_mut() {
-        if slot[2][3] > 0.0 {
-            continue;
-        }
-        let Some((offset, colour)) = masts.next() else {
-            break;
-        };
+    for (offset, colour) in masts {
         let position = (origin + offset - camera).as_vec3();
-        *slot = [
+        lights.push([
             // Wide pools: a 70 m cutoff left scenery concrete
             // strips pure black against the lit fallback apron.
             [position.x, position.y, position.z, 150.0],
             [0.0, -1.0, 0.0, 1.0],
             [colour[0], colour[1], colour[2], intensity],
             [1.0, 1.5, 1.0, 0.0],
-        ];
+        ]);
     }
+}
+
+/// Airfield lamps as clustered point lights: runway edge,
+/// taxiway edge and apron mast positions derived from the
+/// airport geometry, the dynamic lighting P3D gives every
+/// lamp. Scenery placements carry no light positions, so the
+/// geometry is the source. Tuple is position, colour, range,
+/// intensity; night scaling happens per frame.
+fn airfield_lights(
+    runways: &[Runway],
+    taxiways: &[Taxiway],
+    aprons: &[Apron],
+) -> Vec<(DVec3, [f32; 3], f32, f32)> {
+    let mut lights = Vec::new();
+    for runway in runways {
+        let direction = DVec3::new(runway.heading.sin(), 0.0, runway.heading.cos());
+        let side = DVec3::new(direction.z, 0.0, -direction.x);
+        let steps = (runway.length / 60.0).floor() as u32;
+        for step in 0..=steps {
+            let along = f64::from(step) * 60.0;
+            for sign in [-1.0, 1.0] {
+                let position = runway.threshold
+                    + direction * along
+                    + side * (sign * f64::from(runway.width * 0.5 + 3.0))
+                    + DVec3::new(0.0, 0.6, 0.0);
+                lights.push((position, [1.0, 0.92, 0.75], 90.0, 260.0));
+            }
+        }
+    }
+    for taxiway in taxiways {
+        let length = (taxiway.end - taxiway.start).length();
+        if !length.is_finite() || length < 20.0 {
+            continue;
+        }
+        let direction = (taxiway.end - taxiway.start) / length;
+        let side = DVec3::new(direction.z, 0.0, -direction.x);
+        let steps = (length / 45.0).floor() as u32;
+        for step in 0..=steps {
+            for sign in [-1.0, 1.0] {
+                let position = taxiway.start
+                    + direction * (f64::from(step) * 45.0)
+                    + side * (sign * f64::from(taxiway.width * 0.5 + 2.0))
+                    + DVec3::new(0.0, 0.5, 0.0);
+                lights.push((position, [0.25, 0.45, 1.0], 55.0, 90.0));
+            }
+        }
+        if lights.len() > 900 {
+            break;
+        }
+    }
+    for apron in aprons {
+        if apron.vertices.is_empty() {
+            continue;
+        }
+        let centre = apron.vertices.iter().sum::<DVec3>() / apron.vertices.len() as f64;
+        // Mast ring around the apron centroid at stand spacing.
+        let radius = apron
+            .vertices
+            .iter()
+            .map(|vertex| (*vertex - centre).length())
+            .fold(0.0, f64::max)
+            .clamp(60.0, 420.0);
+        let masts = ((radius / 55.0).ceil() as u32).clamp(4, 16);
+        for mast in 0..masts {
+            let angle = f64::from(mast) / f64::from(masts) * std::f64::consts::TAU;
+            let position = centre + DVec3::new(angle.cos() * radius, 16.0, angle.sin() * radius);
+            lights.push((position, [1.0, 0.93, 0.82], 140.0, 850.0));
+        }
+    }
+    lights
 }
 
 /// Camera velocity from the last frame, smoothed. Teleports and
@@ -584,6 +656,50 @@ impl Renderer {
                 },
             ],
         });
+        let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("camera"),
+            contents: bytemuck::bytes_of(&sky::CameraUniform {
+                view_projection: Mat4::IDENTITY.to_cols_array_2d(),
+                inverse_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
+                sun: [0.0, 1.0, 0.0, 0.0],
+                lighting: [0.0; 4],
+                clouds: [[0.0; 4]; 3],
+                world: [0.0; 4],
+                previous_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                previous_world: [0.0; 4],
+                temporal: [0.0; 4],
+                moon: [0.0; 4],
+                rain: [0.0, -9.0, 0.0, 0.0],
+                ground: [0.0; 4],
+                spotlights: [[[0.0; 4]; 4]; 8],
+                photo: [-0.1, 1.12, 1.0, 0.0],
+                photo2: [1.0, 0.0, 0.0, 0.0],
+                interact: [0.0; 4],
+                interact2: [0.0; 4],
+                cloud_style: [[1.0; 4]; 3],
+                rain2: [2.0, 0.0, 0.0, 0.0],
+                gi_sky: [0.28, 0.37, 0.53, 0.0],
+                gi_ground: [0.26, 0.23, 0.18, 0.0],
+                shadow_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
+                shadow: [0.0; 4],
+                effects: [0.0; 4],
+                shadow_cascades: [Mat4::IDENTITY.to_cols_array_2d(); 2],
+                shadow_params: [[0.0; 4]; 2],
+                atmosphere: [0.0; 4],
+                lights: [0.0; 4],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let shadow = shadow::Shadow::new(&device, &draw_layout, &camera_buffer);
+        let environment = environment::Environment::new(&device, &camera_buffer, shadow.view());
+        let camera_bind = shadow::camera_bind(
+            &device,
+            &camera_layout,
+            &camera_buffer,
+            shadow.view(),
+            shadow.sampler(),
+            &environment,
+        );
         let sky = sky::Sky::new(
             &device,
             &camera_layout,
@@ -613,6 +729,7 @@ impl Renderer {
         let autogen = autogen::AutogenDraw::new(
             &device,
             &camera_layout,
+            shadow.caster_layout(),
             post::SCENE_FORMAT,
             sample_count,
             autogen,
@@ -653,44 +770,6 @@ impl Renderer {
             compressed,
             ground_key,
         )?;
-        let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("camera"),
-            contents: bytemuck::bytes_of(&sky::CameraUniform {
-                view_projection: Mat4::IDENTITY.to_cols_array_2d(),
-                inverse_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
-                sun: [0.0, 1.0, 0.0, 0.0],
-                lighting: [0.0; 4],
-                clouds: [[0.0; 4]; 3],
-                world: [0.0; 4],
-                previous_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                previous_world: [0.0; 4],
-                temporal: [0.0; 4],
-                moon: [0.0; 4],
-                rain: [0.0, -9.0, 0.0, 0.0],
-                ground: [0.0; 4],
-                spotlights: [[[0.0; 4]; 4]; 8],
-                photo: [-0.1, 1.12, 1.0, 0.0],
-                photo2: [1.0, 0.0, 0.0, 0.0],
-                interact: [0.0; 4],
-                interact2: [0.0; 4],
-                cloud_style: [[1.0; 4]; 3],
-                rain2: [2.0, 0.0, 0.0, 0.0],
-                gi_sky: [0.28, 0.37, 0.53, 0.0],
-                gi_ground: [0.26, 0.23, 0.18, 0.0],
-                shadow_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
-                shadow: [0.0; 4],
-                effects: [0.0; 4],
-            }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let shadow = shadow::Shadow::new(&device, &draw_layout, &camera_buffer);
-        let camera_bind = shadow::camera_bind(
-            &device,
-            &camera_layout,
-            &camera_buffer,
-            shadow.view(),
-            shadow.sampler(),
-        );
         let aero = aero::Aero::new(&device, &camera_layout, config.format, sample_count);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -1061,6 +1140,7 @@ impl Renderer {
                 ));
             }
         }
+        let airfield_lights = airfield_lights(runways, taxiways, aprons);
         let cockpit_eye = aircraft
             .eyepoint
             .map(|eye| aircraft_origin + eye.as_dvec3());
@@ -1089,6 +1169,8 @@ impl Renderer {
             camera_buffer,
             camera_bind,
             shadow,
+            environment,
+            airfield_lights,
             aero,
             exterior,
             interior,
@@ -1336,8 +1418,13 @@ impl Renderer {
             (speed / 25.0).clamp(0.0, 1.0),
             self.aircraft_origin.y as f32,
         ];
+        // Clustered lights: every effect light, apron
+        // floodlights and the airfield lamp field, culled per
+        // frustum cluster in environment.rs. The eight uniform
+        // slots stay filled for compatibility paths.
+        let mut lights: Vec<environment::Light> = Vec::new();
         if let Some(effects) = &self.effects {
-            camera_uniform.spotlights = effects.spotlight_uniforms(
+            lights = effects.all_lights(
                 camera,
                 self.aircraft_origin,
                 self.aircraft_rotation,
@@ -1345,14 +1432,36 @@ impl Renderer {
                 cockpit,
                 weather.simulation_seconds,
             );
+            for (slot, light) in camera_uniform.spotlights.iter_mut().zip(&lights) {
+                *slot = *light;
+            }
         }
         apron_floodlights(
-            &mut camera_uniform.spotlights,
+            &mut lights,
             camera.position,
             self.aircraft_origin,
             sun.y,
             speed,
         );
+        let lamp_night = (1.0 - sky::daylight_factor(sun.y)).powf(1.2);
+        if lamp_night > 0.02 {
+            for (position, colour, range, intensity) in &self.airfield_lights {
+                let relative = (*position - camera.position).as_vec3();
+                if relative.length() > 4000.0 {
+                    continue;
+                }
+                lights.push([
+                    [relative.x, relative.y, relative.z, *range],
+                    [0.0, -1.0, 0.0, 1.0],
+                    [colour[0], colour[1], colour[2], intensity * lamp_night],
+                    [1.0, 1.5, 1.0, 0.0],
+                ]);
+            }
+        }
+        camera_uniform.lights[0] =
+            self.environment
+                .upload_lights(&self.queue, &mut lights, matrix) as f32;
+        camera_uniform.atmosphere = [1.0, coverage, 1.0, 1.0];
         let has_clouds = weather
             .clouds
             .iter()
@@ -1479,8 +1588,15 @@ impl Renderer {
             for dynamic in &self.dynamic {
                 casters.extend(dynamic.draws.iter());
             }
-            self.shadow
-                .render_casters(&mut encoder, shadow_centre, &casters);
+            self.shadow.render_casters(
+                &self.queue,
+                &mut encoder,
+                shadow_centre,
+                &casters,
+                &self.autogen,
+                camera.position,
+            );
+            self.environment.dispatch(&mut encoder);
         }
         self.sky
             .march_clouds(&mut encoder, &self.camera_bind, has_clouds);
@@ -1893,7 +2009,7 @@ mod runway_tests {
         assert!(sky::daylight_factor(-0.105) < 0.05);
         assert_eq!(sky::daylight_factor(-0.21), 0.0);
         assert!(sky::daylight_factor(0.15) > 0.99);
-        let mut slots = [[[0.0; 4]; 4]; 8];
+        let mut slots: Vec<environment::Light> = Vec::new();
         apron_floodlights(
             &mut slots,
             DVec3::ZERO,
@@ -1904,7 +2020,7 @@ mod runway_tests {
         assert_eq!(slots.iter().filter(|slot| slot[2][3] > 0.0).count(), 3);
         // Day, taxi speed and altitude all switch the pools off.
         for (sun_y, speed, height) in [(0.5, 0.0, 3.0), (-0.3, 9.0, 3.0), (-0.3, 0.0, 80.0)] {
-            let mut slots = [[[0.0; 4]; 4]; 8];
+            let mut slots: Vec<environment::Light> = Vec::new();
             apron_floodlights(
                 &mut slots,
                 DVec3::ZERO,

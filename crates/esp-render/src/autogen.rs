@@ -182,12 +182,15 @@ pub(super) struct AutogenDraw {
     bind: wgpu::BindGroup,
     buildings: Batch,
     trees: Batch,
+    building_casters: RenderPipeline,
+    tree_casters: RenderPipeline,
 }
 
 impl AutogenDraw {
     pub(super) fn new(
         device: &Device,
         camera_layout: &wgpu::BindGroupLayout,
+        caster_layout: &wgpu::BindGroupLayout,
         format: TextureFormat,
         samples: u32,
         autogen: &Autogen,
@@ -197,6 +200,12 @@ impl AutogenDraw {
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
                     include_str!("autogen.wgsl"),
+                    "\n",
+                    include_str!("shadow.wgsl"),
+                    "\n",
+                    include_str!("lights.wgsl"),
+                    "\n",
+                    include_str!("atmosphere.wgsl"),
                     "\n",
                     include_str!("grade.wgsl"),
                     "\n",
@@ -337,11 +346,78 @@ impl AutogenDraw {
             &autogen.trees,
             true,
         );
+        let caster_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("autogen shadow casters"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("autogen_shadow.wgsl").into()),
+        });
+        let caster_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("autogen shadow casters"),
+                bind_group_layouts: &[Some(caster_layout), Some(&layout)],
+                immediate_size: 0,
+            });
+        let caster_pipeline =
+            |label: &str, entry: &str, geometry: wgpu::VertexBufferLayout<'static>| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&caster_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &caster_shader,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(geometry), Some(instance_layout())],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::Less),
+                        stencil: Default::default(),
+                        bias: wgpu::DepthBiasState {
+                            constant: 2,
+                            slope_scale: 2.0,
+                            clamp: 0.0,
+                        },
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &caster_shader,
+                        entry_point: Some("fs_shadow"),
+                        compilation_options: Default::default(),
+                        targets: &[],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let building_casters = caster_pipeline(
+            "autogen building casters",
+            "vs_building_shadow",
+            wgpu::VertexBufferLayout {
+                array_stride: 24,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: BOX_ATTRIBUTES,
+            },
+        );
+        let tree_casters = caster_pipeline(
+            "autogen tree casters",
+            "vs_tree_shadow",
+            wgpu::VertexBufferLayout {
+                array_stride: 20,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: TREE_ATTRIBUTES,
+            },
+        );
         Self {
             uniform,
             bind,
             buildings,
             trees,
+            building_casters,
+            tree_casters,
         }
     }
 
@@ -353,6 +429,39 @@ impl AutogenDraw {
             .set_instances(device, "autogen buildings", &autogen.buildings);
         self.trees
             .set_instances(device, "autogen trees", &autogen.trees);
+    }
+
+    /// Depth-only instanced draw into the current shadow
+    /// cascade. Group 0 (camera plus cascade matrix) is bound
+    /// by the shadow pass; this sets group 1 and the batches.
+    pub(super) fn draw_casters(
+        &self,
+        queue: &Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: glam::DVec3,
+    ) {
+        if self.buildings.instance_count == 0 && self.trees.instance_count == 0 {
+            return;
+        }
+        queue.write_buffer(
+            &self.uniform,
+            0,
+            bytemuck::bytes_of(&[camera.x as f32, camera.y as f32, camera.z as f32, 0.0]),
+        );
+        pass.set_bind_group(1, &self.bind, &[]);
+        for (batch, pipeline) in [
+            (&self.buildings, &self.building_casters),
+            (&self.trees, &self.tree_casters),
+        ] {
+            if batch.instance_count == 0 {
+                continue;
+            }
+            pass.set_pipeline(pipeline);
+            pass.set_vertex_buffer(0, batch.vertices.slice(..));
+            pass.set_vertex_buffer(1, batch.instances.slice(..));
+            pass.set_index_buffer(batch.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..batch.index_count, 0, 0..batch.instance_count);
+        }
     }
 
     pub(super) fn draw(&self, queue: &Queue, pass: &mut wgpu::RenderPass<'_>, camera: glam::DVec3) {
@@ -386,6 +495,12 @@ mod tests {
     fn autogen_shader_is_valid_wgsl() {
         let shader = naga::front::wgsl::parse_str(concat!(
             include_str!("autogen.wgsl"),
+            "\n",
+            include_str!("shadow.wgsl"),
+            "\n",
+            include_str!("lights.wgsl"),
+            "\n",
+            include_str!("atmosphere.wgsl"),
             "\n",
             include_str!("grade.wgsl"),
             "\n",
@@ -428,19 +543,7 @@ mod tests {
                 .await
                 .unwrap()
         });
-        let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
+        let camera_layout = crate::shadow::camera_layout(&device);
         let camera = crate::Camera::looking_at(
             glam::DVec3::new(0.0, 30.0, -120.0),
             glam::DVec3::new(0.0, 8.0, 100.0),
@@ -477,14 +580,21 @@ mod tests {
             mapped_at_creation: false,
         });
         queue.write_buffer(&camera_buffer, 0, bytemuck::bytes_of(&uniform));
-        let camera_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
-            layout: &camera_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buffer.as_entire_binding(),
-            }],
+            entries: &[],
         });
+        let shadow = crate::shadow::Shadow::new(&device, &draw_layout, &camera_buffer);
+        let environment =
+            crate::environment::Environment::new(&device, &camera_buffer, shadow.view());
+        let camera_bind = crate::shadow::camera_bind(
+            &device,
+            &camera_layout,
+            &camera_buffer,
+            shadow.view(),
+            shadow.sampler(),
+            &environment,
+        );
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -601,6 +711,7 @@ mod tests {
             render_draw(&AutogenDraw::new(
                 &device,
                 &camera_layout,
+                shadow.caster_layout(),
                 wgpu::TextureFormat::Rgba8UnormSrgb,
                 1,
                 autogen,
@@ -661,6 +772,7 @@ mod tests {
         let mut draw = AutogenDraw::new(
             &device,
             &camera_layout,
+            shadow.caster_layout(),
             wgpu::TextureFormat::Rgba8UnormSrgb,
             1,
             &Autogen::default(),

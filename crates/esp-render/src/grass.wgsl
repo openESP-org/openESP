@@ -23,6 +23,10 @@ struct Camera {
     shadow_view_projection: mat4x4<f32>,
     shadow: vec4<f32>,
     effects: vec4<f32>,
+    shadow_cascades: array<mat4x4<f32>, 2>,
+    shadow_params: array<vec4<f32>, 2>,
+    atmosphere: vec4<f32>,
+    lights: vec4<f32>,
 }
 struct Grass {
     // Snapped centre (x, z), radius in metres, fade 0..1.
@@ -201,6 +205,6 @@ fn grass_hash(p: vec2<f32>) -> f32 {
     }
     let fade = grass.centre.w * (1.0 - smoothstep(grass.centre.z * 0.65, grass.centre.z, input.distance));
     if fade <= 0.01 { discard; }
-    colour = height_fog(colour, input.ray * input.distance);
+    colour = froxel_fog(colour, input.ray * input.distance, input.position.xy);
     return vec4(photo_grade(precipitation(colour, input.position.xy)), fade);
 }

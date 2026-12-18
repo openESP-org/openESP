@@ -293,6 +293,10 @@ fn sky_uniform(
         shadow_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
         shadow: [0.0; 4],
         effects: [0.0; 4],
+        shadow_cascades: [glam::Mat4::IDENTITY.to_cols_array_2d(); 2],
+        shadow_params: [[0.0; 4]; 2],
+        atmosphere: [0.0; 4],
+        lights: [0.0; 4],
     }
 }
 

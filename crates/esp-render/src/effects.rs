@@ -399,6 +399,7 @@ impl Effects {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn spotlight_uniforms(
         &self,
         camera: &super::Camera,
@@ -408,8 +409,29 @@ impl Effects {
         cockpit: bool,
         time: f64,
     ) -> [[[f32; 4]; 4]; 8] {
-        let daylight = super::sky::daylight_factor(sun.y);
         let mut result = [[[0.0; 4]; 4]; 8];
+        for (slot, light) in result
+            .iter_mut()
+            .zip(self.all_lights(camera, origin, rotation, sun, cockpit, time))
+        {
+            *slot = light;
+        }
+        result
+    }
+
+    /// Every active effect light, relevance sorted. Clustered
+    /// forward shading takes the whole list; the eight-slot
+    /// uniform above is only a compatibility view for tests.
+    pub fn all_lights(
+        &self,
+        camera: &super::Camera,
+        origin: DVec3,
+        rotation: Mat4,
+        sun: Vec3,
+        cockpit: bool,
+        time: f64,
+    ) -> Vec<[[f32; 4]; 4]> {
+        let daylight = super::sky::daylight_factor(sun.y);
         let mut candidates = Vec::new();
         for spot in &self.spotlights {
             let (transform, axis, visible) = match spot.source {
@@ -448,10 +470,7 @@ impl Effects {
             candidates.push((relevance, light));
         }
         candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-        for (slot, (_, light)) in result.iter_mut().zip(candidates) {
-            *slot = light;
-        }
-        result
+        candidates.into_iter().map(|(_, light)| light).collect()
     }
     pub fn update(
         &mut self,
