@@ -3,6 +3,7 @@
 
 mod aircraft;
 mod compat;
+mod msfs;
 mod report;
 mod scenery;
 
@@ -10,7 +11,7 @@ use report::Report;
 use std::{io::Write, path::PathBuf};
 
 const USAGE: &str = "\
-usage: esp-check [--fsx-root <path>] <path>...
+usage: esp-check [--fsx-root <path>] [--msfs] <path>...
 
 Check aircraft folders, scenery folders, Prepar3D add-on.xml packages,
 and BGL files. A folder
@@ -20,6 +21,8 @@ present, matching the simulator's discovery.
 
 options:
   --fsx-root <path>  simulator root for shared gauges, sounds and aliases
+  --msfs             check MSFS Community packages (package, Community
+                     folder, installed packages root, or UserCfg.opt)
   -h, --help         show this help
 
 exit codes: 0 clean, 1 failures reported, 2 usage error.
@@ -31,11 +34,13 @@ sound) do not change the exit code.";
 struct Options {
     paths: Vec<PathBuf>,
     fsx_root: Option<PathBuf>,
+    msfs: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
     let mut paths = Vec::new();
     let mut fsx_root = None;
+    let mut msfs = false;
     let mut only_paths = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -45,6 +50,8 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
             only_paths = true;
         } else if arg == "-h" || arg == "--help" {
             return Ok(None);
+        } else if arg == "--msfs" {
+            msfs = true;
         } else if arg == "--fsx-root" {
             let value = iter
                 .next()
@@ -73,7 +80,11 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
     {
         return Err(format!("--fsx-root {} is not a directory", root.display()));
     }
-    Ok(Some(Options { paths, fsx_root }))
+    Ok(Some(Options {
+        paths,
+        fsx_root,
+        msfs,
+    }))
 }
 
 pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -90,7 +101,11 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     };
     let mut report = Report::new(out);
     for path in &options.paths {
-        check_path(&mut report, path, options.fsx_root.as_deref());
+        if options.msfs {
+            msfs::check(&mut report, path);
+        } else {
+            check_path(&mut report, path, options.fsx_root.as_deref());
+        }
         report.print_matrix();
     }
     report.line(
