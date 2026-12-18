@@ -286,6 +286,7 @@ fn taxiway_mesh(taxiways: &[Taxiway], markings: bool) -> (Vec<Vertex>, Vec<u32>)
                 normal: [0.0, 1.0, 0.0],
                 uv: [0.0, 0.0],
                 tangent: [0.0; 4],
+                color: [1.0; 4],
             }));
             indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         };
