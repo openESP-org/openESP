@@ -2713,6 +2713,8 @@ mod tests {
             script_time: 0.0,
             panel_window_image: None,
             error: None,
+            _external_apps: None,
+            _simconnect_registry: None,
         };
         app.cockpit_mouse(MouseEvent::LeftRelease).unwrap();
         assert!(app.pressed_panel.is_none());
