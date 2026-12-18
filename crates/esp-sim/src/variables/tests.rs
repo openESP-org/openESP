@@ -909,7 +909,7 @@ fn c_variables_store_values_and_default_by_unit() {
     let mut variables = Variables::default();
     Program::compile(
         "'A      ' 'KJFK' scat (>C:fs9gps:WaypointAirportICAO, string) \
-         (C:fs9gps:FlightPlanWaypointsNumber, enum) 1 + (>C:fs9gps:FlightPlanWaypointsNumber, enum)",
+         7 (>C:fs9gps:enteringInput, number)",
     )
     .unwrap()
     .evaluate(&mut variables)
@@ -924,6 +924,14 @@ fn c_variables_store_values_and_default_by_unit() {
             .unwrap(),
         Value::Text("A      KJFK".into())
     );
+    // Gauge-parked fs9gps state round-trips through storage,
+    // while modelled variables report host state: no plan yet.
+    assert_eq!(
+        variables
+            .read(&Reference::new('C', "fs9gps:enteringInput", Some("number")))
+            .unwrap(),
+        Value::Number(7.0)
+    );
     assert_eq!(
         variables
             .read(&Reference::new(
@@ -932,13 +940,169 @@ fn c_variables_store_values_and_default_by_unit() {
                 Some("enum")
             ))
             .unwrap(),
-        Value::Number(1.0)
+        Value::Number(0.0)
     );
     assert_eq!(
         variables
             .read(&Reference::new('C', "fs9gps:FacilityIdent", Some("string")))
             .unwrap(),
         Value::Text(String::new())
+    );
+}
+
+#[test]
+fn fs9gps_route_proof_lowk_to_loww() {
+    // Scripted proof, printed with --nocapture: enter the route
+    // the way the planner would, read it back through the same
+    // calculator variables the FMC and ND gauges use, then fly
+    // the active leg forward.
+    let mut variables = Variables::default();
+    variables
+        .set_route(&["LOWK", "KFT", "GRZ", "LOWW"])
+        .unwrap();
+    variables.set_number("GPS POSITION LAT", "degrees", 46.6425);
+    variables.set_number("GPS POSITION LON", "degrees", 14.3377);
+    variables.set_number("GPS GROUND SPEED", "meters per second", 250.0);
+    variables.update_gps();
+    let eval = |variables: &mut Variables, script: &str| {
+        Program::compile(script)
+            .unwrap()
+            .evaluate(variables)
+            .unwrap()
+    };
+    let read = |variables: &mut Variables, category, name, unit| {
+        variables
+            .read(&Reference::new(category, name, Some(unit)))
+            .unwrap()
+    };
+    println!(
+        "route title={:?} waypoints={} active={}",
+        read(&mut variables, 'C', "fs9gps:FlightPlanTitle", "string"),
+        read(
+            &mut variables,
+            'C',
+            "fs9gps:FlightPlanWaypointsNumber",
+            "enum"
+        )
+        .number()
+        .unwrap(),
+        read(
+            &mut variables,
+            'C',
+            "fs9gps:FlightPlanActiveWaypoint",
+            "number"
+        )
+        .number()
+        .unwrap()
+    );
+    for index in 0..4 {
+        eval(
+            &mut variables,
+            &format!("{index} (>C:fs9gps:FlightPlanWaypointIndex, number)"),
+        );
+        println!(
+            "wp{index} ident={:?} lat={:.4} lon={:.4} leg_nm={:.1} remaining_nm={:.1}",
+            read(
+                &mut variables,
+                'C',
+                "fs9gps:FlightPlanWaypointIdent",
+                "string"
+            ),
+            read(
+                &mut variables,
+                'C',
+                "fs9gps:FlightPlanWaypointLatitude",
+                "degrees"
+            )
+            .number()
+            .unwrap(),
+            read(
+                &mut variables,
+                'C',
+                "fs9gps:FlightPlanWaypointLongitude",
+                "degrees"
+            )
+            .number()
+            .unwrap(),
+            read(
+                &mut variables,
+                'C',
+                "fs9gps:FlightPlanWaypointDistance",
+                "nmiles"
+            )
+            .number()
+            .unwrap(),
+            read(
+                &mut variables,
+                'C',
+                "fs9gps:FlightPlanWaypointRemainingTotalDistance",
+                "nmiles"
+            )
+            .number()
+            .unwrap()
+        );
+    }
+    println!(
+        "nd next={:?} count={} dist_nm={:.1} bearing_deg={:.0} ete_s={:.0} legs={}",
+        read(&mut variables, 'A', "GPS WP NEXT ID", "string"),
+        read(&mut variables, 'A', "GPS FLIGHT PLAN WP COUNT", "number")
+            .number()
+            .unwrap(),
+        read(&mut variables, 'A', "GPS WP DISTANCE", "nmiles")
+            .number()
+            .unwrap(),
+        read(&mut variables, 'A', "GPS WP BEARING", "degrees")
+            .number()
+            .unwrap(),
+        read(&mut variables, 'A', "GPS WP ETE", "seconds")
+            .number()
+            .unwrap(),
+        read(&mut variables, 'A', "OPENESP ROUTE LEG COUNT", "number")
+            .number()
+            .unwrap()
+    );
+    assert_eq!(
+        read(&mut variables, 'A', "GPS WP NEXT ID", "string"),
+        Value::Text("KFT".into())
+    );
+    // Overfly KFT and GRZ: the active leg advances each time.
+    for (lat, lon, next) in [(46.65, 14.33, "GRZ"), (46.99, 15.44, "LOWW")] {
+        variables.set_number("GPS POSITION LAT", "degrees", lat);
+        variables.set_number("GPS POSITION LON", "degrees", lon);
+        variables.advance(1.0).unwrap();
+        println!(
+            "sequenced active={} next={:?}",
+            read(
+                &mut variables,
+                'C',
+                "fs9gps:FlightPlanActiveWaypoint",
+                "number"
+            )
+            .number()
+            .unwrap(),
+            read(&mut variables, 'A', "GPS WP NEXT ID", "string")
+        );
+        assert_eq!(
+            read(&mut variables, 'A', "GPS WP NEXT ID", "string"),
+            Value::Text(next.into())
+        );
+    }
+    // FMC direct-to flow through calculator writes.
+    eval(
+        &mut variables,
+        "'A      LOWG' (>C:fs9gps:FlightPlanNewWaypointICAO, string) \
+         1 (>C:fs9gps:FlightPlanDirectToDestination, number)",
+    );
+    println!(
+        "direct-to next={:?} is_direct={}",
+        read(&mut variables, 'A', "GPS WP NEXT ID", "string"),
+        read(&mut variables, 'C', "fs9gps:FlightPlanIsDirectTo", "bool")
+            .number()
+            .unwrap()
+    );
+    assert_eq!(
+        read(&mut variables, 'A', "GPS WP NEXT ID", "string"),
+        Value::Text("LOWG".into())
     );
 }
 

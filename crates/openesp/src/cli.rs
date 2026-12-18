@@ -28,9 +28,22 @@ pub(crate) struct Arguments {
     pub(crate) airport: Option<String>,
     #[arg(
         long,
+        conflicts_with = "weather_preset",
         help = "Use live real weather: METAR area, Open-Meteo model and TAF"
     )]
     pub(crate) live_weather: bool,
+    #[arg(
+        long = "weather-preset",
+        value_parser = parse_weather_preset,
+        conflicts_with_all = ["location", "weather_report"],
+        help = "Deterministic weather preset: clear, overcast, rain, storm, fog or snow; same layers, visibility, precipitation and wind every run"
+    )]
+    pub(crate) weather_preset: Option<esp_weather::preset::Preset>,
+    #[arg(
+        long = "flight-plan",
+        help = "Flight plan route by ident, for example 'LOWK KFT GRZ LOWW'; idents resolve against the GPS nav database"
+    )]
+    pub(crate) flight_plan: Option<String>,
     #[arg(
         long,
         allow_hyphen_values = true,
@@ -350,6 +363,10 @@ pub(crate) struct Arguments {
 pub(crate) struct StartupEvent {
     pub(crate) name: String,
     pub(crate) value: f64,
+}
+
+fn parse_weather_preset(text: &str) -> Result<esp_weather::preset::Preset, String> {
+    text.parse()
 }
 
 fn parse_range(text: &str, min: f64, max: f64) -> Result<f64, String> {
