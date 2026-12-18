@@ -47,9 +47,14 @@ packages invented for the tests.
 - BGL scenery: FSX-descended sections parse, MSFS extension sections
   are inventoried not decoded. Airport data mapping and glTF library
   placement rendering are next.
-- Behavior XML: counted, not executed. The calculator already speaks
-  the RPN dialect, so animation, visibility and click spot wiring is
-  the work, not expression parsing.
+- Behavior XML: executed for the common vocabulary. Templates,
+  includes, conditions, switches and parameter substitution expand;
+  visibility, animation, update, mouse and input-event bindings run
+  through the RPN calculator with L, A, B, H and O variables. Stock
+  Asobo templates are absent from Community packages, so the common
+  ones are implemented from their call sites. Long-tail stock
+  templates and emissive sequencing still degrade to off, and
+  interior animation binding is partial on study aircraft.
 - Aircraft cfg: merged and readable, physics mapping is approximate
   by nature, same honesty rule as P3D content.
 - Textures: DDS path exists, KTX2 Basis transcode missing, PNG
@@ -141,12 +146,12 @@ What the real files taught the loaders:
   instruments, Wwise and the flight model degrade to absent; the
   aircraft renders parked in a static pose, rotor blur hidden.
 
-Still broken or missing: behavior XML visibility, so variant
-parts all draw at once; animation channels are parsed but not
-driven; stock MSFS library GUIDs (trees, lights, ground
-equipment) do not resolve without a base install; ground polygon
-and painted-line records are not decoded, so aprons come from
-the outline records only; KTX2/Basis transcoding is still open.
+Still broken or missing: stock MSFS library GUIDs (trees, lights,
+ground equipment) do not resolve without a base install; ground
+polygon and painted-line records are not decoded, so aprons come
+from the outline records only; KTX2/Basis transcoding is still
+open. Behavior execution and the optimized glTF fixes below
+landed after this first render.
 
 ## Real Community packages, second suite
 
@@ -162,11 +167,20 @@ legal KTX2 livery package was found, so neither is claimed
 tested. Downloaded packages contain DDS only, zero KTX2 files.
 
 Both aircraft render parked: the A32NX at F45 and the 172M at
-KCRQ, whose runway and markings draw. Honest state: the A32NX
-fuselage shades far too dark and floats with gear state wrong;
-the 172M reads white and washed out with variant parts showing.
-Behavior XML visibility and animation driving are the common
-blocker, ahead of WASM and JS hosts, which stay dark.
+KCRQ, whose runway and markings draw. The dark, floating A32NX
+and washed-out 172M from the first pass traced to optimized glTF
+decoding, not the materials: 16-bit UVs and vertex colours are
+float16 bit patterns, each material group is a slice of one
+shared index buffer (ASOBO_primitive StartIndex, PrimitiveCount,
+BaseVertexIndex), and optimized indices are wound opposite the
+vertex normals, so backface culling kept the inside of every
+shell. With those fixed plus behavior execution, apron state,
+datum eyepoint and static ground pose, the A32NX, 172M and UH-60
+render parked with gear down, variant parts hidden, still
+propellers and rotors, and correct cockpit framing. Displays
+stay blank white: WASM and JS instrument hosts are still absent.
+esp-check: Bagolu and UH-60 pass variant 0; the A32NX fails on
+six stock COMP textures the package does not ship.
 
 Fixes this suite forced: model.cfg [models] normal= is accepted
 as the exterior entry (FlyByWire spelling); one unreadable

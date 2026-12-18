@@ -232,6 +232,22 @@ fn model_line(report: &mut Report, name: &str, model: &Model) {
                 model.behavior_diagnostics.len()
             ),
         );
+        let unbound: Vec<&str> = model
+            .animations
+            .iter()
+            .filter(|animation| animation.source.is_none() && !animation.name.is_empty())
+            .map(|animation| animation.name.as_str())
+            .collect();
+        if !unbound.is_empty() {
+            report.line(
+                "      ",
+                &format!(
+                    "unbound animation(s): {}{}",
+                    unbound[..unbound.len().min(24)].join(", "),
+                    if unbound.len() > 24 { ", ..." } else { "" }
+                ),
+            );
+        }
         for diagnostic in model.behavior_diagnostics.iter().take(40) {
             report.warning("      ", diagnostic);
         }

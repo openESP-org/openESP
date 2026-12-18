@@ -440,7 +440,11 @@ impl ModelState {
             .map(|(index, a)| {
                 let (parameter, diagnostic) = Parameter::new(
                     a.source.as_ref(),
-                    format!("model animation {index} ({})", a.kind),
+                    if a.name.is_empty() {
+                        format!("model animation {index} ({})", a.kind)
+                    } else {
+                        format!("model animation {index} {} ({})", a.name, a.kind)
+                    },
                     Some(0.0),
                     "holding frame 0 or the last good value; other animations continue",
                 );
