@@ -142,9 +142,41 @@ struct BuildingOutput {
 @fragment fn fs_building(input: BuildingOutput) -> @location(0) vec4<f32> {
     let normal = normalize(input.normal);
     var colour = input.colour;
+    // Per-building hue drift so a street is not one paint batch.
+    colour *= vec3(0.92 + 0.16 * hash(vec2(input.seed * 71.0, 3.0)),
+        0.94 + 0.12 * hash(vec2(input.seed * 37.0, 9.0)),
+        0.92 + 0.16 * hash(vec2(input.seed * 53.0, 17.0)));
     if normal.y > 0.5 {
-        colour = mix(colour, vec3(0.12, 0.07, 0.05), 0.65);
+        // Roof palette by seed: tile red, slate, bitumen, pale
+        // concrete, weathered metal. One fixed brown roof on
+        // every building is the autogen tell from altitude.
+        let pick = hash(vec2(input.seed * 131.0, 7.0));
+        var roof = vec3(0.30, 0.13, 0.09);
+        if pick > 0.80 { roof = vec3(0.16, 0.17, 0.19); }
+        else if pick > 0.62 { roof = vec3(0.10, 0.10, 0.11); }
+        else if pick > 0.45 { roof = vec3(0.42, 0.40, 0.36); }
+        else if pick > 0.30 { roof = vec3(0.28, 0.30, 0.32); }
+        // Roof texture breakup: tile rows and weathering.
+        let rows = 0.92 + 0.08 * sin(input.local.x * input.size.x * 4.2);
+        let weather = 0.85 + 0.30 * hash(floor(input.local.xz
+            * input.size.xz / 2.5) + vec2(input.seed * 43.0));
+        colour = mix(colour, roof * rows * weather, 0.82);
+        // Parapet AO: darkened rim where roof meets wall.
+        let rim = max(abs(input.local.x), abs(input.local.z));
+        colour *= 1.0 - smoothstep(0.38, 0.5, rim) * 0.35;
     } else {
+        // Wall breakup: render noise, floor banding, grime
+        // streaks under the eaves.
+        let wall_noise = hash(floor(vec2(
+            (input.local.x + input.local.z) * input.size.x / 1.8,
+            input.local.y * input.size.y / 1.8))
+            + vec2(input.seed * 61.0, 0.0));
+        colour *= 0.90 + 0.20 * wall_noise;
+        let floor_band = 0.96 + 0.04 * sin(input.local.y
+            * input.size.y * 2.03);
+        colour *= floor_band;
+        let eaves = smoothstep(0.82, 1.0, input.local.y);
+        colour *= 1.0 - eaves * 0.22;
         // Window grid on the walls, a few lit after dark.
         let along = select(input.local.z, input.local.x, abs(normal.x) < abs(normal.z))
             * select(input.size.z, input.size.x, abs(normal.x) < abs(normal.z));
@@ -164,7 +196,7 @@ struct BuildingOutput {
     var lit = shade(colour, normal, input.distance, input.ray, input.position.xy);
     // Contact darkening at the building base.
     let base = smoothstep(0.0, 0.18, input.local.y + 0.5);
-    lit *= mix(0.55, 1.0, base);
+    lit *= mix(0.42, 1.0, base);
     return vec4(photo_grade(precipitation(lit, input.position.xy)), 1.0);
 }
 
@@ -186,7 +218,14 @@ struct TreeOutput {
     let scaled = vec3(position.x * instance.size.x, position.y * instance.size.y,
         position.z * instance.size.z);
     let ground = rotate(instance.axis, scaled.xz);
-    let world = instance.centre + vec3(ground.x, scaled.y, ground.y);
+    var world = instance.centre + vec3(ground.x, scaled.y, ground.y);
+    // Wind sway growing with height, phase per tree.
+    let wind = clamp(camera.ground.w / 12.0, 0.0, 1.5);
+    let sway = sin(camera.world.z * (0.9 + wind * 0.6)
+        + instance.centre.x * 0.03 + instance.centre.z * 0.021)
+        * (0.04 + 0.20 * wind) * position.y;
+    world.x += sway;
+    world.z += sway * 0.6;
     let local = world - autogen.camera_position.xyz;
     var out: TreeOutput;
     out.position = camera.view_projection * vec4(local, 1.0);
@@ -200,7 +239,7 @@ struct TreeOutput {
 }
 
 @fragment fn fs_tree(input: TreeOutput) -> @location(0) vec4<f32> {
-    let fade = 1.0 - smoothstep(4000.0, 6000.0, input.distance);
+    let fade = 1.0 - smoothstep(6000.0, 9000.0, input.distance);
     if fade <= 0.01 { discard; }
     var colour: vec3<f32>;
     if input.uv.y < 0.0 {
@@ -211,6 +250,15 @@ struct TreeOutput {
             + vec2(input.seed * 37.0, input.seed * 11.0));
         if length(p) + (noise - 0.5) * 0.30 > 1.0 { discard; }
         colour = input.colour * (0.7 + 0.6 * input.uv.y) * (0.75 + 0.5 * noise) * 1.6;
+    }
+    if input.uv.y >= 0.0 {
+        // Leaf translucency like the instanced forest: backlit
+        // crowns glow instead of silhouetting black.
+        let sun = normalize(camera.sun.xyz);
+        let through = pow(max(dot(input.ray, sun), 0.0), 4.0);
+        colour += vec3(0.15, 0.23, 0.05) * through
+            * daylight_factor(camera.sun.y)
+            * exp(-max(sun.y, 0.0) * 1.8) * input.uv.y;
     }
     let lit = shade(colour, vec3(0.0, 1.0, 0.0), input.distance, input.ray, input.position.xy);
     return vec4(photo_grade(precipitation(lit, input.position.xy)), fade);

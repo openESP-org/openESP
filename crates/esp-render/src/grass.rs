@@ -21,8 +21,8 @@ struct GrassUniform {
     exclusion_size: [[f32; 4]; crate::vegetation::MAX_EXCLUSIONS],
 }
 
-const INSTANCES: u32 = 96 * 96;
-const RADIUS: f32 = 60.0;
+const INSTANCES: u32 = 128 * 128;
+const RADIUS: f32 = 110.0;
 
 impl Grass {
     pub(super) fn new(

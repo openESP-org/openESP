@@ -62,8 +62,8 @@ fn grass_hash(p: vec2<f32>) -> f32 {
     @builtin(vertex_index) vertex: u32,
     @builtin(instance_index) instance: u32,
 ) -> Output {
-    let grid = 96.0;
-    let cell = vec2(f32(instance % 96u), f32(instance / 96u));
+    let grid = 128.0;
+    let cell = vec2(f32(instance % 128u), f32(instance / 128u));
     let spacing = grass.centre.z * 2.0 / grid;
     let world_cell = floor(grass.centre.xy / spacing) + cell - grid * 0.5;
     let jitter = vec2(

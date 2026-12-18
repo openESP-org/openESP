@@ -97,7 +97,7 @@ fn vegetation_density(class: Option<u8>) -> f32 {
         Some(9 | 42 | 53 | 63 | 130 | 131 | 133 | 138 | 141) => 0.05,
         Some(122 | 142 | 143) => 0.02,
         Some(_) => 0.45,
-        None => 0.30,
+        None => 0.08,
     }
 }
 
@@ -373,8 +373,8 @@ struct TreesUniform {
     exclusion_size: [[f32; 4]; MAX_EXCLUSIONS],
 }
 
-const TREE_INSTANCES: u32 = 112 * 112;
-const TREE_RADIUS: f32 = 850.0;
+const TREE_INSTANCES: u32 = 192 * 192;
+const TREE_RADIUS: f32 = 2200.0;
 
 /// Instanced trees around the camera, placed by land class.
 pub(super) struct Trees {
@@ -487,10 +487,14 @@ impl Trees {
         }
     }
 
-    /// Full below 350 m above ground, gone by 700 m, where the
-    /// canopy cards stop reading as trees anyway.
+    /// Full below 900 m above ground, gone by 1800 m. The old
+    /// 350/700 m fade plus 850 m radius made a hard ring of
+    /// trees ending in bare terrain, the horizon strip in every
+    /// exterior render. P3D autogen draw distance is kilometres;
+    /// 2.2 km of canopy dissolving into haze reads as forest
+    /// continuing, not a strip.
     fn fade(height_above_ground: f64) -> f32 {
-        (1.0 - (height_above_ground - 350.0) / 350.0).clamp(0.0, 1.0) as f32
+        (1.0 - (height_above_ground - 900.0) / 900.0).clamp(0.0, 1.0) as f32
     }
 
     pub(super) fn draw(
@@ -931,7 +935,7 @@ mod tests {
         let water_image = render(&open, &water, 25.0, 1.0);
         let urban_image = render(&open, &urban, 25.0, 1.0);
         let runway_image = render(&runway, &forest, 25.0, 1.0);
-        let high_image = render(&open, &forest, 900.0, 1.0);
+        let high_image = render(&open, &forest, 1900.0, 1.0);
         let (forest_green, water_green, urban_green, runway_green, high_green) = (
             green_pixels(&forest_image),
             green_pixels(&water_image),
@@ -940,7 +944,7 @@ mod tests {
             green_pixels(&high_image),
         );
         eprintln!(
-            "tree green pixels of {} instances: forest {forest_green}, water {water_green}, urban {urban_green}, runway excluded {runway_green}, at 900 m AGL {high_green}",
+            "tree green pixels of {} instances: forest {forest_green}, water {water_green}, urban {urban_green}, runway excluded {runway_green}, at 1900 m AGL {high_green}",
             TREE_INSTANCES
         );
         image::save_buffer(

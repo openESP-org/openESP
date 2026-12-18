@@ -270,19 +270,61 @@ fn taxiway_mesh(taxiways: &[Taxiway], markings: bool) -> (Vec<Vertex>, Vec<u32>)
         let Some(direction) = (end - start).try_normalize() else {
             continue;
         };
-        let side = Vec3::new(direction.z, 0.0, -direction.x)
-            * if markings { 0.08 } else { taxiway.width * 0.5 };
-        let height = if markings { 0.025 } else { 0.02 };
-        let base = vertices.len() as u32;
-        vertices.extend(
-            [start - side, end - side, end + side, start + side].map(|point| Vertex {
+        let across = Vec3::new(direction.z, 0.0, -direction.x);
+        let mut quad = |corners: [Vec3; 4], height: f32| {
+            let base = vertices.len() as u32;
+            vertices.extend(corners.map(|point| Vertex {
                 position: [point.x, height, point.z],
                 normal: [0.0, 1.0, 0.0],
                 uv: [0.0, 0.0],
                 tangent: [0.0; 4],
-            }),
-        );
-        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+            }));
+            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        };
+        if !markings {
+            let side = across * taxiway.width * 0.5;
+            quad([start - side, end - side, end + side, start + side], 0.02);
+            continue;
+        }
+        // Painted taxiway: centreline, double edge lines and a
+        // hold-short double bar at each end. Centreline alone
+        // reads as a yellow ribbon on grey, not an airport.
+        let line = across * 0.08;
+        quad([start - line, end - line, end + line, start + line], 0.025);
+        let edge = (taxiway.width * 0.5 - 0.45).max(0.3);
+        for sign in [-1.0, 1.0] {
+            for inset in [0.0, 0.35] {
+                let offset = across * sign * (edge - inset);
+                quad(
+                    [
+                        start + offset - line,
+                        end + offset - line,
+                        end + offset + line,
+                        start + offset + line,
+                    ],
+                    0.025,
+                );
+            }
+        }
+        let length = (end - start).length();
+        if length > 30.0 {
+            for at in [6.0, length - 6.0] {
+                for gap in [0.0, 0.9] {
+                    let centre = start + direction * (at + gap);
+                    let half = across * (taxiway.width * 0.5 - 0.3);
+                    let bar = direction * 0.22;
+                    quad(
+                        [
+                            centre - half - bar,
+                            centre - half + bar,
+                            centre + half + bar,
+                            centre + half - bar,
+                        ],
+                        0.026,
+                    );
+                }
+            }
+        }
     }
     (vertices, indices)
 }
@@ -321,6 +363,29 @@ fn runway_mesh(markings: bool, length: f32, width: f32) -> (Vec<Vertex>, Vec<u32
                     0.06,
                 );
             }
+        }
+        // Aiming point bars and touchdown zone pairs: the
+        // markings a pilot actually aims at, missing before.
+        if length > 900.0 {
+            for side in [-1.0, 1.0] {
+                let center = side * width * 0.22;
+                rectangle(center - 3.0, center + 3.0, 300.0, 345.0, 0.06);
+                for start in [150.0, 225.0, 375.0, 450.0, 525.0, 600.0] {
+                    rectangle(center - 1.5, center + 1.5, start, start + 22.5, 0.06);
+                }
+            }
+        }
+        // Blast pad chevrons before the threshold.
+        for step in 0..3 {
+            let start = -45.0 + step as f32 * 15.0;
+            rectangle(
+                -width * 0.32,
+                -width * 0.32 + 1.2,
+                start,
+                start + 9.0,
+                0.055,
+            );
+            rectangle(width * 0.32 - 1.2, width * 0.32, start, start + 9.0, 0.055);
         }
     } else {
         rectangle(-width * 0.5, width * 0.5, 0.0, length, 0.03);
@@ -2119,7 +2184,7 @@ mod runway_tests {
             (vertices[0].position[0] - vertices[3].position[0]).abs(),
             20.0
         );
-        assert_eq!(taxiway_mesh(&[segment], true).1.len(), 6);
+        assert!(taxiway_mesh(&[segment], true).1.len() > 6);
         assert!(
             taxiway_mesh(
                 &[Taxiway {
