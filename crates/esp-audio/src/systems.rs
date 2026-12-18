@@ -617,4 +617,36 @@ mod tests {
         );
         assert_eq!(ids, [2]);
     }
+
+    #[test]
+    fn wind_level_follows_airspeed() {
+        let bank = SystemsBank {
+            voices: Vec::new(),
+            rolls: Vec::new(),
+            wind: vec![(VoiceId(3), 0.0)],
+        };
+        let level = |knots: f64| {
+            let state = State {
+                airspeed_knots: Some(knots),
+                ..Default::default()
+            };
+            let (_, commands) = bank.update(Tracker::default(), state, 0.016, None).unwrap();
+            commands
+                .into_iter()
+                .find_map(|command| match command {
+                    Command::Set { level, active, .. } => Some((level, active)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (parked_level, parked_active) = level(0.0);
+        let (taxi_level, _) = level(30.0);
+        let (cruise_level, cruise_active) = level(250.0);
+        println!(
+            "audio wind level: parked {parked_level:.5} active {parked_active}, 30 kt {taxi_level:.5}, 250 kt {cruise_level:.5} active {cruise_active}"
+        );
+        assert_eq!(parked_level, 0.0);
+        assert!(taxi_level > parked_level && cruise_level > taxi_level);
+        assert!(cruise_active);
+    }
 }

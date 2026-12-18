@@ -127,6 +127,41 @@ impl Mesh {
         })
     }
 
+    /// Build from an external height grid (world streaming DEM),
+    /// vertices south to north, heights relative to reference.
+    pub fn from_grid(
+        vertices: Vec<[f64; 3]>,
+        normals: Vec<[f64; 3]>,
+        indices: Vec<u32>,
+        land_classes: Vec<Option<u8>>,
+        side: usize,
+        radius: f64,
+        reference_msl: f64,
+    ) -> Result<Self> {
+        ensure!(
+            side >= 2
+                && vertices.len() == side * side
+                && normals.len() == vertices.len()
+                && land_classes.len() == vertices.len()
+                && radius.is_finite()
+                && radius > 0.0,
+            "invalid external terrain grid"
+        );
+        Ok(Self {
+            texture_sets: vec![None; vertices.len()],
+            seasons: vec![None; vertices.len()],
+            valid: vec![true; vertices.len()],
+            land_classes,
+            vertices,
+            normals,
+            indices,
+            side,
+            radius,
+            centre: [0.0, 0.0],
+            reference_msl,
+        })
+    }
+
     pub fn classify(
         &mut self,
         land: &crate::landclass::LandClass,

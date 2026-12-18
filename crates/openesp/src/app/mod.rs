@@ -160,6 +160,19 @@ impl App {
                         eprintln!("gauge event: {error}");
                     }
                 }
+                script::Action::Route(idents) => {
+                    let refs: Vec<&str> = idents.iter().map(String::as_str).collect();
+                    match self.variables.set_route(&refs) {
+                        Ok(()) => eprintln!("script t={:.0} route {}", timed.at, idents.join(" ")),
+                        Err(unknown) => {
+                            eprintln!("script route unknown idents: {}", unknown.join(", "))
+                        }
+                    }
+                }
+                script::Action::DirectTo(ident) => match self.variables.direct_to(&ident) {
+                    Ok(()) => eprintln!("script t={:.0} directto {ident}", timed.at),
+                    Err(unknown) => eprintln!("script directto unknown ident: {unknown}"),
+                },
                 script::Action::Log => self.log_systems(timed.at),
             }
         }
@@ -207,6 +220,28 @@ impl App {
             read(v, "FLAPS HANDLE PERCENT", "percent over 100"),
             read(v, "BRAKE PARKING POSITION", "percent over 100"),
             read(v, "LIGHT STATES", "flags"),
+        );
+        let text = |variables: &mut Variables, category, name: &str| -> String {
+            match variables.read(&Reference::new(category, name, Some("string"))) {
+                Ok(Value::Text(text)) => text,
+                _ => String::new(),
+            }
+        };
+        eprintln!(
+            "gps t={at:.0} title={:?} waypoints={:.0} active={:.0} next={:?} dist_nm={:.1} bearing={:.0} ete_s={:.0} direct={:.0} legs={:.0} weather vis_m={:.0} rain={:.2} snow={:.2} wind_kt={:.0}",
+            text(v, 'C', "fs9gps:FlightPlanTitle"),
+            read(v, "GPS FLIGHT PLAN WP COUNT", "number"),
+            read(v, "GPS FLIGHT PLAN WP INDEX", "number"),
+            text(v, 'A', "GPS WP NEXT ID"),
+            read(v, "GPS WP DISTANCE", "nmiles"),
+            read(v, "GPS WP BEARING", "degrees"),
+            read(v, "GPS WP ETE", "seconds"),
+            read(v, "GPS IS DIRECTTO FLIGHTPLAN", "bool"),
+            read(v, "OPENESP ROUTE LEG COUNT", "number"),
+            read(v, "AMBIENT VISIBILITY", "meters"),
+            read(v, "OPENESP PRECIPITATION RAIN", "number"),
+            read(v, "OPENESP PRECIPITATION SNOW", "number"),
+            read(v, "AMBIENT WIND VELOCITY", "knots"),
         );
     }
 
@@ -480,6 +515,9 @@ impl App {
     }
 
     fn frame(&mut self) -> Result<()> {
+        if let Some(preset) = self.arguments.weather_preset {
+            live_weather::apply(&mut self.variables, &preset.observation());
+        }
         if self.aircraft.is_some() {
             if let Some(receiver) = &self.live_weather {
                 match receiver.try_recv() {
@@ -643,15 +681,33 @@ impl App {
                         self.terrain_stream = Some(stream);
                         mesh
                     });
+                    let world = terrain::world_load(&self.arguments, &scene)?;
+                    let (terrain, world_render, world_photos, world_buildings) =
+                        match (terrain, world) {
+                            (Some(mesh), Some(world)) => {
+                                (Some(mesh), None, world.photos, world.buildings)
+                            }
+                            (None, Some(world)) => (
+                                Some(world.mesh),
+                                Some(world.render),
+                                world.photos,
+                                world.buildings,
+                            ),
+                            (terrain, None) => (terrain, None, Vec::new(), Vec::new()),
+                        };
                     self.terrain_mesh = terrain.clone();
-                    let photos = terrain::photos(&self.arguments, terrain.as_deref())?;
-                    let (autogen, autogen_stream) =
+                    let mut photos = terrain::photos(&self.arguments, terrain.as_deref())?;
+                    photos.extend(world_photos);
+                    let (mut autogen, autogen_stream) =
                         autogen::load(&self.arguments, terrain.as_deref());
+                    autogen.autogen.buildings.extend(world_buildings);
                     self.autogen_stream = Some(autogen_stream);
-                    let render_terrain = terrain
-                        .as_deref()
-                        .zip(self.terrain_stream.as_ref())
-                        .map(|(mesh, stream)| stream.render_mesh(mesh));
+                    let render_terrain = world_render.or_else(|| {
+                        terrain
+                            .as_deref()
+                            .zip(self.terrain_stream.as_ref())
+                            .map(|(mesh, stream)| stream.render_mesh(mesh))
+                    });
                     let ground = terrain
                         .as_ref()
                         .map(|mesh| terrain::ground(mesh.clone(), &scene));
@@ -1119,10 +1175,16 @@ impl App {
                 count(esp_simconnect::FacilityKind::Ndb),
                 count(esp_simconnect::FacilityKind::Waypoint),
             );
+            self.variables
+                .merge_gps_database(facilities.iter().map(gps_facility_from_simconnect));
+            eprintln!(
+                "gps: nav database {} facilities",
+                self.variables.gps().database_len()
+            );
             self.simconnect_facilities = facilities;
             self.simconnect_facilities_scan = None;
         }
-        if self.simconnect.is_some() && self.simconnect_facilities_scan.is_none() {
+        if self.simconnect_facilities_scan.is_none() {
             let read = |variables: &mut Variables, name: &str| {
                 variables
                     .read(&Reference::new('A', name, Some("degrees")))
@@ -1625,10 +1687,84 @@ mod spawn;
 mod terrain;
 mod weather_report;
 
+fn gps_facility_from_airport(
+    airport: &esp_formats::bgl::airport::Airport,
+) -> esp_nav::gps::Facility {
+    let runway_name = |number: u8, designator: u8| {
+        let suffix = match designator {
+            1 => "L",
+            2 => "R",
+            3 => "C",
+            4 => "W",
+            5 => "A",
+            6 => "B",
+            _ => "",
+        };
+        format!("{number:02}{suffix}")
+    };
+    esp_nav::gps::Facility {
+        ident: airport.ident.clone(),
+        name: String::new(),
+        city: String::new(),
+        region: airport.region.clone(),
+        kind: esp_nav::gps::FacilityKind::Airport,
+        latitude: airport.latitude,
+        longitude: airport.longitude,
+        altitude_m: airport.elevation_m,
+        mag_var_deg: 0.0,
+        frequency_hz: 0,
+        runways: airport
+            .runways
+            .iter()
+            .flat_map(|runway| {
+                [
+                    (runway.primary_number, runway.primary_designator, 0.0),
+                    (runway.secondary_number, runway.secondary_designator, 180.0),
+                ]
+                .into_iter()
+                .map(move |(number, designator, offset)| {
+                    esp_nav::gps::RunwayInfo {
+                        designation: runway_name(number, designator),
+                        length_m: f64::from(runway.length_m),
+                        width_m: f64::from(runway.width_m),
+                        heading_deg: (f64::from(runway.heading_deg) + offset).rem_euclid(360.0),
+                        surface: runway.surface,
+                        latitude: runway.latitude,
+                        longitude: runway.longitude,
+                    }
+                })
+            })
+            .collect(),
+        frequencies: Vec::new(),
+    }
+}
+
+fn gps_facility_from_simconnect(facility: &esp_simconnect::Facility) -> esp_nav::gps::Facility {
+    esp_nav::gps::Facility {
+        ident: facility.ident.clone(),
+        name: String::new(),
+        city: String::new(),
+        region: facility.region.clone(),
+        kind: match facility.kind {
+            esp_simconnect::FacilityKind::Airport => esp_nav::gps::FacilityKind::Airport,
+            esp_simconnect::FacilityKind::Vor => esp_nav::gps::FacilityKind::Vor,
+            esp_simconnect::FacilityKind::Ndb => esp_nav::gps::FacilityKind::Ndb,
+            esp_simconnect::FacilityKind::Waypoint => esp_nav::gps::FacilityKind::Waypoint,
+        },
+        latitude: facility.latitude,
+        longitude: facility.longitude,
+        altitude_m: facility.altitude_m,
+        mag_var_deg: f64::from(facility.mag_var_deg),
+        frequency_hz: facility.frequency_hz,
+        runways: Vec::new(),
+        frequencies: Vec::new(),
+    }
+}
+
 /// Scan stock and scenery-layer BGLs for airports and navaids
 /// within 200 km of a centre on a background thread, for
-/// SimConnect facilities lists. The loaded airport list stays in
-/// place until it lands.
+/// SimConnect facilities lists and the GPS nav database. The
+/// loaded airport list stays in place until it lands.
 fn spawn_facilities_scan(
     arguments: &Arguments,
     centre: (f64, f64),
@@ -1877,14 +2013,43 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         arguments.destination_latitude,
         arguments.destination_longitude,
     ) {
-        variables.set_number("GPS WP NEXT LAT", "degrees", latitude);
-        variables.set_number("GPS WP NEXT LON", "degrees", longitude);
-        variables.set_number("GPS IS DIRECTTO FLIGHTPLAN", "bool", 1.0);
+        variables
+            .gps_mut()
+            .direct_to_facility(esp_nav::gps::Facility {
+                ident: "DEST".into(),
+                name: String::new(),
+                city: String::new(),
+                region: String::new(),
+                kind: esp_nav::gps::FacilityKind::Waypoint,
+                latitude,
+                longitude,
+                altitude_m: 0.0,
+                mag_var_deg: 0.0,
+                frequency_hz: 0,
+                runways: Vec::new(),
+                frequencies: Vec::new(),
+            });
+        variables.publish_gps();
         variables.set_number(
             "GPS DRIVES NAV1",
             "bool",
             f64::from(arguments.approach_distance.is_none()),
         );
+    }
+    // The loaded scenery airport joins the GPS database with
+    // its runways, over the built-in fixture record.
+    if let Some(airport) = &arguments.scenery_airport {
+        variables.merge_gps_database([gps_facility_from_airport(airport)]);
+    }
+    if let Some(route) = &arguments.flight_plan {
+        let idents: Vec<&str> = route.split_whitespace().collect();
+        variables.set_route(&idents).map_err(|unknown| {
+            anyhow::anyhow!(
+                "flight plan idents not in the nav database: {}",
+                unknown.join(", ")
+            )
+        })?;
+        eprintln!("flight plan: {route}");
     }
     variables.set_number("MAGVAR", "degrees", -arguments.magnetic_declination);
     variables.set_number(
@@ -1945,35 +2110,9 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         arguments.sea_level_temperature,
     );
     variables.set_number("AMBIENT VISIBILITY", "meters", 100_000.0);
-    if let Some(preset) = &arguments.weather_preset {
-        // Deterministic sky for render testing; live weather
-        // cannot be asked for rain on demand.
-        let (visibility, layers, rain): (f64, &[(f64, f64, f64)], f64) = match preset.as_str() {
-            "overcast" => (9_000.0, &[(700.0, 1.0, 0.0), (2_400.0, 0.9, 0.0)], 0.0),
-            "rain" => (4_000.0, &[(500.0, 1.0, 0.0), (1_800.0, 1.0, 0.0)], 0.75),
-            "cb" => (12_000.0, &[(900.0, 0.55, 1.0), (3_000.0, 0.4, 0.0)], 0.35),
-            "fog" => (350.0, &[(120.0, 1.0, 0.0)], 0.0),
-            _ => (100_000.0, &[], 0.0),
-        };
-        variables.set_number("AMBIENT VISIBILITY", "meters", visibility);
-        for (index, (base, cover, convective)) in layers.iter().enumerate() {
-            variables.set_number(
-                &format!("OPENESP CLOUD BASE:{}", index + 1),
-                "meters",
-                *base,
-            );
-            variables.set_number(
-                &format!("OPENESP CLOUD COVER:{}", index + 1),
-                "number",
-                *cover,
-            );
-            variables.set_number(
-                &format!("OPENESP CLOUD CONVECTIVE:{}", index + 1),
-                "number",
-                *convective,
-            );
-        }
-        variables.set_number("OPENESP PRECIPITATION RAIN", "number", rain);
+    if let Some(preset) = arguments.weather_preset {
+        live_weather::apply(&mut variables, &preset.observation());
+        eprintln!("weather preset: {}", preset.name());
     }
     let weather_position = arguments.live_weather.then(|| {
         Arc::new(std::sync::Mutex::new((
@@ -2089,19 +2228,17 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         || arguments.simconnect_pipe.is_some()
         || arguments.simconnect_xml.is_some()
         || arguments.exe_xml.is_some();
-    let (simconnect_facilities_scan, simconnect_facilities_centre) = if simconnect_enabled {
-        let centre = arguments
-            .scenery_airport
-            .as_ref()
-            .map(|airport| (airport.latitude, airport.longitude))
-            .unwrap_or((arguments.latitude, arguments.longitude));
-        (
-            Some(spawn_facilities_scan(&arguments, centre)),
-            Some(centre),
-        )
-    } else {
-        (None, None)
-    };
+    // The scan feeds the GPS nav database as well as SimConnect
+    // facilities, so it runs whether or not a client connects.
+    let centre = arguments
+        .scenery_airport
+        .as_ref()
+        .map(|airport| (airport.latitude, airport.longitude))
+        .unwrap_or((arguments.latitude, arguments.longitude));
+    let (simconnect_facilities_scan, simconnect_facilities_centre) = (
+        Some(spawn_facilities_scan(&arguments, centre)),
+        Some(centre),
+    );
     let (simconnect, external_apps, simconnect_registry) = if simconnect_enabled {
         let mut hub = esp_simconnect::Hub::new();
         hub.set_diagnostic(arguments.simconnect_log);

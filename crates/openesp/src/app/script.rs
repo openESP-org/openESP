@@ -16,6 +16,9 @@ pub enum Action {
         x: f64,
         y: f64,
     },
+    /// Enter a flight plan route by ident, planner style.
+    Route(Vec<String>),
+    DirectTo(String),
     Log,
 }
 
@@ -58,6 +61,15 @@ pub fn parse(text: &str) -> Result<Vec<Timed>> {
                 x: fields.next().context("script click x")?.parse()?,
                 y: fields.next().context("script click y")?.parse()?,
             },
+            Some("route") => {
+                Action::Route(fields.map(|field| field.to_ascii_uppercase()).collect())
+            }
+            Some("directto") => Action::DirectTo(
+                fields
+                    .next()
+                    .context("script directto has no ident")?
+                    .to_ascii_uppercase(),
+            ),
             Some("log") => Action::Log,
             other => anyhow::bail!("script line {}: unknown action {other:?}", line + 1),
         };

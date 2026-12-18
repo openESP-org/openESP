@@ -15,6 +15,29 @@ openesp --aircraft <folder> --location LTFG --real-time
 openesp --aircraft <folder> --airport LTFG --live-weather
 ```
 
+## Presets
+
+--weather-preset clear|overcast|rain|storm|fog|snow applies a
+fixed observation through the same path as a METAR, for
+rendering and systems work that needs the same sky every run
+(wet aprons, a convective cell, fog on the field). Nothing is
+fetched and nothing depends on the clock. Presets conflict
+with --live-weather and --location.
+
+| Preset | Wind | Visibility | Precip | Layers (base AGL, cover) |
+|---|---|---|---|---|
+| clear | 270/6 kt | 50 km | none | none |
+| overcast | 240/10 kt | 15 km | none | 600 m 100%, 1800 m 90% |
+| rain | 220/14G22 kt | 6 km | rain 0.65 | 450 m 100%, 1200 m 95% |
+| storm | 200/22G38 kt | 4 km | rain 0.9, convective, windshear | 700 m 85% CB, 2500 m 70% |
+| fog | 180/2 kt | 350 m | none, fog | 60 m 100% |
+| snow | 320/12G18 kt | 2.5 km | snow 0.7 at -2 C | 500 m 100%, 1500 m 90% |
+
+Pressure, temperature and dewpoint are fixed per preset too
+(see esp-weather preset). The preset re-applies every frame,
+so cloud bases stay AGL-correct once the origin elevation
+lands and gauge writes cannot drift it.
+
 Sim time is real UTC now by default. `--real-time` says so
 explicitly and conflicts with `--utc-time`. `--location` implies
 live weather and sets the world origin. `--weather-report` prints

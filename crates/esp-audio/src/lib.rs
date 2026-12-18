@@ -884,4 +884,88 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         send_controls(&sender, vec![set(3, 0.5)]).unwrap();
     }
+
+    #[test]
+    fn synthetic_wav_decodes_and_mixer_gain_follows_level() {
+        // Printed with --nocapture as the audio proof log. No
+        // device is involved: decode a generated WAVE file and
+        // render the mixer offline at idle and takeoff levels,
+        // the same level the engine bank derives from N1.
+        let rate = 8_000u32;
+        let frames = 2_000usize;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + frames as u32 * 2).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * 2).to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((frames as u32 * 2).to_le_bytes());
+        for frame in 0..frames {
+            let value = (frame as f64 / rate as f64 * 440.0 * std::f64::consts::TAU).sin();
+            wav.extend(((value * 0.5 * i16::MAX as f64) as i16).to_le_bytes());
+        }
+        let decoded = esp_assets::sound::decode(&wav).unwrap();
+        assert_eq!(decoded.channels, 1);
+        assert_eq!(decoded.sample_rate, rate);
+        assert_eq!(decoded.samples.len(), frames);
+        let peak = decoded.samples.iter().fold(0.0f32, |a, b| a.max(b.abs()));
+        println!("audio wav decode: {frames} frames at {rate} Hz, peak {peak:.3}");
+        assert!((0.45..0.55).contains(&peak));
+        let render = |level: f64| {
+            let mut mixer = Mixer::new(rate, 1).unwrap();
+            mixer
+                .command(Command::Add {
+                    id: VoiceId(1),
+                    sample: Arc::new(Sample {
+                        channels: decoded.channels,
+                        sample_rate: decoded.sample_rate,
+                        samples: decoded.samples.clone(),
+                    }),
+                    parameters: Box::new(Parameters {
+                        volume_envelope: Some(vec![[0.0, 10.0], [1.0, 100.0]]),
+                        ..Default::default()
+                    }),
+                    looping: true,
+                })
+                .unwrap();
+            mixer
+                .command(Command::Set {
+                    id: VoiceId(1),
+                    level,
+                    inside: true,
+                    active: true,
+                })
+                .unwrap();
+            let mut output = vec![0.0f32; frames];
+            mixer.render(&mut output);
+            (output.iter().map(|s| s * s).sum::<f32>() / frames as f32).sqrt()
+        };
+        let idle = render(0.25);
+        let takeoff = render(0.9);
+        println!(
+            "audio mixer rms: idle level 0.25 rms {idle:.4}, takeoff level 0.9 rms {takeoff:.4}"
+        );
+        // Envelope is percent power: 32.5 at idle, 91 at
+        // takeoff, amplitude gain is the square root.
+        assert!((takeoff / idle - (91.0f32 / 32.5).sqrt()).abs() < 0.05);
+        // Inactive voices are silent, not stuck at last gain.
+        let mut mixer = Mixer::new(rate, 1).unwrap();
+        mixer
+            .command(Command::Add {
+                id: VoiceId(2),
+                sample: sample(&[0.5; 16], 1, rate),
+                parameters: Box::new(Parameters::default()),
+                looping: true,
+            })
+            .unwrap();
+        let mut output = [0.0f32; 16];
+        mixer.render(&mut output);
+        assert!(output.iter().all(|s| *s == 0.0));
+    }
 }

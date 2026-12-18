@@ -383,6 +383,191 @@ pub(super) fn photos(
     Ok(result)
 }
 
+pub(super) struct WorldLoaded {
+    pub mesh: Arc<esp_terrain::mesh::Mesh>,
+    pub render: esp_render::TerrainMesh,
+    pub photos: Vec<esp_render::PhotoTile>,
+    pub buildings: Vec<esp_render::AutogenInstance>,
+}
+
+/// Open world data around the airport: DEM terrain with airport
+/// flatten, Sentinel-2 imagery draped as photo tiles, footprint
+/// buildings. Attribution is printed and must stay visible in UI.
+pub(super) fn world_load(
+    arguments: &Arguments,
+    scene: &AirportScene,
+) -> Result<Option<WorldLoaded>> {
+    if !arguments.world {
+        return Ok(None);
+    }
+    let reference = scene.elevation_m;
+    // Flatten polygon: bounding box of runways and aprons, padded.
+    let mut points: Vec<[f64; 2]> = Vec::new();
+    for runway in &scene.runways {
+        let dir = [runway.heading.sin(), runway.heading.cos()];
+        let end = [
+            runway.threshold.x + dir[0] * f64::from(runway.length),
+            runway.threshold.z + dir[1] * f64::from(runway.length),
+        ];
+        points.push([runway.threshold.x, runway.threshold.z]);
+        points.push(end);
+    }
+    for apron in &scene.aprons {
+        points.extend(apron.vertices.iter().map(|v| [v.x, v.z]));
+    }
+    let flatten = if points.is_empty() {
+        None
+    } else {
+        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for point in &points {
+            for axis in 0..2 {
+                lo[axis] = lo[axis].min(point[axis] - 250.0);
+                hi[axis] = hi[axis].max(point[axis] + 250.0);
+            }
+        }
+        Some(esp_world::scene::Flatten {
+            polygon: vec![
+                [lo[0], lo[1]],
+                [hi[0], lo[1]],
+                [hi[0], hi[1]],
+                [lo[0], hi[1]],
+            ],
+            height_msl: reference,
+            blend_m: 1200.0,
+        })
+    };
+    let cache_dir = arguments
+        .world_cache
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("openesp-world-cache"));
+    let mut cache = esp_world::cache::RollingCache::open(&cache_dir, 2 * 1024 * 1024 * 1024)?;
+    let mut world = esp_world::scene::build_scene(
+        &mut cache,
+        arguments.latitude,
+        arguments.longitude,
+        30_000.0,
+        192,
+        reference,
+        flatten.as_ref(),
+        arguments.world_offline,
+    )?;
+    for line in &world.attribution {
+        eprintln!("world attribution: {line}");
+    }
+    eprintln!(
+        "world: {} DEM tiles, {} imagery tiles, {} synthetic tiles, heights {:.0}..{:.0} m, water {:.1}%, cache {}",
+        world.stats.dem_tiles,
+        world.stats.imagery_tiles,
+        world.stats.synthetic_tiles,
+        world.stats.height_range.0,
+        world.stats.height_range.1,
+        world.stats.water_fraction * 100.0,
+        cache_dir.display()
+    );
+    for error in world.stats.errors.iter().take(5) {
+        eprintln!("world: {error}");
+    }
+    if world.synthetic {
+        eprintln!("world: SYNTHETIC relief (no DEM tiles fetched), labelled fallback");
+    }
+    if let Some(path) = &arguments.world_buildings {
+        let text = std::fs::read_to_string(path)?;
+        let height_at =
+            |east: f64, north: f64| world.height(east, north).unwrap_or(0.0) + reference;
+        world.buildings = esp_world::scene::buildings_from_geojson(
+            &text,
+            arguments.latitude,
+            arguments.longitude,
+            reference,
+            &height_at,
+            flatten.as_ref(),
+        )?;
+        eprintln!("world: {} footprint buildings", world.buildings.len());
+    }
+    let mesh = Arc::new(esp_terrain::mesh::Mesh::from_grid(
+        world.vertices.clone(),
+        world.normals.clone(),
+        world.indices.clone(),
+        world.land_classes.clone(),
+        world.side,
+        world.radius_m,
+        reference,
+    )?);
+    let render = esp_render::TerrainMesh {
+        vertices: world
+            .vertices
+            .iter()
+            .copied()
+            .map(DVec3::from_array)
+            .collect(),
+        normals: world
+            .normals
+            .iter()
+            .copied()
+            .map(DVec3::from_array)
+            .collect(),
+        land_classes: world.land_classes.clone(),
+        texture_sets: vec![None; world.vertices.len()],
+        textures: std::collections::HashMap::new(),
+        indices: world.indices.clone(),
+    };
+    // Drape imagery tiles over the terrain grid.
+    let origin = Origin::new(arguments.latitude, arguments.longitude)?;
+    let mut photos = Vec::new();
+    for tile in world.imagery {
+        let bounds = tile.bounds;
+        let divisions = 24usize;
+        let mut vertices = Vec::with_capacity((divisions + 1) * (divisions + 1));
+        let mut uvs = Vec::with_capacity(vertices.capacity());
+        for row in 0..=divisions {
+            let v = row as f64 / divisions as f64;
+            for col in 0..=divisions {
+                let u = col as f64 / divisions as f64;
+                let lat = bounds.north + (bounds.south - bounds.north) * v;
+                let lon = bounds.west + (bounds.east - bounds.west) * u;
+                let (north, east) = origin.local_position(lat, lon)?;
+                let height = mesh.height(east, north).unwrap_or(0.0) + 0.5;
+                vertices.push(DVec3::new(east, height, north));
+                uvs.push([u as f32, v as f32]);
+            }
+        }
+        let mut indices = Vec::with_capacity(divisions * divisions * 6);
+        for row in 0..divisions {
+            for col in 0..divisions {
+                let a = (row * (divisions + 1) + col) as u32;
+                let b = a + 1;
+                let c = a + divisions as u32 + 1;
+                let d = c + 1;
+                indices.extend([a, c, d, a, d, b]);
+            }
+        }
+        photos.push(esp_render::PhotoTile {
+            vertices,
+            uvs,
+            indices,
+            width: tile.width,
+            height: tile.height,
+            rgba: tile.rgba,
+        });
+    }
+    let buildings = world
+        .buildings
+        .iter()
+        .map(|building| esp_render::AutogenInstance {
+            centre: building.centre,
+            size: building.size,
+            axis: building.axis,
+            colour: building.colour,
+        })
+        .collect();
+    Ok(Some(WorldLoaded {
+        mesh,
+        render,
+        photos,
+        buildings,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

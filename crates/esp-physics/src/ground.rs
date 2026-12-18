@@ -59,6 +59,21 @@ pub struct WheelMotion {
     pub steer_angle: f64,
 }
 
+/// Nosewheel steering authority by ground speed. The tiller
+/// gives full travel at taxi speed; by takeoff speed only
+/// rudder-pedal steering remains, about a fifth of travel, so a
+/// full rudder input on the roll does not slew the nosewheel
+/// to its stop.
+pub fn steering_scale(ground_speed_ms: f64) -> f64 {
+    let speed = ground_speed_ms.abs();
+    if speed <= 8.0 {
+        return 1.0;
+    }
+    let blend = ((speed - 8.0) / 27.0).clamp(0.0, 1.0);
+    let blend = blend * blend * (3.0 - 2.0 * blend);
+    1.0 - 0.8 * blend
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Controls {
     pub steering: f64,
@@ -180,7 +195,9 @@ impl LandingGear {
             } else if caster {
                 wheel.steer_angle
             } else {
-                controls.steering * wheel.steering
+                controls.steering
+                    * steering_scale(state.velocity.truncate().length())
+                    * wheel.steering
             };
             if contact && wheel.radius > 0.0 {
                 let direction = state.orientation
@@ -933,5 +950,182 @@ mod tests {
         )
         .unwrap();
         assert!(gear.wheel_motion().all(|wheel| wheel.rpm == 0.0));
+    }
+
+    /// A320-class tripod: springs sized so static compression
+    /// matches the light tripod at 65 tonnes.
+    fn heavy_tripod() -> (LandingGear, MassProperties) {
+        let mut gear = tripod();
+        let scale = 65_000.0 / 300.0;
+        for wheel in &mut gear.wheels {
+            wheel.spring *= scale;
+            wheel.damper *= scale.sqrt();
+            wheel.steering = if wheel.index == 0 {
+                75.0_f64.to_radians()
+            } else {
+                0.0
+            };
+        }
+        let mass = MassProperties::new(
+            65_000.0,
+            DMat3::from_diagonal(DVec3::new(4.0e6, 6.0e6, 6.0e6)),
+        )
+        .unwrap();
+        (gear, mass)
+    }
+
+    fn taxi_step(
+        gear: &LandingGear,
+        mass: &MassProperties,
+        state: &mut Motion,
+        thrust_n: f64,
+        controls: Controls,
+        dt: f64,
+    ) {
+        state
+            .advance(mass, dt, DVec3::Z * 9.80665, |s| {
+                let mut loads = gear.forces(s, DVec3::ZERO, SURFACE, controls)?.wrench;
+                // Thrust along the body x axis, through the CG.
+                loads.force += DVec3::X * thrust_n;
+                Ok(loads)
+            })
+            .unwrap();
+        gear.solve_friction(state, mass, DVec3::ZERO, SURFACE, controls, dt)
+            .unwrap();
+    }
+
+    #[test]
+    fn taxi_idle_breakaway_rolling_and_steering_proof() {
+        // Printed with --nocapture as the scripted taxi log.
+        let (gear, mass) = heavy_tripod();
+        let weight = 65_000.0 * 9.80665;
+        let idle = 0.015 * weight;
+        let parked = Motion {
+            position: -DVec3::Z * 0.9,
+            ..Motion::default()
+        };
+        for (label, controls, thrust, seconds) in [
+            (
+                "parked, parking brake, idle thrust",
+                Controls {
+                    parking_brake: true,
+                    ..Controls::default()
+                },
+                idle,
+                10.0,
+            ),
+            (
+                "parked, brakes off, idle thrust",
+                Controls::default(),
+                idle,
+                10.0,
+            ),
+            (
+                "parked, brakes off, 5 percent weight thrust",
+                Controls::default(),
+                0.05 * weight,
+                10.0,
+            ),
+        ] {
+            let mut state = parked;
+            for _ in 0..(seconds * 240.0) as usize {
+                taxi_step(&gear, &mass, &mut state, thrust, controls, 1.0 / 240.0);
+            }
+            println!(
+                "taxi {label}: moved {:.3} m, speed {:.3} m/s",
+                state.position.truncate().length(),
+                state.velocity.truncate().length()
+            );
+            if thrust == idle {
+                assert!(
+                    state.position.truncate().length() < 0.01,
+                    "{label} crept: {state:?}"
+                );
+            } else {
+                assert!(state.velocity.x > 2.0, "{label} did not break away");
+            }
+        }
+        // Rolling resistance alone from taxi speed.
+        let mut state = Motion {
+            velocity: DVec3::X * 5.0,
+            ..parked
+        };
+        for _ in 0..1200 {
+            taxi_step(
+                &gear,
+                &mass,
+                &mut state,
+                0.0,
+                Controls::default(),
+                1.0 / 240.0,
+            );
+        }
+        println!(
+            "taxi coast from 5 m/s for 5 s: speed {:.2} m/s (rolling decel {:.3} m/s2)",
+            state.velocity.x,
+            (5.0 - state.velocity.x) / 5.0
+        );
+        assert!((3.8..4.2).contains(&state.velocity.x), "{state:?}");
+        // Brake hold against well above idle thrust.
+        let mut state = parked;
+        for _ in 0..2400 {
+            taxi_step(
+                &gear,
+                &mass,
+                &mut state,
+                0.10 * weight,
+                Controls {
+                    brakes: [1.0, 1.0],
+                    ..Controls::default()
+                },
+                1.0 / 240.0,
+            );
+        }
+        println!(
+            "taxi full brakes vs 10 percent weight thrust: moved {:.3} m",
+            state.position.truncate().length()
+        );
+        assert!(state.position.truncate().length() < 0.01);
+        // Nosewheel steering turns the aircraft at taxi speed
+        // and mostly stops mattering at takeoff speed.
+        let yaw_rate = |speed: f64| {
+            let mut state = Motion {
+                velocity: DVec3::X * speed,
+                ..parked
+            };
+            let controls = Controls {
+                steering: 0.5,
+                ..Controls::default()
+            };
+            for _ in 0..720 {
+                taxi_step(
+                    &gear,
+                    &mass,
+                    &mut state,
+                    0.02 * weight,
+                    controls,
+                    1.0 / 240.0,
+                );
+            }
+            state.angular_velocity.z
+        };
+        let taxi_yaw = yaw_rate(5.0);
+        let fast_yaw = yaw_rate(35.0);
+        println!(
+            "taxi steering 0.5: yaw rate {taxi_yaw:.3} rad/s at 5 m/s, {fast_yaw:.3} rad/s at 35 m/s, scale {:.2}/{:.2}",
+            steering_scale(5.0),
+            steering_scale(35.0)
+        );
+        assert!(taxi_yaw.abs() > 0.02, "no taxi turn: {taxi_yaw}");
+        // Yaw rate alone does not fade with speed (it grows
+        // with speed for a given angle); the turn radius does.
+        // Faded steering at takeoff speed turns far wider.
+        let taxi_radius = 5.0 / taxi_yaw.abs();
+        let fast_radius = 35.0 / fast_yaw.abs();
+        println!("taxi turn radius {taxi_radius:.0} m at 5 m/s, {fast_radius:.0} m at 35 m/s");
+        assert!(
+            fast_radius > taxi_radius * 3.0,
+            "steering did not fade: radius {taxi_radius} vs {fast_radius}"
+        );
     }
 }

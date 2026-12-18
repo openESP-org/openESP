@@ -14,6 +14,7 @@ pub struct Variables {
     collective: bool,
     aileron_step: f64,
     air_data_pressures: Option<[f64; 2]>,
+    gps: esp_nav::gps::Gps,
 }
 
 impl Default for Variables {
@@ -29,6 +30,7 @@ impl Default for Variables {
             collective: false,
             aileron_step: 0.0,
             air_data_pressures: None,
+            gps: esp_nav::gps::Gps::new(),
         };
         for name in [
             "ADF",
@@ -299,6 +301,7 @@ impl Default for Variables {
         for index in 1..=4 {
             variables.set_number(&format!("KOHLSMAN SETTING MB:{index}"), "pascals", 101325.0);
         }
+        variables.publish_gps();
         variables
     }
 }
@@ -534,9 +537,164 @@ impl Variables {
         Ok(())
     }
 
+    pub fn gps(&self) -> &esp_nav::gps::Gps {
+        &self.gps
+    }
+
+    pub fn gps_mut(&mut self) -> &mut esp_nav::gps::Gps {
+        &mut self.gps
+    }
+
+    /// Merge BGL facilities into the GPS database and republish.
+    pub fn merge_gps_database(
+        &mut self,
+        facilities: impl IntoIterator<Item = esp_nav::gps::Facility>,
+    ) {
+        self.gps.merge_database(facilities);
+        self.publish_gps();
+    }
+
+    /// Enter a route by ident, as the flight planner would.
+    pub fn set_route(&mut self, idents: &[&str]) -> Result<(), Vec<String>> {
+        self.gps.set_route(idents)?;
+        self.publish_gps();
+        Ok(())
+    }
+
+    pub fn direct_to(&mut self, ident: &str) -> Result<(), String> {
+        self.gps.direct_to(ident)?;
+        self.publish_gps();
+        Ok(())
+    }
+
+    fn read_number(&mut self, name: &str, unit: &str) -> Option<f64> {
+        self.read(&Reference::new('A', name, Some(unit)))
+            .ok()
+            .and_then(|value| value.number().ok())
+            .filter(|value| value.is_finite())
+    }
+
+    /// Sequence the GPS from the published position and refresh
+    /// the A:GPS variables ND and PFD gauges read.
+    pub fn update_gps(&mut self) {
+        let latitude = self.read_number("GPS POSITION LAT", "degrees");
+        let longitude = self.read_number("GPS POSITION LON", "degrees");
+        let ground_speed = self
+            .read_number("GPS GROUND SPEED", "meters per second")
+            .unwrap_or(0.0);
+        let seconds = self
+            .read(&Reference::new('E', "SIMULATION TIME", Some("seconds")))
+            .ok()
+            .and_then(|value| value.number().ok())
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0);
+        if let (Some(latitude), Some(longitude)) = (latitude, longitude) {
+            self.gps.update(latitude, longitude, ground_speed, seconds);
+        }
+        self.publish_gps();
+    }
+
+    pub fn publish_gps(&mut self) {
+        let plan_len = self.gps.plan().len();
+        let active = self.gps.active_index();
+        let guidance = self.gps.active_guidance();
+        let previous = if active > 0 {
+            self.gps.plan()[active - 1].ident.clone()
+        } else {
+            String::new()
+        };
+        self.set_number("GPS IS ACTIVE FLIGHT PLAN", "bool", f64::from(plan_len > 0));
+        self.set_number(
+            "GPS IS ACTIVE WAY POINT",
+            "bool",
+            f64::from(guidance.is_some()),
+        );
+        self.set_number("GPS FLIGHT PLAN WP COUNT", "number", plan_len as f64);
+        self.set_number(
+            "GPS FLIGHT PLAN WP INDEX",
+            "number",
+            if plan_len > 0 { active as f64 } else { 0.0 },
+        );
+        self.set_number(
+            "GPS IS DIRECTTO FLIGHTPLAN",
+            "bool",
+            f64::from(self.gps.is_direct_to()),
+        );
+        self.set_number(
+            "GPS DIRECT LEG VALID",
+            "bool",
+            f64::from(guidance.is_some()),
+        );
+        self.set('A', "GPS WP PREV ID", Some("string"), Value::Text(previous));
+        let (ident, latitude, longitude, altitude, bearing, distance, track, cross, ete) =
+            match &guidance {
+                Some(guidance) => (
+                    guidance.ident.clone(),
+                    guidance.latitude,
+                    guidance.longitude,
+                    guidance.altitude_m,
+                    guidance.bearing_deg,
+                    guidance.distance_m,
+                    guidance.desired_track_deg,
+                    guidance.cross_track_m,
+                    guidance.ete_seconds,
+                ),
+                None => (String::new(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            };
+        self.set('A', "GPS WP NEXT ID", Some("string"), Value::Text(ident));
+        self.set_number("GPS WP NEXT LAT", "degrees", latitude);
+        self.set_number("GPS WP NEXT LON", "degrees", longitude);
+        self.set_number("GPS WP NEXT ALT", "meters", altitude);
+        self.set_number("GPS WP DISTANCE", "meters", distance);
+        self.set_number("GPS WP BEARING", "radians", bearing.to_radians());
+        self.set_number("GPS WP DESIRED TRACK", "radians", track.to_radians());
+        self.set_number("GPS WP CROSS TRK", "meters", cross);
+        self.set_number("GPS WP ETE", "seconds", ete);
+        // Route legs for ND drawing: fs9gps CustomDraw maps are
+        // not rendered yet, so legs are exposed as variables a
+        // map element or add-on can draw from.
+        let legs = self.gps.route_legs();
+        self.set_number("OPENESP ROUTE LEG COUNT", "number", legs.len() as f64);
+        for index in 1..=16 {
+            let leg = legs.get(index - 1);
+            self.set(
+                'A',
+                &format!("OPENESP ROUTE LEG IDENT:{index}"),
+                Some("string"),
+                Value::Text(leg.map_or(String::new(), |leg| leg.to_ident.clone())),
+            );
+            self.set_number(
+                &format!("OPENESP ROUTE LEG LAT:{index}"),
+                "degrees",
+                leg.map_or(0.0, |leg| leg.latitude),
+            );
+            self.set_number(
+                &format!("OPENESP ROUTE LEG LON:{index}"),
+                "degrees",
+                leg.map_or(0.0, |leg| leg.longitude),
+            );
+            self.set_number(
+                &format!("OPENESP ROUTE LEG BEARING:{index}"),
+                "degrees",
+                leg.map_or(0.0, |leg| leg.bearing_deg),
+            );
+            self.set_number(
+                &format!("OPENESP ROUTE LEG DISTANCE:{index}"),
+                "meters",
+                leg.map_or(0.0, |leg| leg.distance_m),
+            );
+            self.set_number(
+                &format!("OPENESP ROUTE LEG ACTIVE:{index}"),
+                "bool",
+                f64::from(leg.is_some_and(|leg| leg.active)),
+            );
+        }
+    }
+
     pub fn advance(&mut self, dt: f64) -> anyhow::Result<()> {
         anyhow::ensure!(dt.is_finite() && dt >= 0.0, "invalid simulation timestep");
         self.update_electrical()?;
+        self.update_gps();
         self.advance_flaps(dt, None)
     }
 
@@ -1035,10 +1193,34 @@ impl Host for Variables {
                 });
             }
         }
-        // C: variables belong to gauge modules such as the stock GPS
-        // (C:fs9gps:...). No module runs here, so they behave like local
-        // variables: writes are stored, unwritten reads default to
-        // 0 or empty text depending on the requested unit.
+        // C:fs9gps variables are served by the GPS host: flight
+        // plan, search and nearest state behind the calculator
+        // names FMC and ND gauges use. Other C: modules and
+        // gauge-parked fs9gps state behave like local variables.
+        if reference.category == 'C'
+            && let Some(name) = reference.name.strip_prefix("FS9GPS:")
+        {
+            if let Some((value, unit)) = self.gps.read(name) {
+                return Ok(match (&value, reference.unit.as_deref()) {
+                    (Value::Number(number), Some("string")) => Value::Text(if *number == 0.0 {
+                        String::new()
+                    } else {
+                        number.to_string()
+                    }),
+                    (Value::Text(_), _) => value,
+                    _ => super::units::convert(&value, unit, reference.unit.as_deref())
+                        .unwrap_or(value),
+                });
+            }
+            if let Some(value) = self.gps.stored(name) {
+                return Ok(value.clone());
+            }
+            return Ok(if reference.unit.as_deref() == Some("string") {
+                Value::Text(String::new())
+            } else {
+                Value::Number(0.0)
+            });
+        }
         let local = matches!(reference.category, 'L' | 'G' | 'C');
         let Some(variable) = self.values.get(&(
             reference.category,
@@ -1105,6 +1287,17 @@ impl Host for Variables {
         })
     }
     fn write(&mut self, reference: &Reference, value: Value) -> Result<(), Error> {
+        if reference.category == 'C'
+            && let Some(name) = reference.name.strip_prefix("FS9GPS:")
+        {
+            let name = name.to_owned();
+            if self.gps.write(&name, &value, reference.unit.as_deref()) {
+                self.publish_gps();
+            } else {
+                self.gps.store(&name, value);
+            }
+            return Ok(());
+        }
         if matches!(reference.category, 'L' | 'G' | 'C') {
             self.set(
                 reference.category,

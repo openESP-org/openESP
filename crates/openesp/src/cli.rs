@@ -28,16 +28,22 @@ pub(crate) struct Arguments {
     pub(crate) airport: Option<String>,
     #[arg(
         long,
+        conflicts_with = "weather_preset",
         help = "Use live real weather: METAR area, Open-Meteo model and TAF"
     )]
     pub(crate) live_weather: bool,
     #[arg(
         long = "weather-preset",
-        value_parser = ["clear", "overcast", "rain", "cb", "fog"],
-        conflicts_with = "live_weather",
-        help = "Deterministic weather preset for testing: clear, overcast, rain, cb or fog"
+        value_parser = parse_weather_preset,
+        conflicts_with_all = ["location", "weather_report"],
+        help = "Deterministic weather preset: clear, overcast, rain, storm, fog or snow; same layers, visibility, precipitation and wind every run"
     )]
-    pub(crate) weather_preset: Option<String>,
+    pub(crate) weather_preset: Option<esp_weather::preset::Preset>,
+    #[arg(
+        long = "flight-plan",
+        help = "Flight plan route by ident, for example 'LOWK KFT GRZ LOWW'; idents resolve against the GPS nav database"
+    )]
+    pub(crate) flight_plan: Option<String>,
     #[arg(
         long,
         allow_hyphen_values = true,
@@ -154,7 +160,7 @@ pub(crate) struct Arguments {
     pub(crate) leave_external_running: bool,
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true, value_parser = parse_exposure, help = "Exposure compensation in stops, on top of eye adaptation")]
     pub(crate) exposure: f64,
-    #[arg(long, default_value_t = 1.08, value_parser = parse_saturation, help = "Colour saturation trim, 1 is calibrated")]
+    #[arg(long, default_value_t = 1.0, value_parser = parse_saturation, help = "Colour saturation trim, 1 is calibrated")]
     pub(crate) saturation: f64,
     #[arg(long, default_value_t = 1.0, value_parser = parse_contrast, help = "Contrast trim, 1 is calibrated")]
     pub(crate) contrast: f64,
@@ -351,12 +357,36 @@ pub(crate) struct Arguments {
         help = "Joystick, yoke, pedal and throttle profile file; defaults to controls.cfg in the per-user config folder, see CONTROLS.md"
     )]
     pub(crate) controls: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Stream open world data (DEM terrain, Sentinel-2 imagery, rolling cache) around the airport; fills terrain where no simulator elevation exists"
+    )]
+    pub(crate) world: bool,
+    #[arg(
+        long = "world-cache",
+        help = "Rolling cache directory for --world tiles"
+    )]
+    pub(crate) world_cache: Option<PathBuf>,
+    #[arg(
+        long = "world-offline",
+        help = "World data from rolling cache only; missing tiles use labelled synthetic relief"
+    )]
+    pub(crate) world_offline: bool,
+    #[arg(
+        long = "world-buildings",
+        help = "Building footprints GeoJSON (Overture/OSM export) extruded as autogen with --world"
+    )]
+    pub(crate) world_buildings: Option<PathBuf>,
 }
 
 #[derive(Clone)]
 pub(crate) struct StartupEvent {
     pub(crate) name: String,
     pub(crate) value: f64,
+}
+
+fn parse_weather_preset(text: &str) -> Result<esp_weather::preset::Preset, String> {
+    text.parse()
 }
 
 fn parse_range(text: &str, min: f64, max: f64) -> Result<f64, String> {
