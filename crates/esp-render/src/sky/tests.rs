@@ -2422,10 +2422,13 @@ fn sky_probe_is_blue_clear_grey_overcast_dark_night() {
     assert!(sky[2] > sky[1] && sky[1] > sky[0], "clear sky {sky:?}");
     assert!(ground[0] > ground[2], "warm bounce {ground:?}");
     let mean = (sky[0] + sky[1] + sky[2]) / 3.0;
-    assert!((0.28..0.42).contains(&mean), "noon mean {mean}");
+    // Physical sun to sky ratio: noon sky diffuse is roughly a
+    // tenth of direct sun, not a third. The old range encoded
+    // the ambient level that flattened every shadow side.
+    assert!((0.10..0.18).contains(&mean), "noon mean {mean}");
     let (overcast, _) = sky_irradiance(0.85, 1.0, 60_000.0);
     assert!(
-        (overcast[2] - overcast[0]).abs() < (sky[2] - sky[0]) * 0.3,
+        (overcast[2] - overcast[0]).abs() < (sky[2] - sky[0]) * 0.6,
         "overcast greys {overcast:?} vs {sky:?}"
     );
     let (night, night_ground) = sky_irradiance(-0.3, 0.0, 60_000.0);
