@@ -23,6 +23,10 @@ struct Camera {
     shadow_view_projection: mat4x4<f32>,
     shadow: vec4<f32>,
     effects: vec4<f32>,
+    shadow_cascades: array<mat4x4<f32>, 2>,
+    shadow_params: array<vec4<f32>, 2>,
+    atmosphere: vec4<f32>,
+    lights: vec4<f32>,
 }
 struct Draw {
     model: mat4x4<f32>,
@@ -39,8 +43,8 @@ struct Draw {
 // Sun shadow map and dynamic environment cubemap, bound with
 // the camera. shadow.wgsl declares the shadow pair; the cube
 // is declared here where env_colour samples it.
-@group(0) @binding(3) var env_cube: texture_cube<f32>;
-@group(0) @binding(4) var env_sampler: sampler;
+@group(0) @binding(10) var env_cube: texture_cube<f32>;
+@group(0) @binding(11) var env_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: Draw;
 @group(1) @binding(1) var diffuse_texture: texture_2d<f32>;
 @group(1) @binding(2) var texture_sampler: sampler;
@@ -72,8 +76,8 @@ fn night_ambient(n: vec3<f32>, daylight: f32) -> vec3<f32> {
         * (1.0 - daylight);
 }
 
-fn weather_fog(lit: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
-    return height_fog(lit, position);
+fn weather_fog(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec3<f32> {
+    return froxel_fog(lit, position, screen);
 }
 fn weather_volume(lit: vec3<f32>, position: vec3<f32>, screen: vec2<f32>) -> vec3<f32> {
     let distance = length(position);
@@ -209,7 +213,7 @@ fn env_analytic(reflected: vec3<f32>, roughness: f32) -> vec3<f32> {
     let daylight = daylight_factor(camera.sun.y);
     let up = clamp(reflected.y * 0.5 + 0.5, 0.0, 1.0);
     var colour = mix(camera.gi_ground.rgb, camera.gi_sky.rgb, pow(up, 1.6));
-    colour = mix(colour, haze_colour(reflected),
+    colour = mix(colour, sky_lut_colour(reflected),
         exp(-abs(reflected.y) * 5.0) * 0.65);
     let sun = normalize(camera.sun.xyz);
     let mu = max(dot(reflected, sun), 0.0);
@@ -428,7 +432,7 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         // Unlit vertex colour for lamps and effect proxies; alpha is
         // the per-frame intensity the renderer writes into diffuse.
         let lamp = vec4(input.tangent.xyz, colour.a);
-        let fogged = weather_fog(weather_volume(lamp.rgb, input.camera_relative_position, input.position.xy), input.camera_relative_position);
+        let fogged = weather_fog(weather_volume(lamp.rgb, input.camera_relative_position, input.position.xy), input.camera_relative_position, input.position.xy);
         return vec4(photo_grade(precipitation(fogged, input.position.xy)), lamp.a);
     }
     if draw.settings.y > 2.5 && draw.settings.y < 3.5 {
@@ -469,8 +473,7 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         let emissive_uv = vec2(input.uv.x, select(input.uv.y, 1.0 - input.uv.y, encoded % 2u == 1u));
         emission = textureSample(emissive_texture, texture_sampler, emissive_uv).rgb;
     }
-    let air_mass = 1.0 / max(camera.sun.y + 0.08, 0.08);
-    let sun_transmittance = exp(-vec3(0.0512, 0.1128, 0.2696) * air_mass);
+    let sun_transmittance = sun_transmittance_lut();
     let cloud_light = cloud_sunlight(input.camera_relative_position, normalize(camera.sun.xyz));
     var lit = vec3(0.0);
     var n = normalize(input.normal);
@@ -724,8 +727,10 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         // half-vector stretched along the view azimuth gives the
         // long vertical streak in every night apron photo,
         // without a planar reflection pass.
-        for (var i = 0; i < 8; i += 1) {
-            let light = camera.spotlights[i];
+        let streak_cluster = light_clusters[cluster_index(
+            input.position.xy, length(input.camera_relative_position))];
+        for (var i = 0u; i < streak_cluster.y; i += 1u) {
+            let light = clustered_lights[light_indices[streak_cluster.x + i]];
             if light[2].w <= 0.0 { continue; }
             let offset = light[0].xyz - input.camera_relative_position;
             let distance = length(offset);
@@ -790,10 +795,10 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         let reflected = reflect(-view, n);
         if camera.world.w > 0.5 {
             let top = smoothstep(0.35, 0.85, n.y);
-            lit += haze_colour(reflected) * fresnel * top * 0.35 * daylight;
+            lit += sky_lut_colour(reflected) * fresnel * top * 0.35 * daylight;
         } else {
             lit *= 1.0 - 0.10 * body_wet;
-            lit += haze_colour(reflected) * fresnel * body_wet * 0.45;
+            lit += sky_lut_colour(reflected) * fresnel * body_wet * 0.45;
             let flow = clamp(length(camera.rain.xz) / 45.0, 0.0, 1.0);
             // Rivulet columns: hashed lanes, each with a head
             // drop travelling along v. Parked they creep down;
@@ -812,7 +817,7 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
             let rivulet = lane_on * column * trail;
             let side = 1.0 - abs(n.y);
             lit *= 1.0 - rivulet * body_wet * (0.10 + 0.16 * side);
-            lit += haze_colour(reflected) * rivulet * body_wet
+            lit += sky_lut_colour(reflected) * rivulet * body_wet
                 * fresnel * 0.9;
             // Beads that have not run yet catch the sun.
             let bead = precipitation_hash(floor(input.uv * vec2(420.0, 260.0)));
@@ -824,7 +829,7 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
             // where the surface turns away.
             let spray = flow * flow * camera.lighting.z
                 * pow(1.0 - max(dot(n, view), 0.0), 2.0);
-            lit = mix(lit, haze_colour(reflected) * 1.4,
+            lit = mix(lit, sky_lut_colour(reflected) * 1.4,
                 clamp(spray * 0.35, 0.0, 0.4));
         }
     }
@@ -874,7 +879,7 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
                 let d = length(fract(world_xz / cell_size) - centre) * cell_size;
                 let ring = (1.0 - smoothstep(0.0, 0.035, abs(d - radius))) * (1.0 - phase);
                 let fade = 1.0 - smoothstep(25.0, 80.0, distance);
-                lit += haze_colour(vec3(0.0, 1.0, 0.0)) * ring
+                lit += sky_lut_colour(vec3(0.0, 1.0, 0.0)) * ring
                     * camera.lighting.z * fade * mix(0.03, 0.11, daylight);
             }
         }
@@ -904,8 +909,10 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
             }
         }
     }
-    for (var i = 0; i < 8; i += 1) {
-        let light = camera.spotlights[i];
+    let cluster = light_clusters[cluster_index(
+        input.position.xy, length(input.camera_relative_position))];
+    for (var i = 0u; i < cluster.y; i += 1u) {
+        let light = clustered_lights[light_indices[cluster.x + i]];
         if light[2].w <= 0.0 { continue; }
         let offset = light[0].xyz - input.camera_relative_position;
         let distance = length(offset);
@@ -935,7 +942,7 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         }
         lit += response * light[2].rgb * light[2].w * diffuse / 12.56637;
     }
-    let fogged = weather_fog(weather_volume(lit, input.camera_relative_position, input.position.xy), input.camera_relative_position);
+    let fogged = weather_fog(weather_volume(lit, input.camera_relative_position, input.position.xy), input.camera_relative_position, input.position.xy);
     let in_cockpit = camera.world.w > 0.5 && draw.settings.y < 0.5;
     var result = fogged;
     if !in_cockpit { result = precipitation(result, input.position.xy); }

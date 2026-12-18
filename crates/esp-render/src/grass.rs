@@ -41,6 +41,8 @@ impl Grass {
                     "\n",
                     include_str!("vegetation.wgsl"),
                     "\n",
+                    include_str!("atmosphere.wgsl"),
+                    "\n",
                     include_str!("grade.wgsl"),
                     "\n",
                     include_str!("precipitation.wgsl")
@@ -180,6 +182,8 @@ mod tests {
             include_str!("grass.wgsl"),
             "\n",
             include_str!("vegetation.wgsl"),
+            "\n",
+            include_str!("atmosphere.wgsl"),
             "\n",
             include_str!("grade.wgsl"),
             "\n",

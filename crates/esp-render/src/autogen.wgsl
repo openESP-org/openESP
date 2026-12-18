@@ -23,6 +23,10 @@ struct Camera {
     shadow_view_projection: mat4x4<f32>,
     shadow: vec4<f32>,
     effects: vec4<f32>,
+    shadow_cascades: array<mat4x4<f32>, 2>,
+    shadow_params: array<vec4<f32>, 2>,
+    atmosphere: vec4<f32>,
+    lights: vec4<f32>,
 }
 struct AutogenUniform {
     // Camera position in the local frame, unused w.
@@ -44,27 +48,55 @@ fn rotate(axis: vec2<f32>, local: vec2<f32>) -> vec2<f32> {
     return axis * local.x + across * local.y;
 }
 
-fn shade(colour: vec3<f32>, normal: vec3<f32>, distance: f32, ray: vec3<f32>) -> vec3<f32> {
+fn shade(colour: vec3<f32>, normal: vec3<f32>, distance: f32, ray: vec3<f32>,
+    screen: vec2<f32>) -> vec3<f32> {
     let daylight = daylight_factor(camera.sun.y);
     let diffuse = max(dot(normal, normalize(camera.sun.xyz)), 0.0);
+    // Autogen receives the cascades like scenery does; without
+    // it buildings past the stand floated shadowless and flat.
+    let sun_shadow = shadow_factor(ray * distance, normal);
     var lit = colour * (hemisphere_ambient(normal)
-        + vec3(0.85 * diffuse * daylight) + vec3(0.006 * (1.0 - daylight)));
+        + vec3(0.85 * diffuse * daylight * sun_shadow)
+        + vec3(0.006 * (1.0 - daylight)));
     // View-dependent response like every other surface: fresnel
     // sky reflection at grazing angles and a broad sun specular,
     // so walls and roofs stop reading as flat cardboard.
     let view = -ray;
     let nv = max(dot(normal, view), 0.0);
     let fresnel = 0.03 + 0.97 * pow(1.0 - nv, 5.0);
-    lit += haze_colour(reflect(-view, normal)) * fresnel * 0.30;
+        lit += sky_lut_colour(reflect(-view, normal)) * fresnel * 0.30;
     let half_vector = normalize(normalize(camera.sun.xyz) + view);
     lit += vec3(1.0, 0.96, 0.9)
         * pow(max(dot(normal, half_vector), 0.0), 36.0)
-        * 0.16 * daylight;
+        * 0.16 * daylight * sun_shadow;
+    // Clustered local lights with specular, so streets and
+    // aprons light the buildings at night instead of only
+    // glowing as sprites.
+    let position = ray * distance;
+    let cluster = light_clusters[cluster_index(screen, distance)];
+    for (var i = 0u; i < cluster.y; i += 1u) {
+        let light = clustered_lights[light_indices[cluster.x + i]];
+        if light[2].w <= 0.0 { continue; }
+        let offset = light[0].xyz - position;
+        let light_distance = length(offset);
+        if light_distance < 0.001 || light_distance >= light[0].w { continue; }
+        let direction = offset / light_distance;
+        let cone = select(
+            smoothstep(light[1].w, light[3].x, dot(-direction, light[1].xyz)),
+            1.0, light[3].z > 0.5);
+        let edge = pow(max(1.0 - light_distance / light[0].w, 0.0), 2.0);
+        let falloff = edge / pow(max(light_distance, 1.0), light[3].y);
+        let wrap = clamp((dot(normal, direction) + 0.4) / 1.4, 0.0, 1.0);
+        let lamp_half = normalize(direction + view);
+        let specular = pow(max(dot(normal, lamp_half), 0.0), 42.0) * 0.35;
+        lit += (colour * wrap + vec3(specular)) * light[2].rgb
+            * light[2].w * cone * falloff / 12.56637;
+    }
     if camera.moon.w > 0.01 {
         let night = night_factor(camera.sun.y);
         lit += colour * vec3(0.55, 0.65, 0.85) * camera.moon.w * night * 0.06;
     }
-    lit = height_fog(lit, ray * distance);
+    lit = froxel_fog(lit, ray * distance, screen);
     return lit;
 }
 
@@ -129,7 +161,7 @@ struct BuildingOutput {
             }
         }
     }
-    var lit = shade(colour, normal, input.distance, input.ray);
+    var lit = shade(colour, normal, input.distance, input.ray, input.position.xy);
     // Contact darkening at the building base.
     let base = smoothstep(0.0, 0.18, input.local.y + 0.5);
     lit *= mix(0.55, 1.0, base);
@@ -180,6 +212,7 @@ struct TreeOutput {
         if length(p) + (noise - 0.5) * 0.30 > 1.0 { discard; }
         colour = input.colour * (0.7 + 0.6 * input.uv.y) * (0.75 + 0.5 * noise) * 1.6;
     }
-    let lit = shade(colour, vec3(0.0, 1.0, 0.0), input.distance, input.ray);
+    let lit = shade(colour, vec3(0.0, 1.0, 0.0), input.distance, input.ray, input.position.xy);
     return vec4(photo_grade(precipitation(lit, input.position.xy)), fade);
 }
+

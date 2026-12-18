@@ -47,6 +47,16 @@ pub(super) struct CameraUniform {
     /// strength, airframe icing, all 0..1. Filled by the renderer
     /// from weather and sun; see optics.wgsl and EFFECTS.md.
     pub effects: [f32; 4],
+    /// Far shadow cascades (about 650 m and 2 km radii); the
+    /// near cascade keeps shadow_view_projection above.
+    pub shadow_cascades: [[[f32; 4]; 4]; 2],
+    /// Per far cascade: texel metres, depth range, radius, strength.
+    pub shadow_params: [[f32; 4]; 2],
+    /// Atmosphere LUT valid flag, cloud coverage, turbidity,
+    /// froxel fog strength.
+    pub atmosphere: [f32; 4],
+    /// Clustered light count, unused, unused, unused.
+    pub lights: [f32; 4],
 }
 
 /// Hemispheric sky and ground irradiance for the ambient probe,
@@ -357,6 +367,10 @@ pub(super) fn uniform(
         shadow_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
         shadow: [0.0; 4],
         effects: [0.0, 0.0, 0.0, weather.icing.clamp(0.0, 1.0) as f32],
+        shadow_cascades: [glam::Mat4::IDENTITY.to_cols_array_2d(); 2],
+        shadow_params: [[0.0; 4]; 2],
+        atmosphere: [0.0, coverage, 1.0, 1.0],
+        lights: [0.0; 4],
     }
 }
 

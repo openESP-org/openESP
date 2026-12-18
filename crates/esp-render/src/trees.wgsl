@@ -23,6 +23,10 @@ struct Camera {
     shadow_view_projection: mat4x4<f32>,
     shadow: vec4<f32>,
     effects: vec4<f32>,
+    shadow_cascades: array<mat4x4<f32>, 2>,
+    shadow_params: array<vec4<f32>, 2>,
+    atmosphere: vec4<f32>,
+    lights: vec4<f32>,
 }
 struct Trees {
     // Snapped centre (x, z), radius in metres, fade 0..1.
@@ -223,6 +227,6 @@ fn tree_hash(p: vec2<f32>) -> f32 {
         let night = night_factor(camera.sun.y);
         colour += colour * vec3(0.55, 0.65, 0.85) * camera.moon.w * night * 0.2;
     }
-    colour = height_fog(colour, input.ray * input.distance);
+    colour = froxel_fog(colour, input.ray * input.distance, input.position.xy);
     return vec4(photo_grade(precipitation(colour, input.position.xy)), fade);
 }

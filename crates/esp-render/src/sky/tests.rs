@@ -293,6 +293,10 @@ fn sky_uniform(
         shadow_view_projection: glam::Mat4::IDENTITY.to_cols_array_2d(),
         shadow: [0.0; 4],
         effects: [0.0; 4],
+        shadow_cascades: [glam::Mat4::IDENTITY.to_cols_array_2d(); 2],
+        shadow_params: [[0.0; 4]; 2],
+        atmosphere: [0.0; 4],
+        lights: [0.0; 4],
     }
 }
 
@@ -1242,12 +1246,15 @@ fn geometry_samples_cloud_target_offscreen() {
     });
     let (shadow_view, shadow_sampler) = crate::shadow::dummy_shadow(device);
     let (env_view, env_sampler) = crate::env::dummy_cube(device);
+    let environment =
+        crate::environment::Environment::new(device, &offscreen.buffer, &shadow_view);
     let plane_camera_bind = crate::shadow::camera_bind(
         device,
         &camera_layout,
         &offscreen.buffer,
         &shadow_view,
         &shadow_sampler,
+        &environment,
         &env_view,
         &env_sampler,
     );

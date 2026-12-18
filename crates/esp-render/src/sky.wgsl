@@ -23,6 +23,10 @@ struct Camera {
     shadow_view_projection: mat4x4<f32>,
     shadow: vec4<f32>,
     effects: vec4<f32>,
+    shadow_cascades: array<mat4x4<f32>, 2>,
+    shadow_params: array<vec4<f32>, 2>,
+    atmosphere: vec4<f32>,
+    lights: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 // Reduced-resolution cloud colour (premultiplied) and mean cloud
@@ -236,6 +240,16 @@ fn atmosphere(ray: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
 
 fn finish(color_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>, screen: vec2<f32>) -> vec4<f32> {
     var color = color_in;
+    // The sky-view LUT is the same scattering integral with
+    // multiple scattering and overcast dome; blend the analytic
+    // march toward it away from the sun disc and ground limb,
+    // which the LUT does not carry.
+    if camera.atmosphere.x > 0.5 {
+        let mu = dot(ray, sun);
+        let blend = 0.72 * smoothstep(0.9995, 0.995, mu)
+            * smoothstep(-0.08, 0.02, ray.y);
+        color = mix(color, sky_lut_colour(ray), blend);
+    }
     // Veiling glare: looking near the sun lifts the whole frame
     // toward warm white and eats contrast, the squint a captain
     // makes on a westbound evening arrival. Restrained, and only
@@ -245,7 +259,7 @@ fn finish(color_in: vec3<f32>, ray: vec3<f32>, sun: vec3<f32>, screen: vec2<f32>
     color += sun_light_colour(sun.y) * pow(mu, 10.0) * daylight * 0.08;
     if camera.lighting.y > 0.0 {
         let haze = (1.0 - exp(-5000.0 / max(camera.lighting.y, 1.0))) * exp(-max(ray.y, 0.0) * 6.0) * 0.55;
-        color = mix(color, haze_colour(ray), haze);
+        color = mix(color, sky_lut_colour(ray), haze);
     }
     color = optics(color, ray, sun);
     return vec4(photo_grade(precipitation(color, screen)), 1.0);

@@ -23,6 +23,10 @@ struct Camera {
     shadow_view_projection: mat4x4<f32>,
     shadow: vec4<f32>,
     effects: vec4<f32>,
+    shadow_cascades: array<mat4x4<f32>, 2>,
+    shadow_params: array<vec4<f32>, 2>,
+    atmosphere: vec4<f32>,
+    lights: vec4<f32>,
 }
 struct Draw {
     model: mat4x4<f32>,
@@ -36,6 +40,8 @@ struct Draw {
     surface2: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
+struct Cascade { matrix: mat4x4<f32> }
+@group(0) @binding(1) var<uniform> cascade: Cascade;
 @group(1) @binding(0) var<uniform> draw: Draw;
 @group(1) @binding(1) var diffuse_texture: texture_2d<f32>;
 @group(1) @binding(2) var texture_sampler: sampler;
@@ -50,7 +56,7 @@ struct Output {
     @location(2) uv: vec2<f32>,
 ) -> Output {
     var out: Output;
-    out.position = camera.shadow_view_projection * draw.model * vec4(position, 1.0);
+    out.position = cascade.matrix * draw.model * vec4(position, 1.0);
     out.uv = vec2(uv.x, select(uv.y, 1.0 - uv.y, draw.settings.x > 0.0));
     return out;
 }

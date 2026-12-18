@@ -453,6 +453,10 @@ mod tests {
                 shadow_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
                 shadow: [0.0; 4],
                 effects: [0.0; 4],
+                shadow_cascades: [Mat4::IDENTITY.to_cols_array_2d(); 2],
+                shadow_params: [[0.0; 4]; 2],
+                atmosphere: [0.0; 4],
+                lights: [0.0; 4],
             };
             if let Some(mode) = &cloud_test {
                 camera.sun[3] = 50.0;
@@ -575,6 +579,7 @@ mod tests {
                     );
                 }
             }
+            camera.lights[0] = camera.spotlights.iter().filter(|l| l[2][3] > 0.0).count() as f32;
             let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 contents: bytemuck::bytes_of(&camera),
@@ -582,12 +587,21 @@ mod tests {
             });
             let (shadow_view, shadow_sampler) = crate::shadow::dummy_shadow(&device);
             let (env_view, env_sampler) = crate::env::dummy_cube(&device);
+            let environment =
+                crate::environment::Environment::new(&device, &camera_buffer, &shadow_view);
+            let mut test_lights: Vec<crate::environment::Light> = camera.spotlights.to_vec();
+            environment.upload_lights(
+                &queue,
+                &mut test_lights,
+                Mat4::from_cols_array_2d(&camera.view_projection),
+            );
             let camera_bind = crate::shadow::camera_bind(
                 &device,
                 &pipeline.get_bind_group_layout(0),
                 &camera_buffer,
                 &shadow_view,
                 &shadow_sampler,
+                &environment,
                 &env_view,
                 &env_sampler,
             );
@@ -1180,6 +1194,10 @@ mod tests {
                 shadow_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
                 shadow: [0.0; 4],
                 effects: [0.0; 4],
+                shadow_cascades: [Mat4::IDENTITY.to_cols_array_2d(); 2],
+                shadow_params: [[0.0; 4]; 2],
+                atmosphere: [0.0; 4],
+                lights: [0.0; 4],
             };
             let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
@@ -1188,12 +1206,15 @@ mod tests {
             });
             let (shadow_view, shadow_sampler) = crate::shadow::dummy_shadow(&device);
             let (env_view, env_sampler) = crate::env::dummy_cube(&device);
+            let environment =
+                crate::environment::Environment::new(&device, &camera_buffer, &shadow_view);
             let camera_bind = crate::shadow::camera_bind(
                 &device,
                 &pipeline.get_bind_group_layout(0),
                 &camera_buffer,
                 &shadow_view,
                 &shadow_sampler,
+                &environment,
                 &env_view,
                 &env_sampler,
             );
