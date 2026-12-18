@@ -1,0 +1,18 @@
+[package]
+name = "esp-instruments"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ab_glyph = "0.2"
+anyhow = "1"
+esp-script = { path = "../esp-script" }
+fontdb = "0.24"
+rquickjs = "0.8"
+serde_json = "1"
+wasmtime = { version = "36", default-features = false, features = ["cranelift", "runtime", "std", "wat"] }
+wasmtime-wasi = { version = "36", default-features = false, features = ["preview1"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3"

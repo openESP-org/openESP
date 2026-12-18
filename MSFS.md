@@ -67,13 +67,16 @@ cooperating, and each needs a host:
    Design: one Store per module, fuel and memory limits, host
    functions bound to our SimVar and event system, trap by name for
    unimplemented calls, same honest degradation as DLL gauges.
-   Spike status: not started in code, design only. This is the
-   highest value piece, study systems live here.
+   Status: host implemented in esp-instruments, see
+   INSTRUMENTS.md. FBW fbw.wasm runs and writes L vars;
+   systems.wasm traps in its dispatch callback.
 2. HTML/JS instruments. Needs an embedded web view rendering to a
    texture plus the SimVar bridge and Avionics Framework shims.
    Design: offscreen Chromium or WebKit per display, input events
    forwarded from click spots, frame budget per instrument.
-   Packaging size and platform builds are the cost.
+   Packaging size and platform builds are the cost. Status:
+   QuickJS subset host implemented, simple instruments light,
+   Avionics Framework displays dark. See INSTRUMENTS.md.
 3. External process. Fenix-class products run an external app that
    talks to the sim over SimConnect and its own channels, with its
    own navdata, performance model and licensing checks. openESP can
@@ -90,7 +93,8 @@ cooperating, and each needs a host:
    Unreadable, never decrypted. Community and direct-sale
    unencrypted builds are the only target.
 6. Sound. Wwise banks need a Wwise-compatible player or honest
-   placeholder mapping. Proprietary format work, lower priority.
+   placeholder mapping. Placeholder mapping implemented in
+   esp-instruments; bank playback is not claimed.
 7. Flight model. Modern MSFS aero tables and CFD-adjacent data map
    approximately onto our physics. Systems depth does not fix
    handling feel, and we will not claim parity.
