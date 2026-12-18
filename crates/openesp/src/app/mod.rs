@@ -2000,7 +2000,7 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
                 let content_root = fsx_root.clone().or_else(|| esp_installs::discover().into_iter().next().map(|install| install.root));
                 let mut models = vec![(false, &aircraft.exterior)];
                 if let Some(interior) = &aircraft.interior { models.push((true, interior)); }
-                let effects = Some(content_root.as_deref().unwrap_or(&path)).and_then(|root| match esp_assets::effects::LightEffects::load_for_models(aircraft.paths.base.as_deref().unwrap_or(&path), root, &models) {
+                let effects = Some(content_root.as_deref().unwrap_or(&path)).and_then(|root| match esp_assets::effects::LightEffects::load_for_models(aircraft.paths.as_ref().map(|paths| paths.base.as_path()).unwrap_or(&path), root, &models) {
                     Ok(effects) => Some(effects),
                     Err(error) => { eprintln!("aircraft effects unavailable: {error:#}"); None }
                 });
