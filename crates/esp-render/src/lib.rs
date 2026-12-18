@@ -69,6 +69,7 @@ struct Vertex {
     normal: [f32; 3],
     uv: [f32; 2],
     tangent: [f32; 4],
+    color: [f32; 4],
 }
 
 #[repr(C)]
@@ -94,8 +95,11 @@ struct Draw {
     buffer: wgpu::Buffer,
     bind: wgpu::BindGroup,
     blended: bool,
+    draw_order: i32,
+    cast_shadow: bool,
     centre: Vec3,
     node: Option<usize>,
+    transform_node: Option<usize>,
     visible: bool,
     pipeline: usize,
 }
@@ -106,7 +110,10 @@ struct DrawData<'a> {
     transform: Mat4,
     uniform: DrawUniform,
     blended: bool,
+    draw_order: i32,
+    cast_shadow: bool,
     node: Option<usize>,
+    transform_node: Option<usize>,
     pipeline: usize,
     metallic_map: Option<&'a wgpu::TextureView>,
     normal_map: Option<&'a wgpu::TextureView>,
@@ -240,6 +247,7 @@ fn apron_mesh(aprons: &[Apron]) -> (Vec<Vertex>, Vec<u32>) {
             normal: [0.0, 1.0, 0.0],
             uv: [0.0, 0.0],
             tangent: [0.0; 4],
+            color: [1.0; 4],
         }));
         for triangle in apron.indices.as_chunks::<3>().0 {
             let [a, b, c] = triangle.map(|index| apron.vertices[usize::from(index)]);
@@ -340,6 +348,7 @@ fn runway_mesh(markings: bool, length: f32, width: f32) -> (Vec<Vertex>, Vec<u32
                 normal: [0.0, 1.0, 0.0],
                 uv: [0.0, 0.0],
                 tangent: [0.0; 4],
+                color: [1.0; 4],
             }),
         );
         indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -932,7 +941,11 @@ impl Renderer {
             min.is_finite() && max.is_finite(),
             "aircraft has no finite geometry bounds"
         );
-        let aircraft_origin = DVec3::new(0.0, -f64::from(min.y), 0.0);
+        let aircraft_origin = DVec3::new(
+            0.0,
+            f64::from(aircraft.ground_offset_m.unwrap_or(-min.y)),
+            0.0,
+        );
         let centre = (min + max) * 0.5;
         let radius = ((max - min).length() * 0.5).max(1.0);
         let (vertices, indices) = ground::mesh(terrain)?;
@@ -963,7 +976,10 @@ impl Renderer {
                     surface2: [0.0; 4],
                 },
                 blended: false,
+                draw_order: 0,
+                cast_shadow: true,
                 node: None,
+                transform_node: None,
                 pipeline: 0,
                 metallic_map: None,
                 normal_map: None,
@@ -1050,6 +1066,7 @@ impl Renderer {
                     normal: [0.0, 1.0, 0.0],
                     uv: *uv,
                     tangent: [0.0; 4],
+                    color: [1.0; 4],
                 })
                 .collect();
             let image =
@@ -1076,7 +1093,10 @@ impl Renderer {
                         surface2: [0.0; 4],
                     },
                     blended: true,
+                    draw_order: 0,
+                    cast_shadow: true,
                     node: None,
+                    transform_node: None,
                     pipeline: photo_pipeline,
                     metallic_map: None,
                     normal_map: None,
@@ -1123,7 +1143,10 @@ impl Renderer {
                         surface2: [0.0, 0.0, 0.0, 1.0],
                     },
                     blended: false,
+                    draw_order: 0,
+                    cast_shadow: true,
                     node: None,
+                    transform_node: None,
                     pipeline: 0,
                     metallic_map: None,
                     normal_map: None,
@@ -1171,7 +1194,10 @@ impl Renderer {
                         surface2: [0.0, 0.0, 0.0, 1.0],
                     },
                     blended: false,
+                    draw_order: 0,
+                    cast_shadow: true,
                     node: None,
+                    transform_node: None,
                     pipeline: 0,
                     metallic_map: None,
                     normal_map: None,
@@ -1225,7 +1251,10 @@ impl Renderer {
                             surface2: [0.0, 0.0, 0.0, 1.0],
                         },
                         blended: false,
+                        draw_order: 0,
+                        cast_shadow: true,
                         node: None,
+                        transform_node: None,
                         pipeline: 0,
                         metallic_map: None,
                         normal_map: None,
@@ -1239,9 +1268,12 @@ impl Renderer {
             }
         }
         let airfield_lights = airfield_lights(runways, taxiways, aprons);
+        let aircraft_rotation = aircraft.static_pitch_deg.map_or(Mat4::IDENTITY, |pitch| {
+            Mat4::from_rotation_x(-pitch.to_radians())
+        });
         let cockpit_eye = aircraft
             .eyepoint
-            .map(|eye| aircraft_origin + eye.as_dvec3());
+            .map(|eye| aircraft_origin + aircraft_rotation.transform_point3(eye).as_dvec3());
         let scene_overlay = overlay::SceneOverlay::new(&device, config.format);
         let post = post::Post::new(
             &device,
@@ -1298,7 +1330,7 @@ impl Renderer {
             centre,
             radius,
             aircraft_origin,
-            aircraft_rotation: Mat4::IDENTITY,
+            aircraft_rotation,
             cockpit_eye,
             scene_overlay,
             post,
@@ -1376,7 +1408,10 @@ impl Renderer {
         };
         for draw in draws {
             if let Some(node) = draw.node {
-                draw.transform = *transforms.get(node).context("missing scene transform")?;
+                let transform_node = draw.transform_node.unwrap_or(node);
+                draw.transform = *transforms
+                    .get(transform_node)
+                    .context("missing scene transform")?;
                 draw.visible = *visible.get(node).context("missing scene visibility")?;
             }
         }
@@ -1686,7 +1721,9 @@ impl Renderer {
                     - camera.position)
                     .length_squared()
             };
-            distance(b).total_cmp(&distance(a))
+            a.draw_order
+                .cmp(&b.draw_order)
+                .then_with(|| distance(b).total_cmp(&distance(a)))
         });
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());

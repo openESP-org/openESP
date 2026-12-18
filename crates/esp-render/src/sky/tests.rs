@@ -1216,7 +1216,7 @@ fn geometry_samples_cloud_target_offscreen() {
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<crate::Vertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4],
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4, 4 => Float32x4],
             })],
         },
         primitive: wgpu::PrimitiveState {
@@ -1326,6 +1326,7 @@ fn geometry_samples_cloud_target_offscreen() {
             normal: [0.0, 0.0, -1.0],
             uv: [0.0, 0.0],
             tangent: [0.0; 4],
+            color: [1.0; 4],
         };
         let extent = distance * 2.0;
         let vertices = [

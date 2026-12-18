@@ -15,9 +15,14 @@ fn filters_mouse_flags_and_rejects_unsupported_callbacks() {
         animations: vec![],
         visibility: vec![],
         effects: vec![],
+        updates: vec![],
+        input_events: vec![],
+        behavior_diagnostics: vec![],
         mouse_rectangles: vec![ModelMouseRectangle {
             flags: (1 << 29) | (1 << 21),
             key_event: Some(0x102f0),
+            node: None,
+            callbacks: vec![],
         }],
     };
     let mut variables = Variables::default();

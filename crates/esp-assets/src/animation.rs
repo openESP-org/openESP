@@ -14,11 +14,38 @@ pub enum Source {
 }
 
 pub struct Animation {
+    pub name: String,
     pub length: f32,
     pub kind: String,
     pub parameters: String,
     pub source: Option<Source>,
     pub tracks: Vec<Track>,
+    /// glTF channels carry absolute local TRS; MDL tracks are
+    /// relative to the node bind transform.
+    pub absolute: bool,
+    pub wrap: bool,
+    pub delta: bool,
+}
+
+/// A behavior update script. Once updates run on the first model
+/// update; the rest run every frame, or at frequency_hz when set.
+pub struct Update {
+    pub expression: String,
+    pub once: bool,
+    pub frequency_hz: Option<f64>,
+    pub label: String,
+}
+
+/// One published MSFS input event. Reading (B:name) evaluates the
+/// value code when present; writing (B:name_Set), _Inc or _Dec runs
+/// the matching code with the written value as parameter p0.
+pub struct InputEvent {
+    pub name: String,
+    pub value_code: Option<String>,
+    pub set_code: Option<String>,
+    pub inc_code: Option<String>,
+    pub dec_code: Option<String>,
+    pub init_code: Option<String>,
 }
 
 pub struct Track {
@@ -94,6 +121,7 @@ pub(super) fn animations(data: &mdl::data::ModelData<'_>) -> Result<Vec<Animatio
             }
         }
         animations.push(Animation {
+            name: String::new(),
             length: animation.length,
             kind: String::from_utf8_lossy(
                 animation
@@ -111,6 +139,9 @@ pub(super) fn animations(data: &mdl::data::ModelData<'_>) -> Result<Vec<Animatio
             .into_owned(),
             source,
             tracks,
+            absolute: false,
+            wrap: false,
+            delta: false,
         });
     }
     Ok(animations)

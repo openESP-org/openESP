@@ -134,6 +134,7 @@ mod tests {
         use esp_assets::{Lod, Mesh, Node};
         let mesh = |node, mouse_rectangle| Mesh {
             tangents: None,
+            colors: None,
             vertices: [
                 ([-1.0, -1.0, 0.0], [0.0, 0.0]),
                 ([1.0, -1.0, 0.0], [1.0, 0.0]),
@@ -148,6 +149,7 @@ mod tests {
             .collect(),
             indices: vec![0, 2, 1],
             node,
+            transform_node: None,
             material: 0,
             mouse_rectangle,
             skin_weights: None,
@@ -158,10 +160,12 @@ mod tests {
             nodes: [2.0, 4.0]
                 .into_iter()
                 .map(|z| Node {
+                    name: String::new(),
                     parent: None,
                     transform: Mat4::from_translation(Vec3::Z * z),
                     animation: None,
                     visibility: None,
+                    visibility_all: vec![],
                 })
                 .collect(),
             materials: vec![esp_assets::Material {
@@ -177,6 +181,12 @@ mod tests {
                 reflection_texture: None,
                 fresnel_texture: None,
                 pbr: None,
+                draw_order: 0,
+                cast_shadow: true,
+                normal_scale: 1.0,
+                emissive_factor: [0.0; 3],
+                occlusion_strength: 1.0,
+                blend_factors: None,
             }],
             lods: vec![Lod {
                 level: 100,
@@ -186,6 +196,9 @@ mod tests {
             visibility: vec![],
             mouse_rectangles: vec![],
             effects: vec![],
+            updates: vec![],
+            input_events: vec![],
+            behavior_diagnostics: vec![],
         }
     }
 

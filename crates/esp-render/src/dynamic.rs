@@ -90,7 +90,7 @@ impl Uploader {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4, 4 => Float32x4],
                 })],
             },
             primitive: wgpu::PrimitiveState {
@@ -299,7 +299,7 @@ impl Uploader {
                 &mut self.textures,
                 material.fresnel_texture.as_deref(),
             )?;
-            let (specular, surface, surface2) = material::legacy_surface(
+            let (mut specular, mut surface, surface2) = material::legacy_surface(
                 &material.source,
                 specular_map.as_ref().map(|(_, flip, _, _)| *flip),
                 detail_map.as_ref().map(|(_, flip, _, _)| *flip),
@@ -307,6 +307,17 @@ impl Uploader {
                 fresnel_map.as_ref().map(|(_, flip, _, _)| *flip),
                 flip_v,
             );
+            if material.pbr.is_some() {
+                // PBR specular slot carries the emissive factor;
+                // surface.z carries occlusion strength.
+                specular = [
+                    material.emissive_factor[0],
+                    material.emissive_factor[1],
+                    material.emissive_factor[2],
+                    1.0,
+                ];
+                surface[2] = material.occlusion_strength;
+            }
             let frames = normal_map.as_ref().map(|_| tangent::frames(mesh));
             let vertices: Vec<_> = mesh
                 .vertices
@@ -317,6 +328,12 @@ impl Uploader {
                     normal: v.normal,
                     uv: v.uv,
                     tangent: frames.as_ref().map_or([0.0; 4], |values| values[i]),
+                    color: mesh
+                        .colors
+                        .as_ref()
+                        .and_then(|colors| colors.get(i))
+                        .copied()
+                        .unwrap_or([1.0; 4]),
                 })
                 .collect();
             let uniform = DrawUniform {
@@ -345,9 +362,22 @@ impl Uploader {
                     },
                 ],
                 pbr: material.pbr.as_ref().map_or([0.0; 4], |pbr| {
+                    // A named COMP/metallic map that did not resolve
+                    // (stock Asobo texture outside the package) must
+                    // not fall back to the glTF factor defaults of
+                    // metal 1, roughness 1, which render black.
+                    let missing_map = metallic.is_none() && material.metallic_texture.is_some();
                     [
-                        pbr.metallic.clamp(0.0, 1.0),
-                        1.0 - pbr.smoothness.clamp(0.0, 1.0),
+                        if missing_map {
+                            0.0
+                        } else {
+                            pbr.metallic.clamp(0.0, 1.0)
+                        },
+                        if missing_map {
+                            0.4
+                        } else {
+                            1.0 - pbr.smoothness.clamp(0.0, 1.0)
+                        },
                         1.0,
                         if let Some((_, metallic_flip, _, _)) = &metallic {
                             // 1/2: P3D metallic map, 3/4: MSFS COMP
@@ -369,8 +399,9 @@ impl Uploader {
                         normal_map
                             .as_ref()
                             .map_or([0.0; 4], |(_, normal_flip, alpha, signed)| {
-                                let scale = if material.pbr.is_none()
-                                    && material.source.bump_scale.is_finite()
+                                let scale = if material.pbr.is_some() {
+                                    material.normal_scale
+                                } else if material.source.bump_scale.is_finite()
                                     && material.source.bump_scale > 0.0
                                 {
                                     material.source.bump_scale
@@ -388,14 +419,25 @@ impl Uploader {
                                     0.0,
                                 ]
                             });
-                    settings[3] = emissive.as_ref().map_or(0.0, |(_, emissive_flip, _, _)| {
-                        material::emissive_mode(
+                    settings[3] = match &emissive {
+                        Some((_, emissive_flip, _, _)) => material::emissive_mode(
                             material.source.flags,
                             material.source.flags2,
                             material.pbr.is_some(),
                             *emissive_flip != flip_v,
-                        )
-                    });
+                        ),
+                        None if material.pbr.is_some()
+                            && material.emissive_factor.iter().any(|v| *v > 0.0) =>
+                        {
+                            material::emissive_mode(
+                                material.source.flags,
+                                material.source.flags2,
+                                true,
+                                false,
+                            )
+                        }
+                        None => 0.0,
+                    };
                     settings
                 },
                 specular,
@@ -410,11 +452,14 @@ impl Uploader {
                 DrawData {
                     vertices: &vertices,
                     indices: &mesh.indices,
-                    transform: transforms[mesh.node],
+                    transform: transforms[mesh.transform_node.unwrap_or(mesh.node)],
                     uniform,
                     blended: material.source.source_blend != 2
                         || material.source.destination_blend != 1,
+                    draw_order: material.draw_order,
+                    cast_shadow: material.cast_shadow,
                     node: Some(mesh.node),
+                    transform_node: mesh.transform_node,
                     pipeline: pipeline_index,
                     metallic_map: metallic.as_ref().map(|(view, _, _, _)| view),
                     normal_map: normal_map.as_ref().map(|(view, _, _, _)| view),

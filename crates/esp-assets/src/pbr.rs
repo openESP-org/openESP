@@ -75,6 +75,12 @@ pub fn load(pbr: &PbrMaterial, textures: &[&[u8]]) -> Result<Material> {
         reflection_texture: None,
         fresnel_texture: None,
         pbr: Some(pbr.clone()),
+        draw_order: 0,
+        cast_shadow: true,
+        normal_scale: 1.0,
+        emissive_factor: [0.0; 3],
+        occlusion_strength: 1.0,
+        blend_factors: None,
     })
 }
 
