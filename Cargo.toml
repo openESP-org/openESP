@@ -13,6 +13,7 @@ members = [
     "crates/esp-simconnect",
     "crates/esp-terrain",
     "crates/esp-weather",
+    "crates/esp-world",
     "crates/openesp",
     "tools/esp-check"
 ]
