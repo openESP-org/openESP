@@ -2846,6 +2846,7 @@ dependencies = [
  "esp-audio",
  "esp-formats",
  "esp-installs",
+ "esp-instruments",
  "esp-nav",
  "esp-physics",
  "esp-render",

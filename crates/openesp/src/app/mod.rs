@@ -50,6 +50,7 @@ struct App {
     terrain_mesh: Option<Arc<esp_terrain::mesh::Mesh>>,
     autogen_stream: Option<autogen::Stream>,
     aircraft: Option<Aircraft>,
+    instruments: Option<instruments::Instruments>,
     flight: Option<Flight>,
     audio: Option<audio::Runtime>,
     speed_limits: Option<SpeedLimits>,
@@ -630,6 +631,7 @@ impl App {
                     }
                     let window = self.window.as_ref().context("window is absent")?;
                     window.set_title(&format!("openESP - {}", aircraft.title));
+                    self.instruments = instruments::Instruments::load(&mut aircraft);
                     self.gamepad.set_aircraft(&aircraft.title);
                     let scene = if let Some(airport) = &self.arguments.scenery_airport {
                         scenery::airport_scene(
@@ -1090,6 +1092,23 @@ impl App {
             .arguments
             .frames
             .map_or(self.frames == 0, |limit| self.frames == limit - 1);
+        if let Some(instruments) = &mut self.instruments
+            && let Some(aircraft) = &mut self.aircraft
+        {
+            let changed = instruments.update(dt, &mut self.variables, aircraft);
+            if let Some(renderer) = &self.renderer {
+                for name in changed {
+                    if let Some(panel) = aircraft.panel_images.get(&name) {
+                        let _ = renderer.update_panel(
+                            &name,
+                            panel.image.width(),
+                            panel.image.height(),
+                            panel.image.as_raw(),
+                        );
+                    }
+                }
+            }
+        }
         if let Some(aircraft) = &mut self.aircraft {
             for (name, panel) in &mut aircraft.panel_images {
                 let changed = if self.script.is_empty() || final_frame {
@@ -1695,6 +1714,7 @@ mod controls;
 mod effects;
 mod gamepad;
 mod installed_airport;
+mod instruments;
 mod launcher;
 mod live_weather;
 mod scenery_cache;
@@ -2393,6 +2413,7 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         terrain_mesh: None,
         autogen_stream: None,
         aircraft: None,
+        instruments: None,
         flight: None,
         audio: None,
         speed_limits: None,
@@ -2848,6 +2869,7 @@ mod tests {
             autogen_stream: None,
             aircraft: Some(Aircraft {
                 title: "test".into(),
+                paths: None,
                 flaps: vec![],
                 electrical: esp_formats::cfg::electrical::Electrical::from_config(
                     &esp_formats::cfg::Config::parse("").unwrap(),
@@ -2863,6 +2885,7 @@ mod tests {
                 static_pitch_deg: None,
                 initial_variables: vec![],
             }),
+            instruments: None,
             flight: None,
             audio: None,
             speed_limits: None,

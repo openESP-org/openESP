@@ -65,6 +65,7 @@ pub fn load(pbr: &PbrMaterial, textures: &[&[u8]]) -> Result<Material> {
         final_alpha_multiply: 1.0,
     };
     Ok(Material {
+        name: String::new(),
         source,
         diffuse_texture,
         metallic_texture,

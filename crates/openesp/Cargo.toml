@@ -12,6 +12,7 @@ esp-assets = { path = "../esp-assets" }
 esp-audio = { path = "../esp-audio" }
 esp-formats = { path = "../esp-formats" }
 esp-installs = { path = "../esp-installs" }
+esp-instruments = { path = "../esp-instruments" }
 esp-render = { path = "../esp-render" }
 esp-nav = { path = "../esp-nav" }
 esp-physics = { path = "../esp-physics" }

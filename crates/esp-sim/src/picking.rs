@@ -169,6 +169,7 @@ mod tests {
                 })
                 .collect(),
             materials: vec![esp_assets::Material {
+                name: String::new(),
                 source: esp_formats::mdl::material::materials(&[0; 120])
                     .unwrap()
                     .remove(0),

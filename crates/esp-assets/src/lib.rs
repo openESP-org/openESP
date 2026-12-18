@@ -42,8 +42,21 @@ pub struct Exterior {
     pub ground_offset_m: f32,
 }
 
+/// Where an aircraft came from, so the app can find its panel,
+/// sound and instrument programs after the model loads. For MSFS
+/// packages container is the variation folder and base is the
+/// base_container it overlays; both are the same folder for a
+/// plain package, and for FSX/P3D all three are the aircraft root.
+#[derive(Debug, Clone)]
+pub struct AircraftPaths {
+    pub package: PathBuf,
+    pub container: PathBuf,
+    pub base: PathBuf,
+}
+
 pub struct Aircraft {
     pub title: String,
+    pub paths: Option<AircraftPaths>,
     pub flaps: Vec<cfg::aircraft::FlapSet>,
     pub electrical: cfg::electrical::Electrical,
     pub exterior: Model,
@@ -123,6 +136,10 @@ pub struct Node {
 }
 
 pub struct Material {
+    /// Authored material name, empty for MDL materials. MSFS
+    /// panel textures are materials named after the VCockpit
+    /// texture they display.
+    pub name: String,
     pub source: mdl::material::Material,
     pub diffuse_texture: Option<String>,
     pub metallic_texture: Option<String>,
@@ -786,6 +803,11 @@ impl Aircraft {
             });
         Ok(Self {
             title: variant.title.unwrap_or("Aircraft").into(),
+            paths: Some(AircraftPaths {
+                package: root.to_path_buf(),
+                container: root.to_path_buf(),
+                base: root.to_path_buf(),
+            }),
             flaps: cfg::aircraft::flaps(&aircraft)?,
             electrical: cfg::electrical::Electrical::from_config(&aircraft)?,
             exterior,
@@ -997,6 +1019,7 @@ impl Model {
             .map(|material| {
                 let maps = material.texture_maps(&data.textures)?;
                 Ok(Material {
+                    name: String::new(),
                     source: material.clone(),
                     diffuse_texture: maps
                         .diffuse

@@ -465,6 +465,29 @@ enum Requirement {
 }
 
 impl PanelImage {
+    /// Blank panel canvas for instrument hosts that draw outside
+    /// the XML gauge system, such as MSFS HTML and WASM gauges.
+    pub fn blank(width: u32, height: u32) -> Self {
+        Self {
+            image: RgbaImage::from_pixel(width.max(1), height.max(1), Rgba([0, 0, 0, 255])),
+            omitted_gauges: 0,
+            omitted_elements: 0,
+            dll_gauges: Vec::new(),
+            missing_gauges: Vec::new(),
+            mouse_areas: Vec::new(),
+            dll_modules: Vec::new(),
+            dll_slots: Vec::new(),
+            dll_key_events: Vec::new(),
+            dll_update_elapsed: 0.0,
+            gauges: Vec::new(),
+            conditions: Vec::new(),
+            updates: Vec::new(),
+            motion_elapsed: 0.0,
+            background: Rgba([0, 0, 0, 255]),
+            background_image: None,
+        }
+    }
+
     pub fn left_click(&self, x: f64, y: f64, host: &mut impl Host) -> Result<bool> {
         let areas = self.mouse_areas_at(x, y);
         self.mouse_event(MouseEvent::LeftSingle, &areas, [x, y], host)

@@ -393,6 +393,7 @@ fn default_material(source: &gltf::Material) -> Material {
         source.base_color
     };
     Material {
+        name: source.name.clone(),
         source: mdl::material::Material {
             // Alpha test bit and double sided bit follow the MDL
             // material encoding the renderer pipeline key reads.
@@ -631,6 +632,34 @@ fn package_root(root: &Path, simobject: &Path) -> PathBuf {
     root.to_path_buf()
 }
 
+/// Variation container and its base container for a package or
+/// SimObject folder, without loading models. Flight data and
+/// sound lookup need the same split the model loader uses.
+pub fn containers(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let simobject = if crate::resolve_path(root, "aircraft.cfg").is_ok()
+        && crate::resolve_path(root, "SimObjects").is_err()
+    {
+        root.to_path_buf()
+    } else {
+        find_simobject(root)?
+    };
+    let base = crate::resolve_path(&simobject, "aircraft.cfg")
+        .and_then(|path| read_config(&path))
+        .ok()
+        .and_then(|config| {
+            config
+                .value("variation", "base_container")
+                .ok()
+                .flatten()
+                .map(|value| value.trim().trim_matches('"').to_string())
+        })
+        .filter(|value| !value.is_empty())
+        .and_then(|value| crate::resolve_path(&simobject, &value).ok())
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| simobject.clone());
+    Some((simobject, base))
+}
+
 /// Load an MSFS Community aircraft package, or a SimObject folder
 /// inside one, into the engine Aircraft. Exterior and interior are
 /// glTF through model.cfg [models] entries and ModelInfo XML, with
@@ -647,6 +676,31 @@ pub fn load_aircraft(root: &Path, variant_index: u32) -> Result<Aircraft> {
     };
     let package = package_root(root, &simobject);
     let aircraft = read_config(&crate::resolve_path(&simobject, "aircraft.cfg")?)?;
+    // A variation container overlays a base container: model and
+    // texture folders come from the variation, flight model,
+    // cameras, panel and sound from the base. FlyByWire ships
+    // exactly this split, and reading only the variation folder
+    // loses the eyepoint, contact points and panel.
+    let base = aircraft
+        .value("variation", "base_container")
+        .ok()
+        .flatten()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| {
+            let value = value.trim_matches('"');
+            crate::resolve_path(&simobject, value).ok()
+        })
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| simobject.clone());
+    let base_aircraft = if base == simobject {
+        None
+    } else {
+        crate::resolve_path(&base, "aircraft.cfg")
+            .and_then(|path| read_config(&path))
+            .ok()
+    };
+    let base_aircraft = base_aircraft.as_ref().unwrap_or(&aircraft);
     let variants = cfg::aircraft::configurations(&aircraft)?;
     let variant = variants
         .iter()
@@ -668,10 +722,10 @@ pub fn load_aircraft(root: &Path, variant_index: u32) -> Result<Aircraft> {
             .context("model.cfg has no [models] exterior or normal entry")?
             .to_string(),
     };
-    let exterior = load_model_entry(&package, &model_dir, &exterior_entry, 0)?;
+    let mut exterior = load_model_entry(&package, &model_dir, &exterior_entry, 0)?;
     // Interior LOD01: LOD02 is a shell with almost no animations,
     // LOD00 beside the exterior OOM-killed small machines.
-    let interior = match model_cfg.value("models", "interior")? {
+    let mut interior = match model_cfg.value("models", "interior")? {
         Some(entry) => match load_model_entry(&package, &model_dir, entry, 1) {
             Ok(model) => Some(model),
             Err(error) => {
@@ -721,7 +775,7 @@ pub fn load_aircraft(root: &Path, variant_index: u32) -> Result<Aircraft> {
     if !texture_directories.contains(&model_dir) {
         texture_directories.push(model_dir.clone());
     }
-    let flight_model = crate::resolve_path(&simobject, "flight_model.cfg")
+    let flight_model = crate::resolve_path(&base, "flight_model.cfg")
         .ok()
         .and_then(|path| read_config(&path).ok());
     let reference = flight_model
@@ -735,16 +789,52 @@ pub fn load_aircraft(root: &Path, variant_index: u32) -> Result<Aircraft> {
         .as_ref()
         .and_then(|points| points.empty_cg_feet)
         .unwrap_or([0.0; 3]);
-    let eyepoint = eyepoint(&simobject, datum);
+    let eyepoint = eyepoint(&base, datum);
     let (ground_offset_m, static_pitch_deg) = flight_model
         .as_ref()
         .map(|config| ground_pose(config, datum, empty_cg))
         .unwrap_or((None, None));
-    let flaps = cfg::aircraft::flaps(&aircraft).unwrap_or_default();
-    let electrical = cfg::electrical::Electrical::from_config(&aircraft)
-        .unwrap_or_else(|_| cfg::electrical::Electrical::from_config(&empty_config()).unwrap());
+    let flaps = cfg::aircraft::flaps(base_aircraft)
+        .ok()
+        .filter(|flaps| !flaps.is_empty())
+        .or_else(|| {
+            flight_model
+                .as_ref()
+                .and_then(|config| cfg::aircraft::flaps(config).ok())
+        })
+        .unwrap_or_default();
+    let systems = crate::resolve_path(&base, "systems.cfg")
+        .ok()
+        .and_then(|path| read_config(&path).ok());
+    let electrical = systems
+        .as_ref()
+        .and_then(|config| cfg::electrical::Electrical::from_config(config).ok())
+        .or_else(|| cfg::electrical::Electrical::from_config(base_aircraft).ok())
+        .unwrap_or_else(|| cfg::electrical::Electrical::from_config(&empty_config()).unwrap());
+    // Panel textures are named materials with no diffuse map.
+    // Point them at the panel canvas the instrument host draws,
+    // using the VCockpit texture names from panel.cfg.
+    let panel_textures = panel_texture_names(&base);
+    if !panel_textures.is_empty() {
+        for model in std::iter::once(&mut exterior).chain(interior.iter_mut()) {
+            for material in &mut model.materials {
+                if material.diffuse_texture.is_none()
+                    && panel_textures
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&material.name))
+                {
+                    material.diffuse_texture = Some(format!("${}", material.name));
+                }
+            }
+        }
+    }
     Ok(Aircraft {
         title: variant.title.unwrap_or("Aircraft").into(),
+        paths: Some(crate::AircraftPaths {
+            package: package.clone(),
+            container: simobject.clone(),
+            base: base.clone(),
+        }),
         flaps,
         electrical,
         exterior,
@@ -755,8 +845,37 @@ pub fn load_aircraft(root: &Path, variant_index: u32) -> Result<Aircraft> {
         texture_directories,
         ground_offset_m,
         static_pitch_deg,
-        initial_variables: apron_variables(&simobject),
+        initial_variables: apron_variables(&base),
     })
+}
+
+/// VCockpit texture names from panel.cfg, in file order.
+fn panel_texture_names(base: &Path) -> Vec<String> {
+    let Ok(panel_dir) = crate::resolve_path(base, "panel") else {
+        return Vec::new();
+    };
+    let Ok(path) = crate::resolve_path(&panel_dir, "panel.cfg") else {
+        return Vec::new();
+    };
+    let Ok(config) = read_config(&path) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for (section, properties) in config.sections.iter() {
+        let Some(section) = section else { continue };
+        if !section.to_ascii_lowercase().starts_with("vcockpit") {
+            continue;
+        }
+        for (key, value) in properties.iter() {
+            if key.eq_ignore_ascii_case("texture") {
+                let name = value.trim().trim_matches('"').to_string();
+                if !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
 }
 
 fn empty_config() -> cfg::Config {
