@@ -48,6 +48,7 @@ impl Hub {
                 };
                 if let Some(session) = self.sessions.get_mut(&client) {
                     session.facility_subscriptions.insert(list_type, request_id);
+                    session.facility_sent = frame.facilities.to_vec();
                 }
                 self.send_facilities(client, list_type, request_id, frame.facilities);
             }
@@ -68,7 +69,9 @@ impl Hub {
         let subscribers: Vec<(u64, u32, u32)> = self
             .sessions
             .iter()
-            .filter(|(_, session)| session.opened)
+            .filter(|(_, session)| {
+                session.opened && session.facility_sent.as_slice() != frame.facilities
+            })
             .flat_map(|(client, session)| {
                 session
                     .facility_subscriptions
@@ -78,6 +81,9 @@ impl Hub {
             })
             .collect();
         for (client, list_type, request_id) in subscribers {
+            if let Some(session) = self.sessions.get_mut(&client) {
+                session.facility_sent = frame.facilities.to_vec();
+            }
             self.send_facilities(client, list_type, request_id, frame.facilities);
         }
     }

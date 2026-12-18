@@ -247,6 +247,9 @@ struct Session {
     client_definitions: HashMap<u32, Vec<client_data::ClientDatum>>,
     client_requests: HashMap<u32, client_data::ClientRequest>,
     facility_subscriptions: HashMap<u32, u32>,
+    // Snapshot last sent to this session, so subscribing in the
+    // same poll as a facilities change does not send it twice.
+    facility_sent: Vec<Facility>,
 }
 
 enum Message {

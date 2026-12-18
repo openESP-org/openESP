@@ -142,8 +142,7 @@ pub(super) fn camera_bind(
     shadow_view: &wgpu::TextureView,
     shadow_sampler: &wgpu::Sampler,
     environment: &crate::environment::Environment,
-    env_view: &wgpu::TextureView,
-    env_sampler: &wgpu::Sampler,
+    env: (&wgpu::TextureView, &wgpu::Sampler),
 ) -> wgpu::BindGroup {
     let mut entries = vec![
         wgpu::BindGroupEntry {
@@ -162,11 +161,11 @@ pub(super) fn camera_bind(
     entries.extend(environment.bind_entries());
     entries.push(wgpu::BindGroupEntry {
         binding: 10,
-        resource: wgpu::BindingResource::TextureView(env_view),
+        resource: wgpu::BindingResource::TextureView(env.0),
     });
     entries.push(wgpu::BindGroupEntry {
         binding: 11,
-        resource: wgpu::BindingResource::Sampler(env_sampler),
+        resource: wgpu::BindingResource::Sampler(env.1),
     });
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("camera"),

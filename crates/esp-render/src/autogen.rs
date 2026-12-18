@@ -595,8 +595,7 @@ mod tests {
             shadow.view(),
             shadow.sampler(),
             &environment,
-            &env_view,
-            &env_sampler,
+            (&env_view, &env_sampler),
         );
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,

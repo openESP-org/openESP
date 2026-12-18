@@ -1246,8 +1246,7 @@ fn geometry_samples_cloud_target_offscreen() {
     });
     let (shadow_view, shadow_sampler) = crate::shadow::dummy_shadow(device);
     let (env_view, env_sampler) = crate::env::dummy_cube(device);
-    let environment =
-        crate::environment::Environment::new(device, &offscreen.buffer, &shadow_view);
+    let environment = crate::environment::Environment::new(device, &offscreen.buffer, &shadow_view);
     let plane_camera_bind = crate::shadow::camera_bind(
         device,
         &camera_layout,
@@ -1255,8 +1254,7 @@ fn geometry_samples_cloud_target_offscreen() {
         &shadow_view,
         &shadow_sampler,
         &environment,
-        &env_view,
-        &env_sampler,
+        (&env_view, &env_sampler),
     );
     let white = device
         .create_texture(&wgpu::TextureDescriptor {

@@ -769,8 +769,7 @@ impl Renderer {
             shadow.view(),
             shadow.sampler(),
             &environment,
-            env.cube_view(),
-            env.sampler(),
+            (env.cube_view(), env.sampler()),
         );
         // Environment faces bind a dummy cube: binding the real
         // cube while rendering into it would be a feedback loop,
@@ -795,8 +794,7 @@ impl Renderer {
                 shadow.view(),
                 shadow.sampler(),
                 &environment,
-                &env_dummy_view,
-                &env_dummy_sampler,
+                (&env_dummy_view, &env_dummy_sampler),
             ));
             env_buffers.push(buffer);
         }

@@ -602,8 +602,7 @@ mod tests {
                 &shadow_view,
                 &shadow_sampler,
                 &environment,
-                &env_view,
-                &env_sampler,
+                (&env_view, &env_sampler),
             );
             let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                 address_mode_u: wgpu::AddressMode::Repeat,
@@ -1215,8 +1214,7 @@ mod tests {
                 &shadow_view,
                 &shadow_sampler,
                 &environment,
-                &env_view,
-                &env_sampler,
+                (&env_view, &env_sampler),
             );
             let corners = [(-200.0, 2.0), (200.0, 2.0), (200.0, 400.0), (-200.0, 400.0)];
             let vertices: Vec<Vertex> = corners
