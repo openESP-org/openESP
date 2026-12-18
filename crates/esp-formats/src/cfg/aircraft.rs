@@ -88,9 +88,20 @@ pub fn flaps(config: &Config) -> Result<Vec<FlapSet>, ValueError> {
                 continue;
             };
             config.value(section, key)?;
+            // MSFS rows carry drag/lift/area scalars and more
+            // after angle and speed limit; validate, keep first two.
             let fields = fields(value);
-            if fields.is_empty() || fields.len() > 2 {
+            if fields.is_empty() || fields.len() > 8 {
                 return Err(flap_error(section, key, value));
+            }
+            for field in fields.iter().skip(2) {
+                let scalar = field
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| flap_error(section, key, value))?;
+                if !scalar.is_finite() {
+                    return Err(flap_error(section, key, value));
+                }
             }
             let angle = fields[0]
                 .trim()
@@ -108,9 +119,11 @@ pub fn flaps(config: &Config) -> Result<Vec<FlapSet>, ValueError> {
                         .map_err(|_| flap_error(section, key, value))
                 })
                 .transpose()?;
-            if speed_limit.is_some_and(|speed| !speed.is_finite() || speed < 0.0) {
+            if speed_limit.is_some_and(|speed| !speed.is_finite() || speed < -1.0) {
                 return Err(flap_error(section, key, value));
             }
+            // MSFS writes -1 for no limit.
+            let speed_limit = speed_limit.filter(|speed| *speed >= 0.0);
             positions.push(FlapPosition {
                 index: position,
                 angle,
@@ -264,7 +277,8 @@ mod tests {
             "[flaps.0]\nsystem_type=5",
             "[flaps.0]\nsystem_type=-1",
             "[flaps.0]\nflaps-position.0=NaN",
-            "[flaps.0]\nflaps-position.0=10,20,30",
+            "[flaps.0]\nflaps-position.0=10,20,30,40,50,60,70,80,90",
+            "[flaps.0]\nflaps-position.0=10,-2",
             "[flaps.0]\nflaps-position.0=10,NaN",
             "[flaps.0]\nflaps-position.0=0\nflaps-position.00=1",
             "[flaps.0]\nflaps-position.0=0\nFLAPS-POSITION.0=1",

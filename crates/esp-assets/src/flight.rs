@@ -39,7 +39,7 @@ fn load_msfs(root: &Path) -> Result<FlightData> {
     let (_container, base) = super::msfs::containers(root)
         .with_context(|| format!("no SimObjects aircraft in {}", root.display()))?;
     let mut merged: Vec<(String, Vec<(String, String)>)> = Vec::new();
-    let mut set = |merged: &mut Vec<(String, Vec<(String, String)>)>,
+    let set = |merged: &mut Vec<(String, Vec<(String, String)>)>,
                    section: &str,
                    key: &str,
                    value: &str| {
