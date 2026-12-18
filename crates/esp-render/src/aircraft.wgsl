@@ -407,7 +407,10 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
     var colour = textureSample(diffuse_texture, texture_sampler, input.uv) * draw.diffuse;
     var metal_sample = vec4(1.0);
     if draw.pbr.w > 0.5 {
-        let metal_uv = vec2(input.uv.x, select(input.uv.y, 1.0 - input.uv.y, draw.pbr.w > 1.5));
+        // pbr.w 1/2 is the P3D metallic map, 3/4 the MSFS COMP
+        // layout; even values flip V against the diffuse map.
+        let flipped = u32(draw.pbr.w) % 2u == 0u;
+        let metal_uv = vec2(input.uv.x, select(input.uv.y, 1.0 - input.uv.y, flipped));
         metal_sample = textureSample(metallic_texture, texture_sampler, metal_uv);
     }
     var normal_sample = vec4(0.5, 0.5, 1.0, 0.5);
@@ -603,7 +606,13 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
     if draw.pbr.z > 0.5 {
         metal = draw.pbr.x;
         roughness = draw.pbr.y;
-        if draw.pbr.w > 0.5 {
+        if draw.pbr.w > 2.5 {
+            // MSFS COMP texture: occlusion, roughness, metallic,
+            // scaled by the glTF factors in pbr.x and pbr.y.
+            ao = clamp(metal_sample.r, 0.05, 1.0);
+            roughness = clamp(draw.pbr.y * metal_sample.g, 0.05, 1.0);
+            metal = clamp(draw.pbr.x * metal_sample.b, 0.0, 1.0);
+        } else if draw.pbr.w > 0.5 {
             metal = metal_sample.r;
             roughness = 1.0 - metal_sample.a;
             // P3D metallic map G channel is baked occlusion.

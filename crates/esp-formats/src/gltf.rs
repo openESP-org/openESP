@@ -242,6 +242,15 @@ struct Accessors<'a> {
 
 impl Accessors<'_> {
     fn read(&self, index: usize) -> Result<Vec<Vec<f32>>, Error> {
+        self.read_attribute(index, "")
+    }
+
+    /// MSFS optimized models (ASOBO_asset_optimized) store normals
+    /// as i8, UVs as i16 and colours as u16 without the glTF
+    /// normalized flag. The scale is the integer range, so an
+    /// unnormalized integer attribute with one of those names is
+    /// divided back to float range. Positions stay float.
+    fn read_attribute(&self, index: usize, attribute: &str) -> Result<Vec<Vec<f32>>, Error> {
         let accessor = array(self.root, "accessors")
             .get(index)
             .ok_or_else(|| invalid(format!("accessor {index} missing")))?;
@@ -291,10 +300,15 @@ impl Accessors<'_> {
                 .get("byteOffset")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize;
-        let normalized = accessor
-            .get("normalized")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let optimized = matches!(
+            attribute,
+            "NORMAL" | "TANGENT" | "TEXCOORD_0" | "TEXCOORD_1" | "COLOR_0"
+        ) && component != 5126;
+        let normalized = optimized
+            || accessor
+                .get("normalized")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         let mut out = Vec::with_capacity(count);
         for item in 0..count {
             let base = start + item * stride;
@@ -349,12 +363,37 @@ fn texture_uri(root: &Value, holder: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// MSFS scenery model libraries embed each model as a RIFF GLTF
+/// container: a GXML chunk with the ModelInfo XML and a GLBD chunk
+/// holding a GLB behind an 8 byte tag and length. Returns the GLB
+/// slice, or None when the bytes are not that container.
+pub fn riff_gltf_glb(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"GLTF" {
+        return None;
+    }
+    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let end = (8 + riff_size).min(bytes.len());
+    let mut offset = 12;
+    while offset + 8 <= end {
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().ok()?) as usize;
+        let chunk = bytes.get(offset + 8..offset + 8 + size)?;
+        if &bytes[offset..offset + 4] == b"GLBD" {
+            let glb = chunk.get(8..)?;
+            return (glb.len() >= 12 && &glb[..4] == b"glTF").then_some(glb);
+        }
+        offset += 8 + size + (size & 1);
+    }
+    None
+}
+
 /// Parse glTF JSON or GLB bytes. `read_external` fetches a buffer URI
 /// relative to the model, through the package VFS in real use.
+/// RIFF GLTF containers from scenery model libraries unwrap first.
 pub fn parse(
     bytes: &[u8],
     read_external: &dyn Fn(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Model, Error> {
+    let bytes = riff_gltf_glb(bytes).unwrap_or(bytes);
     let (root, binary): (Value, Option<Vec<u8>>) = if bytes.len() >= 12 && &bytes[..4] == b"glTF" {
         let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
         if version != 2 {
@@ -371,6 +410,12 @@ pub fn parse(
                 .ok_or_else(|| invalid("GLB chunk past end"))?;
             match kind {
                 b"JSON" => {
+                    // MSFS pads the JSON chunk with NUL bytes where
+                    // the spec asks for spaces.
+                    let chunk = match chunk.iter().rposition(|byte| *byte != 0) {
+                        Some(last) => &chunk[..=last],
+                        None => chunk,
+                    };
                     json = Some(
                         serde_json::from_slice(chunk)
                             .map_err(|e| invalid(format!("GLB JSON: {e}")))?,
@@ -500,7 +545,7 @@ pub fn parse(
             let attributes = primitive.get("attributes").cloned().unwrap_or(Value::Null);
             let read_attr = |name: &str| -> Result<Vec<Vec<f32>>, Error> {
                 match attributes.get(name).and_then(Value::as_u64) {
-                    Some(index) => accessors.read(index as usize),
+                    Some(index) => accessors.read_attribute(index as usize, name),
                     None => Ok(Vec::new()),
                 }
             };
@@ -764,6 +809,96 @@ mod tests {
         assert_eq!(model.nodes[0].name, "gear");
         let sampled = model.animations[0].channels[0].sample(0.5);
         assert_eq!(sampled, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn unwraps_riff_gltf_library_container() {
+        let glb = synthetic_glb();
+        let xml = b"<ModelInfo name=\"hangar\" />";
+        let mut riff = Vec::new();
+        riff.extend(b"RIFF");
+        riff.extend(0u32.to_le_bytes());
+        riff.extend(b"GLTF");
+        riff.extend(b"GXML");
+        riff.extend((xml.len() as u32).to_le_bytes());
+        riff.extend(xml);
+        if xml.len() % 2 == 1 {
+            riff.push(0);
+        }
+        riff.extend(b"GLBD");
+        riff.extend(((glb.len() + 8) as u32).to_le_bytes());
+        riff.extend(b"GLB\0");
+        riff.extend((glb.len() as u32).to_le_bytes());
+        riff.extend(&glb);
+        let size = (riff.len() - 8) as u32;
+        riff[4..8].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(riff_gltf_glb(&riff), Some(glb.as_slice()));
+        let model = parse(&riff, &|_| Err("none".into())).unwrap();
+        assert_eq!(model.triangle_count(), 1);
+        assert_eq!(riff_gltf_glb(b"RIFFxxxxWAVE"), None);
+    }
+
+    #[test]
+    fn scales_optimized_integer_attributes() {
+        // MSFS optimized layout: i8 normals, i16 UVs, no
+        // normalized flag. Values must come back in float range.
+        let mut bin = Vec::new();
+        for value in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend(value.to_le_bytes());
+        }
+        bin.extend([0i8, 0, 127, 127].map(|v| v as u8).repeat(3));
+        for value in [0i16, 0, 32767, 0, 0, 16384] {
+            bin.extend(value.to_le_bytes());
+        }
+        for value in [0u16, 1, 2] {
+            bin.extend(value.to_le_bytes());
+        }
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["ASOBO_asset_optimized"],
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{
+                "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                "indices": 3
+            }]}],
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 12},
+                {"buffer": 0, "byteOffset": 48, "byteLength": 12},
+                {"buffer": 0, "byteOffset": 60, "byteLength": 6}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5120, "count": 3, "type": "VEC4"},
+                {"bufferView": 2, "componentType": 5122, "count": 3, "type": "VEC2"},
+                {"bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR"}
+            ]
+        });
+        let mut json_bytes = serde_json::to_vec(&json).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::new();
+        glb.extend(b"glTF");
+        glb.extend(2u32.to_le_bytes());
+        glb.extend((total as u32).to_le_bytes());
+        glb.extend((json_bytes.len() as u32).to_le_bytes());
+        glb.extend(b"JSON");
+        glb.extend(json_bytes);
+        glb.extend((bin.len() as u32).to_le_bytes());
+        glb.extend(b"BIN\0");
+        glb.extend(bin);
+        let model = parse(&glb, &|_| Err("none".into())).unwrap();
+        let primitive = &model.meshes[0].primitives[0];
+        assert_eq!(primitive.normals[0], [0.0, 0.0, 1.0]);
+        assert_eq!(primitive.uvs[1], [1.0, 0.0]);
+        assert!((primitive.uvs[2][1] - 0.5).abs() < 0.001);
     }
 
     #[test]

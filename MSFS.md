@@ -108,3 +108,42 @@ packages, and later X-Plane packages mount as content providers over
 the same engine, each with its own inventory tool path in esp-check.
 Aircraft, scenery and world data stay separate layers, so a P3D
 airport, an MSFS aircraft and our streamed world can coexist.
+
+## Real Community packages, first render
+
+Tested 2026-12-18 with two GPL-3.0 GitHub releases, personal
+testing only, nothing bundled: Delta Simulations UH-60M V5.2.6
+(MSFS 2020 package that also runs in 2024, 770k triangle exterior,
+986k interior) at Julysfire F45 North Palm Beach County 1.4.1
+(MSFS 2020 scenery). Both render in engine: aircraft exterior and
+interior glTF with PBR DDS textures, airport runway, aprons and
+parking stands, and the placed hangar models.
+
+What the real files taught the loaders:
+
+- MSFS optimized glTF stores normals as i8 and UVs as i16 without
+  the normalized flag. Integer attributes scale by their range.
+- Scenery model libraries embed RIFF GLTF containers (GXML plus a
+  GLBD chunk wrapping a GLB), not MDL. The GLB JSON chunk pads
+  with NUL bytes.
+- MSFS airport records are kind 0x56 with a 68 byte header. Child
+  records: 0xce pavement strips (runways carry both numbers in
+  range, heading points at the secondary end), 0xd9 parking
+  stands, 0x31 apron outlines with no index list, 0x1a taxi
+  points in the FSX layout.
+- Community scenery nests BGLs under scenery/global and
+  scenery/world, and library textures sit beside the BGL.
+- The MSFS COMP texture layout is occlusion, roughness, metallic.
+  The P3D metallic map layout is different; materials carry a
+  layout flag through to the shader.
+- Aircraft load through SimObjects, model.cfg [models] entries
+  and ModelInfo XML LOD files. Panel, behavior XML, WASM, JS
+  instruments, Wwise and the flight model degrade to absent; the
+  aircraft renders parked in a static pose, rotor blur hidden.
+
+Still broken or missing: behavior XML visibility, so variant
+parts all draw at once; animation channels are parsed but not
+driven; stock MSFS library GUIDs (trees, lights, ground
+equipment) do not resolve without a base install; ground polygon
+and painted-line records are not decoded, so aprons come from
+the outline records only; KTX2/Basis transcoding is still open.

@@ -341,7 +341,15 @@ impl Uploader {
                         1.0 - pbr.smoothness.clamp(0.0, 1.0),
                         1.0,
                         if let Some((_, metallic_flip, _, _)) = &metallic {
-                            if *metallic_flip == flip_v { 1.0 } else { 2.0 }
+                            // 1/2: P3D metallic map, 3/4: MSFS COMP
+                            // layout, odd values share the diffuse
+                            // V flip, even values flip against it.
+                            let base = if pbr.flags & 1 != 0 { 3.0 } else { 1.0 };
+                            if *metallic_flip == flip_v {
+                                base
+                            } else {
+                                base + 1.0
+                            }
                         } else {
                             0.0
                         },

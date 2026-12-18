@@ -591,7 +591,7 @@ fn check_library(
         };
         for record in records {
             defined.insert(record.guid);
-            match esp_assets::Model::from_bytes(record.data) {
+            match esp_assets::msfs::model_from_library_record(record.data) {
                 Ok(model) => {
                     record_model(report, &model);
                     models += 1;

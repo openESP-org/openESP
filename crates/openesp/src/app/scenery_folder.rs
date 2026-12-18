@@ -108,27 +108,37 @@ pub(super) fn scan(folder: &Path, strict: bool, index: &mut Index) -> Result<Fol
         .ok()
         .filter(|path| path.is_dir())
         .unwrap_or_else(|| folder.to_path_buf());
+    // MSFS Community scenery nests BGLs below scenery/global/<name>
+    // and scenery/world/<name>, so the scan recurses a few levels.
+    // Symlinked directories are not followed, which keeps cycles out.
     let mut files = Vec::new();
-    for entry in
-        std::fs::read_dir(&directory).with_context(|| format!("reading {}", directory.display()))?
-    {
-        let entry = entry?;
-        let path = entry.path();
-        let is_file = entry
-            .file_type()
-            .map(|kind| kind.is_file() || (kind.is_symlink() && path.is_file()))
-            .unwrap_or_else(|_| path.is_file());
-        if is_file
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("bgl"))
+    let mut pending = vec![(directory.clone(), 0usize)];
+    while let Some((current, depth)) = pending.pop() {
+        for entry in
+            std::fs::read_dir(&current).with_context(|| format!("reading {}", current.display()))?
         {
-            let stamp = if index.enabled() {
-                entry.metadata().ok().and_then(|m| Stamp::from_metadata(&m))
-            } else {
-                None
-            };
-            files.push((path, stamp));
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type().ok();
+            if depth < 4 && kind.is_some_and(|kind| kind.is_dir()) {
+                pending.push((path, depth + 1));
+                continue;
+            }
+            let is_file = kind
+                .map(|kind| kind.is_file() || (kind.is_symlink() && path.is_file()))
+                .unwrap_or_else(|| path.is_file());
+            if is_file
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bgl"))
+            {
+                let stamp = if index.enabled() {
+                    entry.metadata().ok().and_then(|m| Stamp::from_metadata(&m))
+                } else {
+                    None
+                };
+                files.push((path, stamp));
+            }
         }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
