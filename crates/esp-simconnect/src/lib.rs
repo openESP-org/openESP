@@ -1524,7 +1524,17 @@ fn read_datum(
             .filter(|value| value.is_finite())
     };
     read(variables, category)
-        .or_else(|| (category == 'A').then(|| read(variables, 'E')).flatten())
+        .or_else(|| {
+            // E variables read as zero when unset, so only fall
+            // back for names the simulator actually published.
+            (category == 'A'
+                && variables
+                    .entries('E')
+                    .iter()
+                    .any(|(entry, _)| entry.eq_ignore_ascii_case(name)))
+            .then(|| read(variables, 'E'))
+            .flatten()
+        })
         .or_else(|| {
             name.eq_ignore_ascii_case("SIMULATION TIME")
                 .then_some(frame.simulation_seconds)
