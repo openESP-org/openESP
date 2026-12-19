@@ -157,6 +157,10 @@ impl Default for Variables {
             ("ATTITUDE INDICATOR PITCH DEGREES:1", "degrees", 0.0),
             ("AUTOPILOT MACH HOLD VAR", "number", 0.0),
             ("BRAKE DEPENDENT HYDRAULIC PRESSURE", "psi", 0.0),
+            ("HYDRAULIC PRESSURE", "psi", 0.0),
+            ("HYDRAULIC PRESSURE:1", "psi", 0.0),
+            ("HYDRAULIC PRESSURE:2", "psi", 0.0),
+            ("HYDRAULIC PRESSURE:3", "psi", 0.0),
             ("ENG1 OIL PRESSURE", "psi", 0.0),
             ("ENG2 OIL PRESSURE", "psi", 0.0),
             ("FIRE BOTTLE SWITCH:1", "bool", 0.0),
@@ -550,6 +554,22 @@ impl Variables {
             .as_ref()
             .and_then(|flaps| flaps.read("FLAPS HANDLE PERCENT"))
             .map_or(0.0, |(value, _)| value)
+    }
+
+    /// Set every altimeter to the current sea-level pressure,
+    /// as a spawn with the local QNH already dialled in. Later
+    /// weather changes leave the setting alone for the pilot.
+    pub fn sync_altimeters_to_qnh(&mut self) -> Result<(), Error> {
+        let pressure = self
+            .read(&Reference::new('A', "SEA LEVEL PRESSURE", Some("pascals")))?
+            .number()?;
+        if !pressure.is_finite() || pressure <= 0.0 {
+            return Err(Error::Number);
+        }
+        for index in 1..=4 {
+            self.set_number(&format!("KOHLSMAN SETTING MB:{index}"), "pascals", pressure);
+        }
+        Ok(())
     }
 
     pub fn configure_flaps(
@@ -1244,6 +1264,27 @@ impl Host for Variables {
                 Value::Number(0.0)
             });
         }
+        // The flap system owns its variables. A stored copy
+        // seeded from an apron state file would otherwise
+        // shadow the live handle and surface positions forever.
+        if reference.category == 'A'
+            && let Some((value, unit)) = self
+                .flaps
+                .as_ref()
+                .and_then(|flaps| flaps.read(&reference.name))
+        {
+            let value = Value::Number(value);
+            if reference.unit.as_deref() == Some(unit) {
+                return Ok(value);
+            }
+            return super::units::convert(&value, Some(unit), reference.unit.as_deref())
+                .ok_or_else(|| {
+                    Error::Variable(format!(
+                        "unsupported flap unit {}",
+                        reference.unit.as_deref().unwrap_or("unitless")
+                    ))
+                });
+        }
         let local = matches!(
             reference.category,
             'L' | 'G' | 'C' | 'B' | 'H' | 'O' | 'E' | 'M' | 'F' | 'I'
@@ -1252,24 +1293,6 @@ impl Host for Variables {
             reference.category,
             variable_name(reference.category, &reference.name).into_owned(),
         )) else {
-            if reference.category == 'A'
-                && let Some((value, unit)) = self
-                    .flaps
-                    .as_ref()
-                    .and_then(|flaps| flaps.read(&reference.name))
-            {
-                let value = Value::Number(value);
-                if reference.unit.as_deref() == Some(unit) {
-                    return Ok(value);
-                }
-                return super::units::convert(&value, Some(unit), reference.unit.as_deref())
-                    .ok_or_else(|| {
-                        Error::Variable(format!(
-                            "unsupported flap unit {}",
-                            reference.unit.as_deref().unwrap_or("unitless")
-                        ))
-                    });
-            }
             if local {
                 return Ok(if reference.unit.as_deref() == Some("string") {
                     Value::Text(String::new())

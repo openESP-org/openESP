@@ -931,7 +931,9 @@ impl App {
         let rudder = axis(KeyCode::KeyX, KeyCode::KeyZ) as f64;
         for (index, (name, value)) in [
             ("AXIS_AILERONS_SET", roll),
-            ("AXIS_ELEVATOR_SET", pitch),
+            // FS elevator axis is negative nose up; ArrowDown
+            // pulls, so it sends the negative value.
+            ("AXIS_ELEVATOR_SET", -pitch),
             ("AXIS_RUDDER_SET", rudder),
         ]
         .into_iter()
@@ -2153,6 +2155,10 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
         live_weather::apply(&mut variables, &preset.observation());
         eprintln!("weather preset: {}", preset.name());
     }
+    // Spawn with the local QNH dialled in; without this a
+    // preset or custom pressure leaves the altimeter reading
+    // hundreds of feet off at the field.
+    variables.sync_altimeters_to_qnh()?;
     let weather_position = arguments.live_weather.then(|| {
         Arc::new(std::sync::Mutex::new((
             arguments.latitude,

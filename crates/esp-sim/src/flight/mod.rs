@@ -292,13 +292,13 @@ impl Flight {
         ] {
             variables.set_number(name, "percent over 100", 0.0);
         }
-        for name in [
-            "BRAKE LEFT POSITION",
-            "BRAKE RIGHT POSITION",
-            "BRAKE PARKING POSITION",
-        ] {
+        for name in ["BRAKE LEFT POSITION", "BRAKE RIGHT POSITION"] {
             variables.set_number(name, "percent over 100", 0.0);
         }
+        // Ground spawns park with the brake set, apron and
+        // runway alike; PARKING_BRAKES toggles it off.
+        variables.set_number("BRAKE PARKING POSITION", "percent over 100", 1.0);
+        variables.set_number("BRAKE PARKING INDICATOR", "bool", 1.0);
     }
 
     pub fn is_helicopter(&self) -> bool {

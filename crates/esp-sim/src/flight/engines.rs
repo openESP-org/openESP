@@ -59,7 +59,7 @@ impl Flight {
                 variables.set_number(&format!("GENERAL ENG STARTER ACTIVE:{id}"), "bool", 0.0);
             }
             rotor.publish(variables);
-            return Ok(());
+            return self.publish_hydraulics(variables);
         }
         let wind = crate::weather::wind(variables)?;
         let weather = crate::weather::conditions(variables)?;
@@ -121,6 +121,16 @@ impl Flight {
                 }
             }
             self.publish_engines(variables)?;
+        }
+        self.publish_hydraulics(variables)
+    }
+
+    /// Publish hydraulic pressure from the current engine
+    /// state, so a running spawn reads pressure before the
+    /// first step instead of a seeded zero.
+    pub fn publish_hydraulics(&self, variables: &mut Variables) -> Result<()> {
+        if let Some(hydraulics) = &self.hydraulics {
+            hydraulics.update(variables)?;
         }
         Ok(())
     }

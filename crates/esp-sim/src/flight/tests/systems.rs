@@ -973,9 +973,10 @@ fn publishes_attitude_and_airspeed_using_simulator_units() {
         (
             "AIRSPEED SELECT INDICATED OR TRUE:2",
             "meters per second",
+            // Indicated airspeed senses the axial component.
             Atmosphere::standard(1000.0)
                 .unwrap()
-                .calibrated_airspeed(50.0)
+                .calibrated_airspeed(state.air_velocity(DVec3::ZERO).x)
                 .unwrap(),
         ),
         ("PLANE ALTITUDE", "feet", 1000.0 / 0.3048),

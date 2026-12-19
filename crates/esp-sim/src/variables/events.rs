@@ -3,26 +3,33 @@ use super::*;
 impl Variables {
     pub fn dispatch_event(&mut self, name: &str, value: Value) -> Result<(), Error> {
         let value = value.number()?;
+        // Internal deflection is positive nose up; the FS
+        // ELEVATOR_SET value is negative nose up, so its step
+        // dispatch carries the opposite sign.
         let step = match name {
             "ELEV_DOWN" | "ELEVATOR_DOWN" => {
-                Some(("ELEVATOR DEFLECTION PCT", "ELEVATOR_SET", -0.05))
+                Some(("ELEVATOR DEFLECTION PCT", "ELEVATOR_SET", -0.05, -1.0))
             }
-            "ELEV_UP" | "ELEVATOR_UP" => Some(("ELEVATOR DEFLECTION PCT", "ELEVATOR_SET", 0.05)),
+            "ELEV_UP" | "ELEVATOR_UP" => {
+                Some(("ELEVATOR DEFLECTION PCT", "ELEVATOR_SET", 0.05, -1.0))
+            }
             "AILERONS_LEFT" | "AILERON_LEFT" => Some((
                 "AILERON LEFT DEFLECTION PCT",
                 "AILERON_SET",
                 -self.aileron_step_or_default(),
+                1.0,
             )),
             "AILERONS_RIGHT" | "AILERON_RIGHT" => Some((
                 "AILERON LEFT DEFLECTION PCT",
                 "AILERON_SET",
                 self.aileron_step_or_default(),
+                1.0,
             )),
-            "RUDDER_LEFT" => Some(("RUDDER DEFLECTION PCT", "RUDDER_SET", -0.05)),
-            "RUDDER_RIGHT" => Some(("RUDDER DEFLECTION PCT", "RUDDER_SET", 0.05)),
+            "RUDDER_LEFT" => Some(("RUDDER DEFLECTION PCT", "RUDDER_SET", -0.05, 1.0)),
+            "RUDDER_RIGHT" => Some(("RUDDER DEFLECTION PCT", "RUDDER_SET", 0.05, 1.0)),
             _ => None,
         };
-        if let Some((input, event, increment)) = step {
+        if let Some((input, event, increment, sign)) = step {
             if !value.is_finite() {
                 return Err(Error::Number);
             }
@@ -31,7 +38,8 @@ impl Variables {
             } else {
                 0.0
             };
-            return self.dispatch_event(event, Value::Number((current + increment) * 16383.0));
+            return self
+                .dispatch_event(event, Value::Number(sign * (current + increment) * 16383.0));
         }
         if name == "RUDDER_CENTER" {
             return self.dispatch_event(
@@ -43,8 +51,11 @@ impl Variables {
             return self.dispatch_event("CENTER_AILER_RUDDER", Value::Number(value));
         }
         let controls: &[(&str, f64)] = match name {
+            // FS elevator axis: -16383 full up, +16383 full
+            // down. Internal deflection and yoke Y are
+            // positive with the elevator up / yoke pulled.
             "ELEVATOR_SET" | "AXIS_ELEVATOR_SET" => {
-                &[("YOKE Y POSITION", 1.0), ("ELEVATOR DEFLECTION PCT", 1.0)]
+                &[("YOKE Y POSITION", -1.0), ("ELEVATOR DEFLECTION PCT", -1.0)]
             }
             "AILERON_SET" | "AXIS_AILERONS_SET" => &[
                 ("YOKE X POSITION", 1.0),
@@ -780,7 +791,20 @@ impl Variables {
             "XPNDR_SET" | "XPNDR_IDENT_TOGGLE" | "XPNDR_IDENT_ON" | "XPNDR_IDENT_OFF" => {
                 self.transponder_event(name, value)
             }
-            "PARKING_BRAKES" => self.toggle("BRAKE PARKING POSITION"),
+            "PARKING_BRAKES" => {
+                let active = self.toggle_boolean("BRAKE PARKING POSITION")?;
+                self.set_number("BRAKE PARKING INDICATOR", "bool", f64::from(active));
+                Ok(())
+            }
+            "PARKING_BRAKE_SET" => {
+                if !value.is_finite() {
+                    return Err(Error::Number);
+                }
+                let active = value != 0.0;
+                self.set_number("BRAKE PARKING POSITION", "bool", f64::from(active));
+                self.set_number("BRAKE PARKING INDICATOR", "bool", f64::from(active));
+                Ok(())
+            }
             "SPOILERS_ARM_TOGGLE" => self.toggle("SPOILERS ARMED"),
             "SPOILERS_ARM_ON" | "SPOILERS_ARM_OFF" | "SPOILERS_ARM_SET" => {
                 if !value.is_finite() {
