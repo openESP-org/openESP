@@ -188,12 +188,21 @@ impl App {
                 .and_then(|value| value.number().ok())
                 .unwrap_or(f64::NAN)
         };
+        let read_l = |variables: &mut Variables, name: &str| -> f64 {
+            variables
+                .read(&Reference::new('L', name, Some("number")))
+                .ok()
+                .and_then(|value| value.number().ok())
+                .unwrap_or(f64::NAN)
+        };
         let v = &mut self.variables;
         eprintln!(
             "systems t={at:.0} batt={:.0} mainV={:.1} avionicsV={:.1} apuRpm={:.0} apuGen={:.0} extPwr={:.0} \
              N1={:.1}/{:.1} N2={:.1}/{:.1} fuelGal={:.0} hydPsi={:.0} iasKt={:.0} altFt={:.0} hdg={:.0} \
              vsFpm={:.0} thr={:.0}/{:.0} apMaster={:.0} hdgHold={:.0} altHold={:.0} spdHold={:.0} athr={:.0} \
-             gear={:.2} flaps={:.2} parkBrake={:.0} lights={:.0}",
+             gear={:.2} flaps={:.2} parkBrake={:.0} lights={:.0} \
+             elecAc1={:.0} elecAcEss={:.0} elecDc1={:.0} elecDcEss={:.0} elecDcHot1={:.0} \
+             bat1V={:.1} bat2V={:.1} apuN={:.0}",
             read(v, "ELECTRICAL MASTER BATTERY", "bool"),
             read(v, "ELECTRICAL MAIN BUS VOLTAGE", "volts"),
             read(v, "ELECTRICAL AVIONICS BUS VOLTAGE", "volts"),
@@ -221,6 +230,14 @@ impl App {
             read(v, "FLAPS HANDLE PERCENT", "percent over 100"),
             read(v, "BRAKE PARKING POSITION", "percent over 100"),
             read(v, "LIGHT STATES", "flags"),
+            read_l(v, "A32NX_ELEC_AC_1_BUS_IS_POWERED"),
+            read_l(v, "A32NX_ELEC_AC_ESS_BUS_IS_POWERED"),
+            read_l(v, "A32NX_ELEC_DC_1_BUS_IS_POWERED"),
+            read_l(v, "A32NX_ELEC_DC_ESS_BUS_IS_POWERED"),
+            read_l(v, "A32NX_ELEC_DC_HOT_1_BUS_IS_POWERED"),
+            read_l(v, "A32NX_ELEC_BAT_1_POTENTIAL"),
+            read_l(v, "A32NX_ELEC_BAT_2_POTENTIAL"),
+            read_l(v, "A32NX_APU_N"),
         );
         let text = |variables: &mut Variables, category, name: &str| -> String {
             match variables.read(&Reference::new(category, name, Some("string"))) {
@@ -631,7 +648,16 @@ impl App {
                     }
                     let window = self.window.as_ref().context("window is absent")?;
                     window.set_title(&format!("openESP - {}", aircraft.title));
-                    self.instruments = instruments::Instruments::load(&mut aircraft);
+                    // Apron L vars (A32NX_START_STATE and friends)
+                    // must exist before WASM guests construct;
+                    // they are applied again with the rest of
+                    // the aircraft setup below.
+                    for (category, name, unit, value) in &aircraft.initial_variables {
+                        self.variables
+                            .set(*category, name, unit.as_deref(), value.clone());
+                    }
+                    self.instruments =
+                        instruments::Instruments::load(&mut aircraft, &self.variables);
                     self.gamepad.set_aircraft(&aircraft.title);
                     let scene = if let Some(airport) = &self.arguments.scenery_airport {
                         scenery::airport_scene(

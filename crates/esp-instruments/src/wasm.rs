@@ -11,8 +11,9 @@
 
 use crate::{Canvas, VarBank, VarStore, VarValue, calculator};
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use wasmtime::{
     Caller, Config, Engine, ExternType, Instance, Linker, Memory, Module, Ref, Store, StoreLimits,
     StoreLimitsBuilder, Val,
@@ -21,16 +22,27 @@ use wasmtime_wasi::preview1::WasiP1Ctx;
 use wasmtime_wasi::{DirPerms, FilePerms, WasiCtxBuilder};
 
 pub mod service {
+    // PANEL_SERVICE ids, verified against the FBW modules'
+    // gauge callbacks: every module constructs on 2, the C++
+    // modules update on 10 and shut down on 12, systems
+    // tears down on 13. The enum is not zero based and draw
+    // comes before update:
+    //   2/3 install, 4/5 initialize, 6/7 draw,
+    //   10/11 update, 12/13 kill.
+    // Sending 12/13 as draw killed systems every live frame:
+    // it unregistered its CommBus listener, closed
+    // SimConnect and trapped in its executor on the next
+    // dispatch, while a probe drawing once stayed clean.
     pub const PRE_INSTALL: i32 = 2;
     pub const POST_INSTALL: i32 = 3;
     pub const PRE_INITIALIZE: i32 = 4;
     pub const POST_INITIALIZE: i32 = 5;
+    pub const PRE_DRAW: i32 = 6;
+    pub const POST_DRAW: i32 = 7;
     pub const PRE_UPDATE: i32 = 10;
     pub const POST_UPDATE: i32 = 11;
-    pub const PRE_DRAW: i32 = 12;
-    pub const POST_DRAW: i32 = 13;
-    pub const PRE_KILL: i32 = 14;
-    pub const POST_KILL: i32 = 15;
+    pub const PRE_KILL: i32 = 12;
+    pub const POST_KILL: i32 = 13;
 }
 
 #[derive(Clone, Debug)]
@@ -44,9 +56,47 @@ struct Datum {
 struct Request {
     request_id: i32,
     define_id: i32,
+    /// Client data area id for client requests, 0 otherwise.
+    client_id: i32,
     period: i32,
+    flags: i32,
     client_data: bool,
+    last_sent: Option<f64>,
+    last_payload: Vec<u8>,
 }
+
+/// Named client data areas shared by every WASM module in one
+/// aircraft, as in SimConnect: fbw.wasm creates the ELAC, FAC,
+/// FADEC and FMGC areas and another module (or the same module
+/// through a second definition) reads them by name. Areas are
+/// zero filled until set, which is the sane default a reader
+/// gets before any writer runs.
+#[derive(Debug, Default)]
+pub struct ClientDataHub {
+    areas: HashMap<String, Vec<u8>>,
+}
+
+impl ClientDataHub {
+    pub fn new() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self::default()))
+    }
+
+    pub fn area_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.areas.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    fn ensure(&mut self, name: &str, size: usize) -> &mut Vec<u8> {
+        let area = self.areas.entry(name.to_owned()).or_default();
+        if area.len() < size {
+            area.resize(size, 0);
+        }
+        area
+    }
+}
+
+pub type SharedClientData = Arc<Mutex<ClientDataHub>>;
 
 pub struct HostState {
     pub bank: VarBank,
@@ -57,17 +107,24 @@ pub struct HostState {
     aircraft_vars: Vec<String>,
     units: Vec<String>,
     definitions: HashMap<i32, Vec<Datum>>,
-    client_definitions: HashMap<i32, Vec<(i32, i32)>>,
-    client_data: HashMap<i32, Vec<u8>>,
-    client_names: HashMap<String, i32>,
+    /// Client definition id to (offset, size, datum id) slices.
+    client_definitions: HashMap<i32, Vec<(i32, i32, i32)>>,
+    client_hub: SharedClientData,
+    /// Client data id to area name, this module's mapping.
+    client_names: HashMap<i32, String>,
     requests: Vec<Request>,
     event_names: HashMap<i32, String>,
     system_events: Vec<(i32, String)>,
-    commbus: HashMap<String, i32>,
+    /// CommBus name to (callback table index, guest context).
+    commbus: HashMap<String, (i32, i32)>,
     pub commbus_calls: Vec<(String, Vec<u8>)>,
     dispatch_callback: Option<(i32, i32)>,
     dispatch_open_sent: bool,
     system_events_sent: Vec<i32>,
+    /// Payloads waiting for SimConnect_GetNextDispatch polling.
+    dispatch_queue: VecDeque<Vec<u8>>,
+    /// Guest buffer polling payloads are copied into.
+    poll_buffer: Option<(i32, i32)>,
     nvg_color: [u8; 4],
     nvg_path: Vec<(f32, f32, f32, f32)>,
     wasi: WasiP1Ctx,
@@ -87,6 +144,7 @@ pub struct WasmModule {
     instance: Instance,
     gauge: Option<String>,
     time: f64,
+    last_dt: f64,
     scratch: Option<(i32, i32)>,
     pub name: String,
 }
@@ -105,6 +163,33 @@ impl WasmModule {
         gauge: Option<&str>,
         width: u32,
         height: u32,
+    ) -> Result<(Self, LoadReport)> {
+        Self::load_shared(
+            bytes,
+            name,
+            package_dir,
+            gauge,
+            width,
+            height,
+            ClientDataHub::new(),
+            VarBank::new(),
+        )
+    }
+
+    /// Load with a client data hub shared with the other modules
+    /// of the same aircraft and a bank seeded before install:
+    /// guests read start state L vars while constructing, so
+    /// syncing only on first update is too late.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_shared(
+        bytes: &[u8],
+        name: &str,
+        package_dir: &Path,
+        gauge: Option<&str>,
+        width: u32,
+        height: u32,
+        client_hub: SharedClientData,
+        bank: VarBank,
     ) -> Result<(Self, LoadReport)> {
         let mut config = Config::new();
         config.consume_fuel(true);
@@ -133,7 +218,7 @@ impl WasmModule {
                 .context("preopen package directory")?;
         }
         let state = HostState {
-            bank: VarBank::new(),
+            bank,
             canvas: Canvas::new(width.max(1), height.max(1)),
             log: Vec::new(),
             traps: Vec::new(),
@@ -142,7 +227,7 @@ impl WasmModule {
             units: Vec::new(),
             definitions: HashMap::new(),
             client_definitions: HashMap::new(),
-            client_data: HashMap::new(),
+            client_hub,
             client_names: HashMap::new(),
             requests: Vec::new(),
             event_names: HashMap::new(),
@@ -152,6 +237,8 @@ impl WasmModule {
             dispatch_callback: None,
             dispatch_open_sent: false,
             system_events_sent: Vec::new(),
+            dispatch_queue: VecDeque::new(),
+            poll_buffer: None,
             nvg_color: [255, 255, 255, 255],
             nvg_path: Vec::new(),
             wasi: wasi.build_p1(),
@@ -202,6 +289,7 @@ impl WasmModule {
             instance,
             gauge,
             time: 0.0,
+            last_dt: 0.016,
             scratch: None,
             name: name.to_owned(),
         };
@@ -244,8 +332,32 @@ impl WasmModule {
     }
 
     pub fn update(&mut self, dt: f64) -> Result<()> {
+        let dt = if dt.is_finite() && dt > 0.0 {
+            dt
+        } else {
+            0.016
+        };
         self.time += dt;
+        self.last_dt = dt;
         self.store.set_fuel(200_000_000)?;
+        // The guest clock: systems modules derive their step
+        // from E:SIMULATION TIME deltas and ANIMATION DELTA
+        // TIME. The app syncs E vars at the start of the frame,
+        // the host advances them by dt here, so a probe with an
+        // empty bank still ticks and a live frame ticks once.
+        {
+            let bank = &mut self.store.data_mut().bank;
+            bank.set_clean(
+                'A',
+                "ANIMATION DELTA TIME",
+                Some("seconds"),
+                VarValue::Number(dt),
+            );
+            for name in ["SIMULATION TIME", "ABSOLUTE TIME"] {
+                let now = bank.number('E', name) + dt;
+                bank.set_clean('E', name, Some("seconds"), VarValue::Number(now));
+            }
+        }
         self.deliver_dispatch()?;
         if let Some(gauge) = self.gauge.clone() {
             if self.has(&format!("{gauge}_gauge_update")) {
@@ -254,10 +366,17 @@ impl WasmModule {
                     &[Val::I64(1), Val::F32((dt as f32).to_bits())],
                 )?;
             } else if self.has(&format!("{gauge}_gauge_callback")) {
+                // sGaugeUpdateData is a single f64 delta_time.
+                // Passing null left guests with a zero step: they
+                // installed, dispatched and never advanced.
+                let data = self.scratch(64).unwrap_or(0);
+                if data != 0 {
+                    let _ = self.write_f64(data, dt);
+                }
                 for service_id in [service::PRE_UPDATE, service::POST_UPDATE] {
                     self.call(
                         &format!("{gauge}_gauge_callback"),
-                        &[Val::I64(1), Val::I32(service_id), Val::I32(0)],
+                        &[Val::I64(1), Val::I32(service_id), Val::I32(data)],
                     )?;
                 }
             }
@@ -281,14 +400,20 @@ impl WasmModule {
         };
         let data = self.scratch(64).unwrap_or(0);
         if data != 0 {
+            // sGaugeDrawData: f32 mouse_x, f32 mouse_y, f64
+            // delta_time, u32 winWidth, winHeight, fbWidth,
+            // fbHeight. The delta slot used to carry accumulated
+            // time, so a live module integrating on PRE_DRAW got
+            // a step of 1, 2, 3... seconds and trapped on the
+            // next dispatch, while a probe drawing once stayed
+            // clean.
             let _ = self.write_f32(data, -1.0);
             let _ = self.write_f32(data + 4, -1.0);
-            let _ = self.write_f64(data + 8, self.time);
-            let _ = self.write_f32(data + 16, 0.016);
-            let _ = self.write_i32(data + 20, width);
-            let _ = self.write_i32(data + 24, height);
-            let _ = self.write_i32(data + 28, width);
-            let _ = self.write_i32(data + 32, height);
+            let _ = self.write_f64(data + 8, self.last_dt);
+            let _ = self.write_i32(data + 16, width);
+            let _ = self.write_i32(data + 20, height);
+            let _ = self.write_i32(data + 24, width);
+            let _ = self.write_i32(data + 28, height);
         }
         if let Some(gauge) = self.gauge.clone() {
             if self.has(&format!("{gauge}_gauge_draw")) {
@@ -352,6 +477,90 @@ impl WasmModule {
 
     pub fn state(&mut self) -> &mut HostState {
         self.store.data_mut()
+    }
+
+    /// CommBus names this module registered a callback for.
+    pub fn commbus_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.store.data().commbus.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Deliver a CommBus message to this module's registered
+    /// callback, if any. Returns false when not registered.
+    /// The payload is NUL terminated in guest memory and the
+    /// size excludes the terminator, matching a JS
+    /// COMM_BUS_WASM_CALLBACK string payload.
+    pub fn deliver_commbus(&mut self, name: &str, payload: &[u8]) -> Result<bool> {
+        let Some((callback_index, context)) = self.store.data().commbus.get(name).copied() else {
+            return Ok(false);
+        };
+        self.store.set_fuel(200_000_000)?;
+        let table = self
+            .instance
+            .get_table(&mut self.store, "__indirect_function_table")
+            .context("commbus callback set but no indirect function table")?;
+        let Some(Ref::Func(Some(func))) = table.get(&mut self.store, callback_index as u64) else {
+            bail!("commbus callback index {callback_index} is not a function");
+        };
+        let ptr = self.scratch(payload.len() as i32 + 1)?;
+        let memory = self.memory()?;
+        memory.write(&mut self.store, ptr as usize, payload)?;
+        memory.write(&mut self.store, ptr as usize + payload.len(), &[0])?;
+        let mut results = vec![Val::I32(0); func.ty(&self.store).results().len()];
+        // Callback shape is (buffer, size, context). The
+        // context is the guest closure pointer passed to
+        // fsCommBusRegister; passing zero crashes the closure.
+        let params = func.ty(&self.store).params().len();
+        let args: Vec<Val> = match params {
+            0 => Vec::new(),
+            1 => vec![Val::I32(ptr)],
+            2 => vec![Val::I32(ptr), Val::I32(payload.len() as i32)],
+            _ => vec![
+                Val::I32(ptr),
+                Val::I32(payload.len() as i32),
+                Val::I32(context),
+            ],
+        };
+        func.call(&mut self.store, &args, &mut results)
+            .with_context(|| format!("commbus callback {name}"))?;
+        Ok(true)
+    }
+
+    /// Data definitions and client areas, for probe output.
+    pub fn debug_definitions(&self) -> Vec<String> {
+        let state = self.store.data();
+        let mut lines: Vec<String> = state
+            .definitions
+            .iter()
+            .map(|(id, datums)| {
+                let names: Vec<_> = datums
+                    .iter()
+                    .map(|datum| {
+                        format!("{} ({}) type {}", datum.name, datum.unit, datum.data_type)
+                    })
+                    .collect();
+                format!("definition {id}: {}", names.join(", "))
+            })
+            .collect();
+        lines.sort();
+        for (id, slices) in &state.client_definitions {
+            lines.push(format!("client definition {id}: {slices:?}"));
+        }
+        for (id, name) in &state.client_names {
+            lines.push(format!("client data {id}: {name}"));
+        }
+        for request in &state.requests {
+            lines.push(format!(
+                "request {} define {} client {} period {} flags {}",
+                request.request_id,
+                request.define_id,
+                request.client_id,
+                request.period,
+                request.flags
+            ));
+        }
+        lines
     }
 
     fn has(&mut self, name: &str) -> bool {
@@ -422,24 +631,33 @@ impl WasmModule {
     }
 
     fn deliver_dispatch(&mut self) -> Result<()> {
-        let Some((callback_index, dispatch_context)) = self.store.data().dispatch_callback else {
-            return Ok(());
-        };
-        let requests = self.store.data().requests.clone();
+        // Build payloads whether or not a dispatch callback is
+        // registered: fbw, fadec, extra-backend and terronnd
+        // poll with SimConnect_GetNextDispatch and never call
+        // SimConnect_CallDispatch, so gating delivery on the
+        // callback starved every polling module of data.
+        let mut requests = self.store.data().requests.clone();
         let system_events = self.store.data().system_events.clone();
         let mut payloads: Vec<Vec<u8>> = Vec::new();
         if !self.store.data().dispatch_open_sent {
             // SIMCONNECT_RECV_OPEN must arrive before data or
             // events; guests initialize their handler tables on
             // it and trap on uninitialized entries without it.
-            let mut buf = vec![0u8; 24 + 256 + 32];
+            // Same RECV_OPEN shape the SimConnect server sends:
+            // name, application version, SimConnect version for
+            // protocol 6, two reserved words.
+            let mut buf = vec![0u8; 12 + 256 + 40];
             let total = buf.len() as i32;
             put_i32(&mut buf, 0, total);
             put_i32(&mut buf, 4, 6);
             put_i32(&mut buf, 8, 2);
             buf[12..19].copy_from_slice(b"openESP");
-            put_i32(&mut buf, 12 + 256, 1);
-            put_i32(&mut buf, 12 + 256 + 16, 6);
+            for (index, value) in [0, 1, 0, 0, 12, 2, 282174, 999, 0, 0]
+                .into_iter()
+                .enumerate()
+            {
+                put_i32(&mut buf, 12 + 256 + index * 4, value);
+            }
             payloads.push(buf);
             self.store.data_mut().dispatch_open_sent = true;
         }
@@ -448,6 +666,7 @@ impl WasmModule {
                 continue;
             }
             self.store.data_mut().system_events_sent.push(*event_id);
+            // SIMCONNECT_RECV_EVENT: group, event, data.
             let mut buf = vec![0u8; 24];
             put_i32(&mut buf, 0, 24);
             put_i32(&mut buf, 4, 6);
@@ -455,20 +674,60 @@ impl WasmModule {
             put_i32(&mut buf, 16, *event_id);
             payloads.push(buf);
         }
-        for request in &requests {
+        for request in &mut requests {
             if request.period == 0 {
+                continue;
+            }
+            // Period SECOND (4) delivers at 1 Hz, not per frame.
+            // Client period ON_SET (3) is handled by the changed
+            // check below.
+            if request.period == 4 && request.last_sent.is_some_and(|last| self.time - last < 1.0) {
                 continue;
             }
             let state = self.store.data_mut();
             let mut data: Vec<u8> = Vec::new();
             let define_count;
             if request.client_data {
-                data = state
-                    .client_data
+                let area_name = state
+                    .client_names
+                    .get(&request.client_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let area = state
+                    .client_hub
+                    .lock()
+                    .unwrap()
+                    .areas
+                    .get(&area_name)
+                    .cloned()
+                    .unwrap_or_default();
+                let slices = state
+                    .client_definitions
                     .get(&request.define_id)
                     .cloned()
                     .unwrap_or_default();
-                define_count = 1;
+                if slices.is_empty() {
+                    // No definition: the whole area is the datum.
+                    data = area;
+                    define_count = 1;
+                } else {
+                    define_count = slices.len() as i32;
+                    for (offset, size, datum_id) in &slices {
+                        if request.flags & 2 != 0 {
+                            data.extend_from_slice(&datum_id.to_le_bytes());
+                        }
+                        let start = (*offset).max(0) as usize;
+                        let size = (*size).max(0) as usize;
+                        let mut field = vec![0u8; size];
+                        if let Some(source) = area.get(start..start + size) {
+                            field.copy_from_slice(source);
+                        } else if start < area.len() {
+                            let count = area.len() - start;
+                            field[..count].copy_from_slice(&area[start..]);
+                        }
+                        data.extend_from_slice(&field);
+                    }
+                }
             } else {
                 let datums = state
                     .definitions
@@ -476,13 +735,20 @@ impl WasmModule {
                     .cloned()
                     .unwrap_or_default();
                 define_count = datums.len() as i32;
-                for datum in &datums {
+                for (index, datum) in datums.iter().enumerate() {
+                    if request.flags & 2 != 0 {
+                        data.extend_from_slice(&(index as i32).to_le_bytes());
+                    }
                     let (category, var) = split_datum(&datum.name);
                     let value = state
                         .bank
                         .get(category, &var, Some(&datum.unit))
                         .map(|value| value.number())
                         .unwrap_or(0.0);
+                    // A NaN in the registry must not reach the
+                    // guest: enum and bool conversions on NaN
+                    // are how a data read turns into unreachable.
+                    let value = if value.is_finite() { value } else { 0.0 };
                     match datum.data_type {
                         1 => data.extend_from_slice(&(value as i32).to_le_bytes()),
                         2 => data.extend_from_slice(&(value as i64).to_le_bytes()),
@@ -504,42 +770,69 @@ impl WasmModule {
                             field[..count].copy_from_slice(&bytes[..count]);
                             data.extend_from_slice(&field);
                         }
+                        // INITPOSITION, LATLONALT and XYZ are
+                        // fixed structs; short payloads shift
+                        // every following datum.
+                        12 => data.extend_from_slice(&[0u8; 56]),
+                        15 | 16 => {
+                            data.extend_from_slice(&value.to_le_bytes());
+                            data.extend_from_slice(&[0u8; 16]);
+                        }
                         _ => data.extend_from_slice(&value.to_le_bytes()),
                     }
                 }
             }
-            // SIMCONNECT_RECV_SIMOBJECT_DATA has dwObjectID at
-            // 16 and data at 40; RECV_CLIENT_DATA drops the
-            // object id, data at 36.
-            let header = if request.client_data {
-                36usize
-            } else {
-                40usize
-            };
-            let mut buf = vec![0u8; header + data.len()];
+            // Changed-only and client ON_SET requests deliver
+            // once, then only when the payload moves.
+            let changed_only =
+                request.flags & 1 != 0 || (request.client_data && request.period == 3);
+            if changed_only && request.last_sent.is_some() && request.last_payload == data {
+                continue;
+            }
+            request.last_sent = Some(self.time);
+            request.last_payload = data.clone();
+            // Both RECV_SIMOBJECT_DATA and RECV_CLIENT_DATA put
+            // data at offset 40: request, object or client id,
+            // define, flags, entry, out of, define count. The
+            // client header used to be 36 bytes, shifting every
+            // client datum by one word.
+            let mut buf = vec![0u8; 40 + data.len()];
             let total = buf.len() as i32;
             put_i32(&mut buf, 0, total);
             put_i32(&mut buf, 4, 6);
             put_i32(&mut buf, 8, if request.client_data { 16 } else { 8 });
             put_i32(&mut buf, 12, request.request_id);
-            if request.client_data {
-                put_i32(&mut buf, 16, request.define_id);
-                put_i32(&mut buf, 32, define_count);
-            } else {
-                put_i32(&mut buf, 20, request.define_id);
-                put_i32(&mut buf, 36, define_count);
-            }
-            buf[header..].copy_from_slice(&data);
+            put_i32(
+                &mut buf,
+                16,
+                if request.client_data {
+                    request.client_id
+                } else {
+                    0
+                },
+            );
+            put_i32(&mut buf, 20, request.define_id);
+            put_i32(&mut buf, 24, request.flags);
+            put_i32(&mut buf, 28, 1);
+            put_i32(&mut buf, 32, 1);
+            put_i32(&mut buf, 36, define_count);
+            buf[40..].copy_from_slice(&data);
             payloads.push(buf);
         }
         // Period ONCE (1) requests deliver a single dispatch.
-        self.store
-            .data_mut()
-            .requests
-            .retain(|request| request.period != 1);
+        requests.retain(|request| request.period != 1);
+        self.store.data_mut().requests = requests;
         if payloads.is_empty() {
             return Ok(());
         }
+        let Some((callback_index, dispatch_context)) = self.store.data().dispatch_callback else {
+            // Polling module: queue for GetNextDispatch and make
+            // sure the guest buffer can hold the largest payload.
+            let largest = payloads.iter().map(Vec::len).max().unwrap_or(0) as i32;
+            self.ensure_poll_buffer(largest)?;
+            self.store.data_mut().dispatch_queue.extend(payloads);
+            return Ok(());
+        };
         let table = self
             .instance
             .get_table(&mut self.store, "__indirect_function_table")
@@ -548,6 +841,17 @@ impl WasmModule {
             bail!("dispatch callback index {callback_index} is not a function");
         };
         for payload in payloads {
+            if std::env::var_os("OPENESP_WASM_TRACE").is_some() {
+                eprintln!(
+                    "wasm trace dispatch id {} size {} request {} data {:?}",
+                    i32::from_le_bytes(payload[8..12].try_into().unwrap()),
+                    payload.len(),
+                    i32::from_le_bytes(payload[12..16].try_into().unwrap()),
+                    payload
+                        .get(40..48)
+                        .map(|bytes| f64::from_le_bytes(bytes.try_into().unwrap()))
+                );
+            }
             let ptr = self.scratch(payload.len().max(64) as i32)?;
             let memory = self.memory()?;
             memory.write(&mut self.store, ptr as usize, &payload)?;
@@ -565,6 +869,22 @@ impl WasmModule {
         }
         Ok(())
     }
+
+    fn ensure_poll_buffer(&mut self, size: i32) -> Result<()> {
+        if let Some((_, capacity)) = self.store.data().poll_buffer
+            && capacity >= size
+        {
+            return Ok(());
+        }
+        let Some(malloc) = self.instance.get_func(&mut self.store, "malloc") else {
+            bail!("wasm module exports no malloc for dispatch payloads");
+        };
+        let mut results = [Val::I32(0)];
+        malloc.call(&mut self.store, &[Val::I32(size.max(64))], &mut results)?;
+        let ptr = results[0].unwrap_i32();
+        self.store.data_mut().poll_buffer = Some((ptr, size.max(64)));
+        Ok(())
+    }
 }
 
 fn put_i32(buf: &mut [u8], offset: usize, value: i32) {
@@ -578,7 +898,29 @@ fn split_datum(name: &str) -> (char, String) {
     {
         return (category.chars().next().unwrap(), rest.to_owned());
     }
-    ('A', trimmed.to_owned())
+    // SimConnect datum names carry no category prefix, and the
+    // clock datums are E variables in the bank. Reading
+    // SIMULATION TIME as an A variable gave a constant zero:
+    // changed-only requests delivered once, the guest step was
+    // zero and systems never advanced or wrote electrical
+    // L vars, live or in the probe.
+    let category = match trimmed.to_ascii_uppercase().as_str() {
+        "SIMULATION TIME"
+        | "ABSOLUTE TIME"
+        | "ZULU TIME"
+        | "LOCAL TIME"
+        | "TIME OF DAY"
+        | "ZULU DAY OF MONTH"
+        | "ZULU MONTH OF YEAR"
+        | "ZULU DAY OF YEAR"
+        | "ZULU YEAR"
+        | "LOCAL DAY OF MONTH"
+        | "LOCAL MONTH OF YEAR"
+        | "LOCAL DAY OF YEAR"
+        | "LOCAL YEAR" => 'E',
+        _ => 'A',
+    };
+    (category, trimmed.to_owned())
 }
 
 fn read_cstring(caller: &mut Caller<'_, HostState>, ptr: i32) -> String {
@@ -661,6 +1003,27 @@ fn dispatch(
             _ => Val::I32(0),
         };
     }
+    if std::env::var_os("OPENESP_WASM_TRACE").is_some() {
+        let mut line = format!("wasm trace {name}");
+        for (index, arg) in args.iter().enumerate() {
+            match arg {
+                Val::I32(value) => line.push_str(&format!(" [{index}]={value}")),
+                Val::I64(value) => line.push_str(&format!(" [{index}]={value}")),
+                Val::F32(value) => line.push_str(&format!(" [{index}]={}", f32::from_bits(*value))),
+                Val::F64(value) => line.push_str(&format!(" [{index}]={}", f64::from_bits(*value))),
+                _ => {}
+            }
+        }
+        // String arguments are the interesting ones: variable
+        // names, calculator code, CommBus topics.
+        for index in 0..args.len().min(4) {
+            let text = read_cstring(caller, arg_i32(args, index));
+            if text.len() > 2 && text.chars().all(|ch| ch.is_ascii_graphic() || ch == ' ') {
+                line.push_str(&format!(" str[{index}]={text:?}"));
+            }
+        }
+        eprintln!("{line}");
+    }
     match name {
         "commit_pages" => set_result(results, Val::I32(0)),
         "register_named_variable" => {
@@ -685,6 +1048,7 @@ fn dispatch(
                 .cloned()
                 .map(|var| state.bank.number('L', &var))
                 .unwrap_or(0.0);
+            let value = if value.is_finite() { value } else { 0.0 };
             set_result(results, Val::F64(value.to_bits()));
         }
         "set_named_variable_value" | "set_named_variable_typed_value" => {
@@ -742,6 +1106,7 @@ fn dispatch(
                         .unwrap_or(0.0)
                 })
                 .unwrap_or(0.0);
+            let value = if value.is_finite() { value } else { 0.0 };
             set_result(results, Val::F64(value.to_bits()));
         }
         "execute_calculator_code" => {
@@ -778,18 +1143,26 @@ fn dispatch(
                 .note(format!("{name} recorded, key handlers not dispatched yet"));
         }
         "fsCommBusRegister" => {
+            // Register(name, callback, context) returns bool.
+            // Returning 0 read as failure: FBW systems
+            // unregistered its failure listener at install,
+            // closed SimConnect on the next update and trapped
+            // in the executor.
             let bus = read_cstring(caller, arg_i32(args, 0));
-            caller.data_mut().commbus.insert(bus, arg_i32(args, 1));
-            set_result(results, Val::I32(0));
+            caller
+                .data_mut()
+                .commbus
+                .insert(bus, (arg_i32(args, 1), arg_i32(args, 2)));
+            set_result(results, Val::I32(1));
         }
         "fsCommBusUnregister" => {
             let bus = read_cstring(caller, arg_i32(args, 0));
             caller.data_mut().commbus.remove(&bus);
-            set_result(results, Val::I32(0));
+            set_result(results, Val::I32(1));
         }
         "fsCommBusUnregisterAll" => {
             caller.data_mut().commbus.clear();
-            set_result(results, Val::I32(0));
+            set_result(results, Val::I32(1));
         }
         "fsCommBusCall" => {
             let bus = read_cstring(caller, arg_i32(args, 0));
@@ -797,7 +1170,7 @@ fn dispatch(
             let state = caller.data_mut();
             state.note(format!("commbus call {bus} {} bytes", payload.len()));
             state.commbus_calls.push((bus, payload));
-            set_result(results, Val::I32(0));
+            set_result(results, Val::I32(1));
         }
         name if name.starts_with("SimConnect_") => simconnect(caller, name, args, results),
         name if name.starts_with("nvg") => nanovg(caller, name, args, results),
@@ -843,11 +1216,20 @@ fn simconnect(caller: &mut Caller<'_, HostState>, name: &str, args: &[Val], resu
             caller.data_mut().definitions.remove(&arg_i32(args, 1));
         }
         "SimConnect_RequestDataOnSimObject" | "SimConnect_RequestDataOnSimObjectType" => {
+            // OnSimObject(handle, request, define, object,
+            // period, flags, origin, interval, limit).
+            // OnSimObjectType(handle, request, define, radius,
+            // type) is a one-shot request.
+            let by_type = name.ends_with("Type");
             let request = Request {
                 request_id: arg_i32(args, 1),
                 define_id: arg_i32(args, 2),
-                period: arg_i32(args, 4),
+                client_id: 0,
+                period: if by_type { 1 } else { arg_i32(args, 4) },
+                flags: if by_type { 0 } else { arg_i32(args, 5) },
                 client_data: false,
+                last_sent: None,
+                last_payload: Vec::new(),
             };
             let state = caller.data_mut();
             state
@@ -889,6 +1271,27 @@ fn simconnect(caller: &mut Caller<'_, HostState>, name: &str, args: &[Val], resu
                             .unwrap_or(0.0),
                         8,
                     ),
+                    5..=11 => {
+                        let size =
+                            [8usize, 32, 64, 128, 256, 260, 256][(datum.data_type - 5) as usize];
+                        let text = payload
+                            .get(offset..offset + size)
+                            .map(|field| {
+                                let end = field
+                                    .iter()
+                                    .position(|byte| *byte == 0)
+                                    .unwrap_or(field.len());
+                                String::from_utf8_lossy(&field[..end]).into_owned()
+                            })
+                            .unwrap_or_default();
+                        state
+                            .bank
+                            .set(category, &var, Some(&datum.unit), VarValue::Text(text));
+                        offset += size;
+                        continue;
+                    }
+                    12 => (0.0, 56),
+                    15 | 16 => (0.0, 24),
                     _ => (
                         payload
                             .get(offset..offset + 8)
@@ -897,9 +1300,11 @@ fn simconnect(caller: &mut Caller<'_, HostState>, name: &str, args: &[Val], resu
                         8,
                     ),
                 };
-                state
-                    .bank
-                    .set(category, &var, Some(&datum.unit), VarValue::Number(value));
+                if value.is_finite() {
+                    state
+                        .bank
+                        .set(category, &var, Some(&datum.unit), VarValue::Number(value));
+                }
                 offset += width;
             }
         }
@@ -911,8 +1316,16 @@ fn simconnect(caller: &mut Caller<'_, HostState>, name: &str, args: &[Val], resu
                 .insert(arg_i32(args, 1), event);
         }
         "SimConnect_TransmitClientEvent" | "SimConnect_TransmitClientEvent_EX1" => {
+            // Transmit(handle, object, event, data, group,
+            // flags); EX1(handle, object, event, group, flags,
+            // data0..data4). Reading the group or flags slot as
+            // the value sent every event with the wrong payload.
             let event_id = arg_i32(args, 2);
-            let value = arg_i32(args, 4);
+            let value = if name.ends_with("EX1") {
+                arg_i32(args, 5)
+            } else {
+                arg_i32(args, 3)
+            };
             let state = caller.data_mut();
             let event = state
                 .event_names
@@ -939,30 +1352,53 @@ fn simconnect(caller: &mut Caller<'_, HostState>, name: &str, args: &[Val], resu
             caller.data_mut().dispatch_callback = Some((arg_i32(args, 1), arg_i32(args, 2)));
         }
         "SimConnect_GetNextDispatch" => {
-            set_result(results, Val::I32(-1));
+            // GetNextDispatch(handle, ppData, pcbData). The
+            // payload stays in the poll buffer until the next
+            // call, as the SDK contract requires.
+            let state = caller.data_mut();
+            let Some(payload) = state.dispatch_queue.pop_front() else {
+                set_result(results, Val::I32(-1));
+                return;
+            };
+            let Some((buffer, capacity)) = state.poll_buffer else {
+                set_result(results, Val::I32(-1));
+                return;
+            };
+            let size = payload.len().min(capacity.max(0) as usize);
+            write_bytes(caller, buffer, &payload[..size]);
+            write_bytes(caller, arg_i32(args, 1), &buffer.to_le_bytes());
+            write_bytes(caller, arg_i32(args, 2), &(size as i32).to_le_bytes());
+            set_result(results, Val::I32(0));
             return;
         }
         "SimConnect_MapClientDataNameToID" => {
-            let area = read_cstring(caller, arg_i32(args, 1));
+            let area = read_cstring(caller, arg_i32(args, 1))
+                .trim()
+                .to_ascii_uppercase();
             caller
                 .data_mut()
                 .client_names
-                .insert(area, arg_i32(args, 2));
+                .insert(arg_i32(args, 2), area);
         }
         "SimConnect_CreateClientData" => {
+            // Create(handle, clientDataID, size, flags). Keep
+            // bytes another module already wrote: creating an
+            // area must not zero a writer that ran first.
             let size = arg_i32(args, 2).max(0) as usize;
-            caller
-                .data_mut()
-                .client_data
-                .insert(arg_i32(args, 1), vec![0u8; size]);
+            let state = caller.data_mut();
+            if let Some(area) = state.client_names.get(&arg_i32(args, 1)).cloned() {
+                state.client_hub.lock().unwrap().ensure(&area, size);
+            }
         }
         "SimConnect_AddToClientDataDefinition" => {
+            // Add(handle, defineID, offset, size, epsilon,
+            // datumID).
             caller
                 .data_mut()
                 .client_definitions
                 .entry(arg_i32(args, 1))
                 .or_default()
-                .push((arg_i32(args, 2), arg_i32(args, 3)));
+                .push((arg_i32(args, 2), arg_i32(args, 3), arg_i32(args, 5)));
         }
         "SimConnect_ClearClientDataDefinition" => {
             caller
@@ -971,15 +1407,20 @@ fn simconnect(caller: &mut Caller<'_, HostState>, name: &str, args: &[Val], resu
                 .remove(&arg_i32(args, 1));
         }
         "SimConnect_RequestClientData" => {
+            // RequestClientData(handle, clientDataID, requestID,
+            // defineID, period, flags, origin, interval, limit).
+            // The define id used to be dropped and the client id
+            // stored in its place, so definitions never sliced.
             let request = Request {
                 request_id: arg_i32(args, 2),
-                define_id: arg_i32(args, 1),
+                define_id: arg_i32(args, 3),
+                client_id: arg_i32(args, 1),
                 period: arg_i32(args, 4),
+                flags: arg_i32(args, 5),
                 client_data: true,
+                last_sent: None,
+                last_payload: Vec::new(),
             };
-            // RequestClientData(handle, clientDataID, requestID,
-            // defineID, period, ...): client data is keyed by
-            // clientDataID here, matching SetClientData.
             let state = caller.data_mut();
             state
                 .requests
@@ -987,11 +1428,44 @@ fn simconnect(caller: &mut Caller<'_, HostState>, name: &str, args: &[Val], resu
             state.requests.push(request);
         }
         "SimConnect_SetClientData" => {
+            // Set(handle, clientDataID, defineID, flags,
+            // reserved, unitSize, data). With a definition the
+            // payload is the definition slices in order, written
+            // at their offsets; without one it is the whole area.
             let payload = read_bytes(caller, arg_i32(args, 6), arg_i32(args, 5));
-            caller
-                .data_mut()
-                .client_data
-                .insert(arg_i32(args, 1), payload);
+            let state = caller.data_mut();
+            let Some(area_name) = state.client_names.get(&arg_i32(args, 1)).cloned() else {
+                set_result(results, Val::I32(0));
+                return;
+            };
+            let slices = state
+                .client_definitions
+                .get(&arg_i32(args, 2))
+                .cloned()
+                .unwrap_or_default();
+            let mut hub = state.client_hub.lock().unwrap();
+            if slices.is_empty() {
+                let area = hub.ensure(&area_name, payload.len());
+                area[..payload.len()].copy_from_slice(&payload);
+            } else {
+                let total = slices
+                    .iter()
+                    .map(|(offset, size, _)| (*offset).max(0) as usize + (*size).max(0) as usize)
+                    .max()
+                    .unwrap_or(0);
+                let area = hub.ensure(&area_name, total);
+                let mut cursor = 0usize;
+                for (offset, size, _) in &slices {
+                    let size = (*size).max(0) as usize;
+                    let start = (*offset).max(0) as usize;
+                    if let Some(source) = payload.get(cursor..cursor + size)
+                        && start + size <= area.len()
+                    {
+                        area[start..start + size].copy_from_slice(source);
+                    }
+                    cursor += size;
+                }
+            }
         }
         other => {
             caller
@@ -1090,7 +1564,7 @@ mod tests {
         (drop (call $calc (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 0)))
         (call $set (global.get $id)
           (f64.add (call $get (global.get $id)) (f64.const 1)))))
-    (if (i32.eq (local.get 1) (i32.const 12))
+    (if (i32.eq (local.get 1) (i32.const 6))
       (then
         (call $begin (i32.const 1) (f32.const 256) (f32.const 256) (f32.const 1))
         (call $color (i32.const 1) (f32.const 0) (f32.const 0.2) (f32.const 0.6) (f32.const 1))
@@ -1203,6 +1677,201 @@ mod tests {
         module.update(0.016).unwrap();
         // RECV_OPEN (2) once, then SIMOBJECT_DATA (8) per update.
         assert_eq!(module.state().bank.number('L', "DISPATCH_SEEN"), 18.0);
+    }
+
+    #[test]
+    fn draw_and_update_carry_delta_not_accumulated_time() {
+        // Regression: sGaugeDrawData delta_time carried total
+        // elapsed time, so a live module saw steps of 1, 2, 3
+        // seconds and trapped on the next dispatch. The update
+        // struct pointer was null, a zero step.
+        let wat = r#"(module
+          (import "env" "register_named_variable" (func $reg (param i32) (result i32)))
+          (import "env" "set_named_variable_value" (func $set (param i32 f64)))
+          (memory (export "memory") 1)
+          (global $bump (mut i32) (i32.const 4096))
+          (global $draw (mut i32) (i32.const 0))
+          (global $update (mut i32) (i32.const 0))
+          (func (export "malloc") (param i32) (result i32)
+            (local $ptr i32)
+            (local.set $ptr (global.get $bump))
+            (global.set $bump (i32.add (global.get $bump) (i32.const 256)))
+            (local.get $ptr))
+          (data (i32.const 100) "DRAW_DELTA\00")
+          (data (i32.const 200) "UPDATE_DELTA\00")
+          (func (export "synth_gauge_callback") (param i64 i32 i32) (result i32)
+            (if (i32.eq (local.get 1) (i32.const 2))
+              (then
+                (global.set $draw (call $reg (i32.const 100)))
+                (global.set $update (call $reg (i32.const 200)))))
+            (if (i32.eq (local.get 1) (i32.const 10))
+              (then (call $set (global.get $update)
+                (f64.load (local.get 2)))))
+            (if (i32.eq (local.get 1) (i32.const 6))
+              (then (call $set (global.get $draw)
+                (f64.load (i32.add (local.get 2) (i32.const 8))))))
+            (i32.const 1)))"#;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut module, _) = WasmModule::load(
+            wat.as_bytes(),
+            "delta.wasm",
+            dir.path(),
+            Some("synth"),
+            64,
+            64,
+        )
+        .unwrap();
+        module.update(0.05).unwrap();
+        module.update(0.05).unwrap();
+        module.draw().unwrap();
+        assert_eq!(module.state().bank.number('L', "UPDATE_DELTA"), 0.05);
+        assert_eq!(module.state().bank.number('L', "DRAW_DELTA"), 0.05);
+        // The bank clock ticks with the host step.
+        assert!((module.state().bank.number('E', "SIMULATION TIME") - 0.1).abs() < 1e-9);
+        assert_eq!(
+            module.state().bank.number('A', "ANIMATION DELTA TIME"),
+            0.05
+        );
+    }
+
+    #[test]
+    fn commbus_delivery_reaches_registered_callback() {
+        let wat = r#"(module
+          (import "env" "register_named_variable" (func $reg (param i32) (result i32)))
+          (import "env" "set_named_variable_value" (func $set (param i32 f64)))
+          (import "env" "fsCommBusRegister" (func $bus (param i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (table (export "__indirect_function_table") 2 funcref)
+          (elem (i32.const 1) $callback)
+          (global $bump (mut i32) (i32.const 4096))
+          (global $id (mut i32) (i32.const 0))
+          (func (export "malloc") (param i32) (result i32)
+            (local $ptr i32)
+            (local.set $ptr (global.get $bump))
+            (global.set $bump (i32.add (global.get $bump) (i32.const 256)))
+            (local.get $ptr))
+          (data (i32.const 100) "FBW_FAILURE_UPDATE\00")
+          (data (i32.const 200) "FAILURE_BYTES\00")
+          (func $callback (param i32 i32 i32)
+            (call $set (global.get $id)
+              (f64.add (f64.convert_i32_s (local.get 1))
+                (f64.add (f64.convert_i32_s (i32.load8_u (local.get 0)))
+                  (f64.convert_i32_s (local.get 2))))))
+          (func (export "synth_gauge_callback") (param i64 i32 i32) (result i32)
+            (if (i32.eq (local.get 1) (i32.const 2))
+              (then
+                (global.set $id (call $reg (i32.const 200)))
+                (drop (call $bus (i32.const 100) (i32.const 1) (i32.const 7)))))
+            (i32.const 1)))"#;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut module, _) = WasmModule::load(
+            wat.as_bytes(),
+            "bus.wasm",
+            dir.path(),
+            Some("synth"),
+            64,
+            64,
+        )
+        .unwrap();
+        assert_eq!(module.commbus_names(), ["FBW_FAILURE_UPDATE"]);
+        assert!(module.deliver_commbus("FBW_FAILURE_UPDATE", b"[]").unwrap());
+        // Size 2 plus first byte '[' plus context 7.
+        assert_eq!(module.state().bank.number('L', "FAILURE_BYTES"), 100.0);
+        assert!(!module.deliver_commbus("OTHER", b"[]").unwrap());
+    }
+
+    #[test]
+    fn client_data_shared_between_modules_and_polled() {
+        // Writer creates TEST_AREA and sets one f32 slice at
+        // offset 4. Reader maps the same name under a different
+        // id, requests it and polls GetNextDispatch. The RECV
+        // header is 40 bytes and the datum is the slice, not
+        // the whole area shifted by a word.
+        let header = r#"
+          (import "env" "register_named_variable" (func $reg (param i32) (result i32)))
+          (import "env" "set_named_variable_value" (func $set (param i32 f64)))
+          (import "env" "SimConnect_MapClientDataNameToID" (func $map (param i32 i32 i32) (result i32)))
+          (import "env" "SimConnect_CreateClientData" (func $create (param i32 i32 i32 i32) (result i32)))
+          (import "env" "SimConnect_AddToClientDataDefinition" (func $add (param i32 i32 i32 i32 f32 i32) (result i32)))
+          (import "env" "SimConnect_SetClientData" (func $setdata (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+          (import "env" "SimConnect_RequestClientData" (func $request (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+          (import "env" "SimConnect_GetNextDispatch" (func $next (param i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (global $bump (mut i32) (i32.const 4096))
+          (global $id (mut i32) (i32.const 0))
+          (func (export "malloc") (param i32) (result i32)
+            (local $ptr i32)
+            (local.set $ptr (global.get $bump))
+            (global.set $bump (i32.add (global.get $bump)
+              (i32.and (i32.add (local.get 0) (i32.const 15)) (i32.const -16))))
+            (local.get $ptr))
+          (data (i32.const 100) "TEST_AREA\00")
+          (data (i32.const 200) "CLIENT_VALUE\00")
+        "#;
+        let writer = format!(
+            r#"(module {header}
+          (func (export "synth_gauge_callback") (param i64 i32 i32) (result i32)
+            (if (i32.eq (local.get 1) (i32.const 2))
+              (then
+                (drop (call $map (i32.const 1) (i32.const 100) (i32.const 7)))
+                (drop (call $create (i32.const 1) (i32.const 7) (i32.const 16) (i32.const 0)))
+                (drop (call $add (i32.const 1) (i32.const 3) (i32.const 4) (i32.const 4) (f32.const 0) (i32.const 0)))
+                (f32.store (i32.const 512) (f32.const 42))
+                (drop (call $setdata (i32.const 1) (i32.const 7) (i32.const 3) (i32.const 0) (i32.const 0) (i32.const 4) (i32.const 512)))))
+            (i32.const 1)))"#
+        );
+        let reader = format!(
+            r#"(module {header}
+          (func (export "synth_gauge_callback") (param i64 i32 i32) (result i32)
+            (local $ptr i32)
+            (if (i32.eq (local.get 1) (i32.const 2))
+              (then
+                (global.set $id (call $reg (i32.const 200)))
+                (drop (call $map (i32.const 1) (i32.const 100) (i32.const 9)))
+                (drop (call $add (i32.const 1) (i32.const 5) (i32.const 4) (i32.const 4) (f32.const 0) (i32.const 0)))
+                (drop (call $request (i32.const 1) (i32.const 9) (i32.const 11) (i32.const 5) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))))
+            (if (i32.eq (local.get 1) (i32.const 10))
+              (then
+                ;; Drain OPEN, then read the client payload.
+                (drop (call $next (i32.const 1) (i32.const 600) (i32.const 604)))
+                (if (i32.eqz (call $next (i32.const 1) (i32.const 600) (i32.const 604)))
+                  (then
+                    (local.set $ptr (i32.load (i32.const 600)))
+                    (call $set (global.get $id)
+                      (f64.add
+                        (f64.promote_f32 (f32.load (i32.add (local.get $ptr) (i32.const 40))))
+                        (f64.convert_i32_s (i32.load (i32.add (local.get $ptr) (i32.const 8))))))))))
+            (i32.const 1)))"#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let hub = ClientDataHub::new();
+        let (mut writer_module, _) = WasmModule::load_shared(
+            writer.as_bytes(),
+            "writer.wasm",
+            dir.path(),
+            Some("synth"),
+            64,
+            64,
+            hub.clone(),
+            VarBank::new(),
+        )
+        .unwrap();
+        writer_module.update(0.016).unwrap();
+        assert_eq!(hub.lock().unwrap().area_names(), ["TEST_AREA"]);
+        let (mut reader_module, _) = WasmModule::load_shared(
+            reader.as_bytes(),
+            "reader.wasm",
+            dir.path(),
+            Some("synth"),
+            64,
+            64,
+            hub,
+            VarBank::new(),
+        )
+        .unwrap();
+        reader_module.update(0.016).unwrap();
+        // f32 42 plus RECV_CLIENT_DATA id 16.
+        assert_eq!(reader_module.state().bank.number('L', "CLIENT_VALUE"), 58.0);
     }
 
     #[test]

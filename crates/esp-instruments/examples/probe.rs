@@ -46,13 +46,48 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    for arg in &args {
+    // probe [--cycles N] [--dt SECONDS]
+    //       [--seed L:NAME=VALUE]... module.wasm...
+    let mut cycles = 30usize;
+    let mut dt = 0.016f64;
+    let mut files: Vec<String> = Vec::new();
+    let mut seed = esp_instruments::VarBank::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--cycles" => cycles = iter.next().and_then(|v| v.parse().ok()).unwrap_or(30),
+            "--dt" => dt = iter.next().and_then(|v| v.parse().ok()).unwrap_or(0.016),
+            "--seed" => {
+                if let Some(spec) = iter.next()
+                    && let Some((category, rest)) = spec.split_once(':')
+                    && let Some((name, value)) = rest.split_once('=')
+                    && let Ok(value) = value.parse::<f64>()
+                {
+                    seed.set_number(category.chars().next().unwrap_or('L'), name, value);
+                }
+            }
+            _ => files.push(arg.clone()),
+        }
+    }
+    // One shared client data hub, as in the live sim, and the
+    // failure default the app feeds on the first frame.
+    let hub = esp_instruments::wasm::ClientDataHub::new();
+    for arg in &files {
         let path = Path::new(arg);
         let bytes = std::fs::read(path)?;
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let package = path.parent().unwrap();
         println!("== {name} {} bytes", bytes.len());
-        match WasmModule::load(&bytes, &name, package, None, 512, 512) {
+        match WasmModule::load_shared(
+            &bytes,
+            &name,
+            package,
+            None,
+            512,
+            512,
+            hub.clone(),
+            seed.clone(),
+        ) {
             Ok((mut module, report)) => {
                 println!(
                     "imports {} callbacks {:?} module_init {}",
@@ -64,18 +99,49 @@ fn main() -> anyhow::Result<()> {
                     .state()
                     .bank
                     .set_number('A', "AIRSPEED INDICATED", 250.0);
-                for cycle in 0..30 {
-                    if let Err(error) = module.update(0.016) {
+                if module
+                    .commbus_names()
+                    .iter()
+                    .any(|name| name == "FBW_FAILURE_UPDATE")
+                {
+                    match module.deliver_commbus("FBW_FAILURE_UPDATE", b"[]") {
+                        Ok(_) => println!("commbus FBW_FAILURE_UPDATE [] delivered"),
+                        Err(error) => println!("commbus delivery error: {error:#}"),
+                    }
+                }
+                for cycle in 0..cycles {
+                    if let Err(error) = module.update(dt) {
                         println!("update {cycle} error: {error:#}");
                         break;
                     }
-                }
-                match module.draw() {
-                    Ok(()) => {
-                        println!("draw ok, lit pixels {}", module.state().canvas.lit_pixels())
+                    // Route CommBus like the app: a failure
+                    // request gets the empty default list.
+                    let calls = std::mem::take(&mut module.state().commbus_calls);
+                    for (name, payload) in calls {
+                        println!("commbus call {name} {} bytes", payload.len());
+                        if name == "FBW_FAILURE_REQUEST" {
+                            println!("commbus registered {:?}", module.commbus_names());
+                            match module.deliver_commbus("FBW_FAILURE_UPDATE", b"[]") {
+                                Ok(delivered) => {
+                                    println!("failure update delivered {delivered}")
+                                }
+                                Err(error) => {
+                                    println!("failure delivery error: {error:#}")
+                                }
+                            }
+                        }
                     }
-                    Err(error) => println!("draw error: {error:#}"),
+                    if let Err(error) = module.draw() {
+                        println!("draw {cycle} error: {error:#}");
+                        break;
+                    }
                 }
+                println!("draw ok, lit pixels {}", module.state().canvas.lit_pixels());
+                println!("commbus registered {:?}", module.commbus_names());
+                for line in module.debug_definitions() {
+                    println!("  {line}");
+                }
+                println!("client areas {:?}", hub.lock().unwrap().area_names());
                 let state = module.state();
                 println!(
                     "L vars {} events {} commbus calls {}",
@@ -83,8 +149,20 @@ fn main() -> anyhow::Result<()> {
                     state.bank.events.len(),
                     state.commbus_calls.len()
                 );
+                for (name, value) in state.bank.entries('L').iter() {
+                    if name.contains("ELEC") || name.contains("APU") {
+                        println!("  L:{name} = {value:?}");
+                    }
+                }
                 for (name, value) in state.bank.entries('L').iter().take(20) {
                     println!("  L:{name} = {value:?}");
+                }
+                for (name, payload) in &state.commbus_calls {
+                    println!(
+                        "  commbus call {name} {} bytes {:?}",
+                        payload.len(),
+                        String::from_utf8_lossy(payload)
+                    );
                 }
                 for line in &state.log {
                     println!("  {line}");

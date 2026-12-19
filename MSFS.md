@@ -73,8 +73,8 @@ cooperating, and each needs a host:
    functions bound to our SimVar and event system, trap by name for
    unimplemented calls, same honest degradation as DLL gauges.
    Status: host implemented in esp-instruments, see
-   INSTRUMENTS.md. FBW fbw.wasm runs and writes L vars;
-   systems.wasm traps in its dispatch callback.
+   INSTRUMENTS.md. FBW systems, fbw, fadec, extra-backend
+   and terronnd all run; electrical L vars flow.
 2. HTML/JS instruments. Needs an embedded web view rendering to a
    texture plus the SimVar bridge and Avionics Framework shims.
    Design: offscreen Chromium or WebKit per display, input events
@@ -186,9 +186,8 @@ instrument hosts now run in the live sim: every panel WASM
 module and HTML gauge loads into its VCockpit panel texture,
 so displays are black with the instrument canvas bound instead
 of blank white. Framework displays still do not light in the
-QuickJS subset host, and systems.wasm still traps in its
-SimConnect dispatch callback in the live sim, so electrical
-L vars do not flow yet. The A32NX flight model synthesizes
+QuickJS subset host. The WASM systems module runs in the
+live sim and electrical L vars flow into the registry. The A32NX flight model synthesizes
 from the modular cfg files: engines idle at N1 19.7 and
 N2 68.5, full throttle reaches N1 85 and 118 knots on the
 runway with the parking brake on, rotation not yet proven.

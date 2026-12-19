@@ -31,19 +31,30 @@ log says exactly which call a module needed.
 
 Verified: synthetic WAT gauge lifecycle, calculator write,
 canvas draw, unknown-import trap by name, all in unit tests.
-Real FlyByWire A32NX modules: `fbw.wasm` loads, installs,
-updates and writes 47 L vars (throttle mapping, simulation rate
-limits, radio receiver state) and reads its config through the
-sandboxed filesystem, falling back to defaults. `systems.wasm`
-trapped in its SimConnect dispatch callback with an
-uninitialized table element. Root cause was host-side: the
-scratch buffer for install/draw structs was cached at 64 bytes
-and dispatch payloads larger than that were written into the
-same guest allocation, corrupting the guest heap. The buffer
-now grows to fit, RECV_OPEN is delivered before data and
-events, system events deliver once, ONCE requests deliver
-once, the dispatch context pointer is passed through, and
-client-data payloads use the RECV_CLIENT_DATA layout.
+Real FlyByWire A32NX modules all run: `systems.wasm` writes
+730 L vars in the probe (electrical buses, battery potentials
+and currents, APU, hydraulics, fuel), `fbw.wasm` 43,
+`fadec-a32nx.wasm` 41, `extra-backend-a32nx.wasm` 10 and
+`terronnd.wasm` creates its EGPWC client data area. The live
+trap was host-side, in layers: draw sent PANEL_SERVICE 12/13,
+which is kill, so systems unregistered its CommBus listener,
+closed SimConnect and trapped in its executor on the next
+dispatch while a probe drawing once stayed clean; the guest
+clock never ticked and SIMULATION TIME read as an A variable
+gave a constant zero, so changed-only dispatch delivered
+once with a zero step; CommBus register returned false and
+dropped the callback context; polling modules never got
+dispatch payloads because delivery gated on a CallDispatch
+callback; client data areas were per-module instead of shared
+by name and the RECV_CLIENT_DATA header shifted data by one
+word; bank sync dropped units and echoed stale values back
+over fresh registry state; fadec and extra-backend loaded
+under their file stems instead of the panel.cfg gauge names
+and never installed. Banks are now seeded before install
+(apron start state, ambient inputs), units convert on read,
+only guest writes sync back, CommBus routes between modules
+and from HTML gauges with an empty FBW_FAILURE_UPDATE default,
+and large frame steps substep at 30 Hz.
 UH-60 `StandaloneModule.wasm` (281 imports, 4099 memory pages)
 loads, runs module_init and updates without trapping.
 
@@ -113,8 +124,10 @@ the FlyByWire A32NX at F45: five WASM modules and nineteen
 HTML gauges load, the VC displays bind black instead of blank
 white, and the Clock canvas is the same one the probe lights.
 Framework PFD, ND, EWD and MCDU still do not light in the
-subset host; that needs the web engine decision. systems.wasm
-traps in dispatch in the live sim even though the probe runs
-it clean, so its client-data inputs are not fed yet. Wwise
+subset host; that needs the web engine decision. Live at F45
+the five WASM modules load under their panel.cfg gauge names,
+FBW_FAILURE_UPDATE delivers to systems and fbw, and electrical
+L vars reach the registry (DC HOT 1 powered, battery
+potentials about 28 V cold and dark). Wwise
 banks remain unreadable: the A32NX sound folder has no
 sound.cfg and no loose wav files to map.

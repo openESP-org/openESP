@@ -29,7 +29,7 @@
         (drop (call $calc (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 0)))
         (call $set (global.get $id)
           (f64.add (call $get (global.get $id)) (f64.const 1)))))
-    (if (i32.eq (local.get 1) (i32.const 12))
+    (if (i32.eq (local.get 1) (i32.const 6))
       (then
         (call $begin (i32.const 1) (f32.const 256) (f32.const 256) (f32.const 1))
         (call $color (i32.const 1) (f32.const 0) (f32.const 0.2) (f32.const 0.6) (f32.const 1))
