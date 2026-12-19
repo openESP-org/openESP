@@ -2031,7 +2031,7 @@ fn start_flight(mut arguments: Arguments, window: Option<Arc<Window>>) -> Result
                     }
                 }
                 let sound = if flight.is_some() {
-                    match audio::Prepared::load(&path, variant, content_root.as_deref()) {
+                    match audio::Prepared::load(aircraft.paths.as_ref().map(|paths| paths.base.as_path()).unwrap_or(&path), variant, content_root.as_deref()) {
                         Ok(sound) => Some(sound),
                         Err(error) => { eprintln!("aircraft sound unavailable: {error:#}"); None }
                     }
