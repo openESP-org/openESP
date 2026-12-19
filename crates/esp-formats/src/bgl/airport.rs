@@ -443,6 +443,43 @@ fn msfs_apron(data: &[u8]) -> Result<Apron, Error> {
     })
 }
 
+/// MSFS taxiway segments are polylines of lat/lon points behind
+/// a 28 byte header; the point count sits at offset 8. Without
+/// them MSFS fields have aprons and a runway but no taxiway
+/// polygons or centrelines at all.
+fn msfs_taxi_segment(data: &[u8], airport: &mut Airport) -> Result<(), Error> {
+    let count = usize::from(u16_at(data, 8)?);
+    if count < 2 {
+        return Ok(());
+    }
+    range(data, 28, (count * 8) as u64)?;
+    let base = airport.taxi_points.len();
+    for index in 0..count {
+        let offset = 28 + index * 8;
+        let longitude = f64::from(u32_at(data, offset)?) * (360.0 / 805_306_368.0) - 180.0;
+        let latitude = 90.0 - f64::from(u32_at(data, offset + 4)?) * (180.0 / 536_870_912.0);
+        airport.taxi_points.push(TaxiPoint {
+            latitude,
+            longitude,
+            kind: 1,
+        });
+    }
+    for index in 0..count - 1 {
+        let start = u16::try_from(base + index).unwrap_or(u16::MAX);
+        let end = u16::try_from(base + index + 1).unwrap_or(u16::MAX);
+        airport.taxi_paths.push(TaxiPath {
+            start,
+            end,
+            kind: 1,
+            surface: 0,
+            width_m: 15.0,
+            draw_surface: true,
+            centerline: true,
+        });
+    }
+    Ok(())
+}
+
 /// Parse consecutive airport records in one BGL subsection.
 pub fn parse(data: &[u8]) -> Result<Vec<Airport>, Error> {
     let mut airports = Vec::new();
@@ -525,6 +562,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Airport>, Error> {
                     }
                     0x00d9 => airport.taxi_parkings.push(msfs_parking(child)?),
                     0x0031 => airport.aprons.push(msfs_apron(child)?),
+                    0x00cf => msfs_taxi_segment(child, &mut airport)?,
                     _ => {}
                 }
                 suboffset += child_size;

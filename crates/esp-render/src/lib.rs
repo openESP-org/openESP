@@ -420,7 +420,7 @@ fn apron_floodlights(
     let night = 1.0 - sky::daylight_factor(sun_y);
     let parked = (1.0 - (speed / 4.0).clamp(0.0, 1.0))
         * (1.0 - ((origin.y as f32 - 6.0) / 14.0).clamp(0.0, 1.0));
-    let intensity = 3300.0 * night.powf(1.5) * parked;
+    let intensity = 650.0 * night.powf(1.5) * parked;
     if intensity < 50.0 {
         return;
     }
@@ -434,7 +434,7 @@ fn apron_floodlights(
         lights.push([
             // Wide pools: a 70 m cutoff left scenery concrete
             // strips pure black against the lit fallback apron.
-            [position.x, position.y, position.z, 115.0],
+            [position.x, position.y, position.z, 62.0],
             [0.0, -1.0, 0.0, 1.0],
             [colour[0], colour[1], colour[2], intensity],
             [1.0, 1.5, 1.0, 0.0],
@@ -465,10 +465,11 @@ fn airfield_lights(
                     + direction * along
                     + side * (sign * f64::from(runway.width * 0.5 + 3.0))
                     + DVec3::new(0.0, 0.6, 0.0);
-                lights.push((position, [1.0, 0.92, 0.75], 90.0, 260.0));
+                lights.push((position, [1.0, 0.92, 0.75], 70.0, 140.0));
             }
         }
     }
+    let mut taxi_positions: Vec<DVec3> = Vec::new();
     for taxiway in taxiways {
         let length = (taxiway.end - taxiway.start).length();
         if !length.is_finite() || length < 20.0 {
@@ -483,30 +484,52 @@ fn airfield_lights(
                     + direction * (f64::from(step) * 45.0)
                     + side * (sign * f64::from(taxiway.width * 0.5 + 2.0))
                     + DVec3::new(0.0, 0.5, 0.0);
-                lights.push((position, [0.25, 0.45, 1.0], 55.0, 90.0));
+                // MSFS taxiway polylines overlap heavily; one
+                // lamp per spot, not one per segment.
+                if taxi_positions
+                    .iter()
+                    .any(|placed| (*placed - position).length() < 30.0)
+                {
+                    continue;
+                }
+                taxi_positions.push(position);
+                lights.push((position, [0.25, 0.45, 1.0], 38.0, 35.0));
             }
         }
         if lights.len() > 900 {
             break;
         }
     }
-    for apron in aprons {
-        if apron.vertices.is_empty() {
-            continue;
-        }
+    // One mast ring per apron outline flooded MSFS fields with
+    // a hundred outlines into daylight at night. Largest aprons
+    // only, masts deduplicated by distance, dimmer and shorter
+    // ranged so pools fall off into dark ground between stands.
+    let mut aprons: Vec<&Apron> = aprons.iter().filter(|a| !a.vertices.is_empty()).collect();
+    aprons.sort_by_key(|apron| std::cmp::Reverse(apron.vertices.len()));
+    let mut mast_positions: Vec<DVec3> = Vec::new();
+    for apron in aprons.into_iter().take(12) {
         let centre = apron.vertices.iter().sum::<DVec3>() / apron.vertices.len() as f64;
-        // Mast ring around the apron centroid at stand spacing.
         let radius = apron
             .vertices
             .iter()
             .map(|vertex| (*vertex - centre).length())
             .fold(0.0, f64::max)
-            .clamp(60.0, 420.0);
-        let masts = ((radius / 55.0).ceil() as u32).clamp(4, 16);
+            .clamp(45.0, 260.0);
+        let masts = ((radius / 70.0).ceil() as u32).clamp(3, 8);
         for mast in 0..masts {
             let angle = f64::from(mast) / f64::from(masts) * std::f64::consts::TAU;
             let position = centre + DVec3::new(angle.cos() * radius, 16.0, angle.sin() * radius);
-            lights.push((position, [1.0, 0.93, 0.82], 140.0, 850.0));
+            if mast_positions
+                .iter()
+                .any(|placed| (*placed - position).length() < 55.0)
+            {
+                continue;
+            }
+            mast_positions.push(position);
+            lights.push((position, [1.0, 0.93, 0.82], 75.0, 170.0));
+        }
+        if lights.len() > 1100 {
+            break;
         }
     }
     lights

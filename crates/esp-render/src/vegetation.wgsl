@@ -28,10 +28,10 @@ fn field_sample(world_xz: vec2<f32>) -> vec4<f32> {
 // margin along and margin across.
 fn excluded(
     base: vec2<f32>,
-    origins: array<vec4<f32>, 16>,
-    sizes: array<vec4<f32>, 16>,
+    origins: array<vec4<f32>, 64>,
+    sizes: array<vec4<f32>, 64>,
 ) -> bool {
-    for (var i = 0; i < 16; i += 1) {
+    for (var i = 0; i < 64; i += 1) {
         let size = sizes[i];
         if size.x <= 0.0 { continue; }
         let origin = origins[i];

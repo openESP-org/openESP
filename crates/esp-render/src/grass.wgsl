@@ -33,8 +33,8 @@ struct Grass {
     centre: vec4<f32>,
     // Exact camera position (x, z, height above ground), unused.
     camera_position: vec4<f32>,
-    exclusion_origin: array<vec4<f32>, 16>,
-    exclusion_size: array<vec4<f32>, 16>,
+    exclusion_origin: array<vec4<f32>, 64>,
+    exclusion_size: array<vec4<f32>, 64>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(1) @binding(0) var<uniform> grass: Grass;

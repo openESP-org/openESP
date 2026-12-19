@@ -611,6 +611,40 @@ fn load_objects(
             .collect();
         global_models::load(root, &mut missing, &mut models);
     }
+    // Stock GUIDs no installed package resolves get procedural
+    // stand-ins instead of vanishing: trees, lights, hangars and
+    // vehicles inferred from the placement pattern.
+    let mut fallback_kinds: HashMap<[u8; 16], fallback::Kind> = HashMap::new();
+    {
+        let mut patterns: HashMap<[u8; 16], (usize, f64, f64, f64, f64)> = HashMap::new();
+        for object in &placed {
+            if models.contains_key(&object.guid) {
+                continue;
+            }
+            let Ok((north, east)) = origin.local_position(object.latitude, object.longitude) else {
+                continue;
+            };
+            let entry = patterns
+                .entry(object.guid)
+                .or_insert((0, east, east, north, north));
+            entry.0 += 1;
+            entry.1 = entry.1.min(east);
+            entry.2 = entry.2.max(east);
+            entry.3 = entry.3.min(north);
+            entry.4 = entry.4.max(north);
+        }
+        if !patterns.is_empty() {
+            let placements: usize = patterns.values().map(|pattern| pattern.0).sum();
+            eprintln!(
+                "scenery: {} stock GUID(s), {placements} placement(s), rendered as procedural stand-ins",
+                patterns.len()
+            );
+            for (guid, (count, min_east, max_east, min_north, max_north)) in patterns {
+                let spread = (max_east - min_east).hypot(max_north - min_north);
+                fallback_kinds.insert(guid, fallback::classify(&guid, count, spread));
+            }
+        }
+    }
     // The airport scene uses a flat ground plane at the selected airport's
     // elevation. Object-only libraries do not contain a terrain datum.
     let airport_elevation =
@@ -618,10 +652,13 @@ fn load_objects(
     let (placements, report) =
         build_placements(&other, &origin, ground, airport_elevation, simulator_root);
     let mut result = Vec::new();
+    let mut merged_fallback: HashMap<fallback::Kind, esp_assets::Model> = HashMap::new();
     for object in &placed {
-        let Some((model, textures)) = models.get(&object.guid) else {
+        let resolved = models.get(&object.guid);
+        let fallback_kind = fallback_kinds.get(&object.guid).copied();
+        if resolved.is_none() && fallback_kind.is_none() {
             continue;
-        };
+        }
         let (north, east) = origin.local_position(object.latitude, object.longitude)?;
         let [pitch, bank, heading] = object.orientation.map(f64::to_radians);
         let local_ground = ground.map(|ground| ground.surface(north, east).elevation);
@@ -644,10 +681,23 @@ fn load_objects(
                 * glam::Mat4::from_rotation_x(pitch as f32)
                 * glam::Mat4::from_rotation_z(bank as f32)
                 * glam::Mat4::from_scale(glam::Vec3::splat(object.scale));
+        match (resolved, fallback_kind) {
+            (Some((model, textures)), _) => result.push(esp_render::SceneryObject {
+                model: model.clone(),
+                transform,
+                textures: textures.clone(),
+            }),
+            (None, Some(kind)) => {
+                fallback::append_transformed(&mut merged_fallback, kind, transform)
+            }
+            (None, None) => {}
+        }
+    }
+    for (_, model) in merged_fallback {
         result.push(esp_render::SceneryObject {
-            model: model.clone(),
-            transform,
-            textures: textures.clone(),
+            model: Arc::new(model),
+            transform: glam::Mat4::IDENTITY,
+            textures: PathBuf::new(),
         });
     }
     eprintln!("scenery: loaded {} placed model(s)", result.len());
@@ -812,6 +862,7 @@ fn static_effect_particles(
     )
 }
 
+mod fallback;
 mod global_models;
 
 fn placement_height(

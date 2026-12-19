@@ -500,8 +500,11 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         // card by day, a faint cone at night. The rectangle
         // must never read as geometry.
         let cone_night = 1.0 - smoothstep(-0.08, 0.12, camera.sun.y);
-        alpha = select(alpha * alpha,
-            glow_luma * glow_luma * mix(0.05, 0.4, cone_night),
+        // By day a lamp cone is invisible against sky; the old
+        // 0.05 floor still painted white rectangles on the LOWK
+        // masts. Keep a whisper at night only.
+        alpha = select(alpha * alpha * mix(0.10, 1.0, cone_night),
+            glow_luma * glow_luma * mix(0.004, 0.22, cone_night),
             alpha >= 0.98) * fade;
         colour = vec4(colour.rgb, alpha);
     } else if alpha < 0.9 && glow_luma > 0.5 && glow_grey
@@ -515,16 +518,29 @@ fn pavement_detail(colour: vec3<f32>, position: vec3<f32>) -> vec3<f32> {
         discard;
     }
     if draw.settings.y > 0.0 && draw.settings.y < 1.5 {
-        let distance = abs(fract(input.uv - 0.5) - 0.5);
-        let width = max(fwidth(input.uv), vec2(0.0001));
-        let lines = 1.0 - smoothstep(vec2(0.008), vec2(0.008) + width * 0.5, distance);
-        let fade = 1.0 - smoothstep(0.2, 0.5, max(width.x, width.y));
-        // Fallback ground grid: fall through to scene lighting.
-        // Unlit, it showed through gaps between apron polygons
-        // and photo tiles as a pale band brighter than the
-        // pavement, worst at night behind the tree line.
-        colour = vec4(mix(draw.diffuse.rgb, vec3(0.52),
-            max(lines.x, lines.y) * fade * 0.55), 1.0);
+        // Fallback ground where no terrain or photo data covers:
+        // airfield grassland, not a grey grid. The grid read as
+        // graph paper to the horizon at MSFS fields whose ground
+        // polygons we do not decode yet. Patch fields at three
+        // scales, dry earth showing through worn areas, grain at
+        // stand distance. Falls through to scene lighting.
+        let world_xz = input.camera_relative_position.xz + camera.ground.xy;
+        let field = ground_noise(world_xz / 310.0 + vec2(7.0, 3.0));
+        let soil_patch = ground_noise(world_xz / 47.0 + vec2(19.0, 11.0));
+        let worn = ground_noise(world_xz / 13.0 + vec2(41.0, 23.0));
+        var grass = mix(vec3(0.16, 0.24, 0.09), vec3(0.28, 0.34, 0.13), field);
+        grass = mix(grass, vec3(0.34, 0.33, 0.16),
+            smoothstep(0.55, 0.85, soil_patch) * 0.55);
+        grass = mix(grass, vec3(0.30, 0.25, 0.17),
+            smoothstep(0.62, 0.92, worn) * 0.45);
+        let footprint = length(fwidth(world_xz));
+        let grain_fade = 1.0 - smoothstep(0.04, 0.35, footprint);
+        if grain_fade > 0.001 {
+            let grain = ground_noise(world_xz / 0.55)
+                * 0.6 + ground_noise(world_xz / 2.1 + vec2(5.0)) * 0.4;
+            grass *= 1.0 + (grain - 0.5) * 0.30 * grain_fade;
+        }
+        colour = vec4(grass, 1.0);
     }
     if draw.settings.y > 5.5 && draw.settings.y < 6.5 {
         // Unlit vertex colour for lamps and effect proxies; alpha is

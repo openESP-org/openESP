@@ -4,7 +4,7 @@ use wgpu::{Device, Queue, RenderPipeline, TextureFormat};
 /// sin, cos, then length, half width and margins along and across.
 pub(super) type Exclusion = ([f32; 4], [f32; 4]);
 
-pub(super) const MAX_EXCLUSIONS: usize = 16;
+pub(super) const MAX_EXCLUSIONS: usize = 64;
 
 /// Rectangles vegetation must stay out of. Trees keep a wider
 /// clear zone than grass, especially off runway ends.
@@ -38,24 +38,59 @@ pub(super) fn exclusions(
             )
         })
         .collect();
-    for apron in aprons {
-        let (mut min, mut max) = (glam::DVec3::MAX, glam::DVec3::MIN);
-        for point in &apron.vertices {
-            min = min.min(*point);
-            max = max.max(*point);
-        }
-        if min.x <= max.x {
-            result.push((
-                [((min.x + max.x) * 0.5) as f32, min.z as f32, 0.0, 1.0],
-                [
-                    (max.z - min.z) as f32,
-                    ((max.x - min.x) * 0.5) as f32,
-                    apron_margin[0],
-                    apron_margin[1],
-                ],
-            ));
+    // MSFS fields ship a hundred small apron outlines; one
+    // exclusion each overflowed the uniform and trees grew on
+    // the stands. Merge overlapping or near apron boxes into
+    // clusters first, largest first.
+    let mut boxes: Vec<(glam::DVec3, glam::DVec3)> = aprons
+        .iter()
+        .filter(|apron| !apron.vertices.is_empty())
+        .map(|apron| {
+            let (mut min, mut max) = (glam::DVec3::MAX, glam::DVec3::MIN);
+            for point in &apron.vertices {
+                min = min.min(*point);
+                max = max.max(*point);
+            }
+            (min, max)
+        })
+        .collect();
+    boxes.sort_by(|a, b| {
+        let area = |b: &(glam::DVec3, glam::DVec3)| (b.1.x - b.0.x) * (b.1.z - b.0.z);
+        area(b).total_cmp(&area(a))
+    });
+    let grow = f64::from(apron_margin[1]) + 25.0;
+    let mut clusters: Vec<(glam::DVec3, glam::DVec3)> = Vec::new();
+    for (min, max) in boxes {
+        match clusters.iter_mut().find(|(cmin, cmax)| {
+            min.x - grow <= cmax.x
+                && max.x + grow >= cmin.x
+                && min.z - grow <= cmax.z
+                && max.z + grow >= cmin.z
+        }) {
+            Some((cmin, cmax)) => {
+                *cmin = cmin.min(min);
+                *cmax = cmax.max(max);
+            }
+            None => clusters.push((min, max)),
         }
     }
+    for (min, max) in clusters {
+        result.push((
+            [((min.x + max.x) * 0.5) as f32, min.z as f32, 0.0, 1.0],
+            [
+                (max.z - min.z) as f32,
+                ((max.x - min.x) * 0.5) as f32,
+                apron_margin[0],
+                apron_margin[1],
+            ],
+        ));
+    }
+    let mut taxiways: Vec<&crate::Taxiway> = taxiways.iter().collect();
+    taxiways.sort_by(|a, b| {
+        (b.end - b.start)
+            .length()
+            .total_cmp(&(a.end - a.start).length())
+    });
     for taxiway in taxiways {
         let delta = taxiway.end - taxiway.start;
         let length = (delta.x * delta.x + delta.z * delta.z).sqrt();
