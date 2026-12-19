@@ -226,7 +226,8 @@ impl Flight {
         let air_now = weather.at(self.msl_altitude(&self.current))?;
         let tas = self.current.air_velocity(wind).length();
         autopilot_inputs.indicated_airspeed_knots =
-            air_now.calibrated_airspeed(tas)? * 3600.0 / 1852.0;
+            air_now.calibrated_airspeed(self.current.air_velocity(wind).x.max(0.0))? * 3600.0
+                / 1852.0;
         autopilot_inputs.mach = tas / air_now.sound_speed;
         // The autopilot drives fixed-wing surfaces; it has no
         // collective or cyclic output, so it stays off a helicopter.
@@ -258,7 +259,7 @@ impl Flight {
         let gear_handle = control("GEAR HANDLE POSITION")? != 0.0;
         let air = weather.at(self.msl_altitude(&self.current))?;
         let ias =
-            air.calibrated_airspeed(self.current.air_velocity(wind).length())? * 3600.0 / 1852.0;
+            air.calibrated_airspeed(self.current.air_velocity(wind).x.max(0.0))? * 3600.0 / 1852.0;
         let gear_power = match self.gear.system_type() {
             Some(0) => f64::from(
                 control("CIRCUIT GEAR MOTOR ON")

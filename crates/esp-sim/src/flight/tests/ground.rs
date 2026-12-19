@@ -128,7 +128,7 @@ fn contaminated_surface_reduces_real_aircraft_braking() {
         flight.current.velocity = DVec3::X * 15.0;
         flight.surface_condition.snow = snow;
         variables
-            .dispatch_event("PARKING_BRAKES", Value::Number(0.0))
+            .dispatch_event("PARKING_BRAKE_SET", Value::Number(1.0))
             .unwrap();
         for _ in 0..60 {
             flight.advance(1.0 / 60.0, &mut variables).unwrap();
@@ -260,4 +260,62 @@ fn instruments_and_navigation_use_msl_and_terrain_clearance() {
             .unwrap();
         assert!((actual - expected).abs() < 1e-6, "{name}: {actual}");
     }
+}
+
+#[test]
+fn ground_spawn_parks_with_brake_set_and_toggle_releases() {
+    let mut variables = Variables::default();
+    Flight::configure_ground(&mut variables);
+    let brake = Reference::new('A', "BRAKE PARKING POSITION", Some("percent over 100"));
+    assert_eq!(variables.read(&brake).unwrap(), Value::Number(1.0));
+    variables
+        .dispatch_event("PARKING_BRAKES", Value::Number(0.0))
+        .unwrap();
+    assert_eq!(variables.read(&brake).unwrap(), Value::Number(0.0));
+}
+
+#[test]
+fn parked_pitot_reads_axial_wind_only() {
+    // Clear-preset style wind, 270 at 6 kt. Parked facing
+    // north it is a pure crosswind and indicated airspeed
+    // stays zero; facing west it is a 6 kt headwind.
+    let mut variables = Variables::default();
+    variables.set_number("AMBIENT WIND DIRECTION", "degrees", 270.0);
+    variables.set_number("AMBIENT WIND VELOCITY", "knots", 6.0);
+    let read_ias = |variables: &mut Variables| {
+        variables
+            .read(&Reference::new('A', "AIRSPEED INDICATED", Some("knots")))
+            .unwrap()
+            .number()
+            .unwrap()
+    };
+    Flight::publish(&State::default(), &mut variables).unwrap();
+    assert!(read_ias(&mut variables) < 0.01);
+    let west = State {
+        orientation: DQuat::from_euler(EulerRot::ZYX, -std::f64::consts::FRAC_PI_2, 0.0, 0.0),
+        ..State::default()
+    };
+    Flight::publish(&west, &mut variables).unwrap();
+    assert!((read_ias(&mut variables) - 6.0).abs() < 0.1);
+    let east = State {
+        orientation: DQuat::from_euler(EulerRot::ZYX, std::f64::consts::FRAC_PI_2, 0.0, 0.0),
+        ..State::default()
+    };
+    Flight::publish(&east, &mut variables).unwrap();
+    assert!(read_ias(&mut variables) < 0.01);
+}
+
+#[test]
+fn indicated_altitude_matches_field_elevation_at_spawn_qnh() {
+    let mut variables = Variables::default();
+    variables.set_number("SEA LEVEL PRESSURE", "millibars", 1022.0);
+    variables.sync_altimeters_to_qnh().unwrap();
+    variables.set_number("WORLD ORIGIN ALTITUDE", "meters", 446.0);
+    Flight::publish(&State::default(), &mut variables).unwrap();
+    let indicated = variables
+        .read(&Reference::new('A', "INDICATED ALTITUDE", Some("meters")))
+        .unwrap()
+        .number()
+        .unwrap();
+    assert!((indicated - 446.0).abs() < 1.0, "indicated={indicated}");
 }

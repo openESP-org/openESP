@@ -267,7 +267,8 @@ fn incremental_controls_use_pilot_input_and_aircraft_travel() {
         .unwrap();
     vars.dispatch_event("RUDDER_SET", Value::Number(-8191.5))
         .unwrap();
-    vars.dispatch_event("ELEVATOR_SET", Value::Number(8191.5))
+    // FS elevator axis is negative nose up.
+    vars.dispatch_event("ELEVATOR_SET", Value::Number(-8191.5))
         .unwrap();
     vars.set_control_surfaces([0.1, 0.1, -0.1, -0.1]);
     vars.dispatch_key_event(0x1004b, Value::Number(0.0))
@@ -316,8 +317,10 @@ fn primary_control_events_update_pilot_inputs() {
             .number()
             .unwrap()
     };
-    assert_eq!(read(&mut vars, "YOKE Y POSITION"), 0.5);
-    assert_eq!(read(&mut vars, "ELEVATOR DEFLECTION PCT"), 0.5);
+    // AXIS_ELEVATOR_SET +8191.5 is half elevator down in FS
+    // terms, so internal deflection and yoke Y read negative.
+    assert_eq!(read(&mut vars, "YOKE Y POSITION"), -0.5);
+    assert_eq!(read(&mut vars, "ELEVATOR DEFLECTION PCT"), -0.5);
     assert_eq!(read(&mut vars, "YOKE X POSITION"), -1.0);
     assert_eq!(read(&mut vars, "AILERON LEFT DEFLECTION PCT"), -1.0);
     assert_eq!(read(&mut vars, "AILERON RIGHT DEFLECTION PCT"), 1.0);
@@ -331,7 +334,7 @@ fn primary_control_events_update_pilot_inputs() {
         .unwrap();
     assert_eq!(read(&mut vars, "AILERON LEFT DEFLECTION PCT"), 0.0);
     assert_eq!(read(&mut vars, "RUDDER DEFLECTION PCT"), 0.0);
-    assert_eq!(read(&mut vars, "ELEVATOR DEFLECTION PCT"), 0.5);
+    assert_eq!(read(&mut vars, "ELEVATOR DEFLECTION PCT"), -0.5);
 }
 
 #[test]
@@ -764,6 +767,96 @@ fn flap_actuators_use_airspeed_units_and_publish_surface_angles() {
     );
     variables.set_number("AIRSPEED INDICATED", "knots", f64::NAN);
     assert!(variables.advance(1.0).is_err());
+}
+
+#[test]
+fn flap_handle_reads_live_system_not_stored_apron_value() {
+    // Six detents like the A32NX: handle percent must follow
+    // FLAPS_SET even when an apron state file seeded a stored
+    // FLAPS HANDLE PERCENT of zero.
+    let config = esp_formats::cfg::Config::parse(
+        "[flaps.0]\ntype=1\nsystem_type=1\nextending-time=20\n\
+         flaps-position.0=0\nflaps-position.1=5\nflaps-position.2=10\n\
+         flaps-position.3=15\nflaps-position.4=20\nflaps-position.5=40",
+    )
+    .unwrap();
+    let mut variables = Variables::default();
+    variables
+        .configure_flaps(&esp_formats::cfg::aircraft::flaps(&config).unwrap())
+        .unwrap();
+    variables.set_number("FLAPS HANDLE PERCENT", "percent over 100", 0.0);
+    let handle = Reference::new('A', "FLAPS HANDLE PERCENT", Some("percent over 100"));
+    variables
+        .dispatch_event("FLAPS_SET", Value::Number(8192.0))
+        .unwrap();
+    assert_eq!(variables.read(&handle).unwrap(), Value::Number(0.6));
+    variables
+        .dispatch_event("FLAPS_SET", Value::Number(16383.0))
+        .unwrap();
+    assert_eq!(variables.read(&handle).unwrap(), Value::Number(1.0));
+    variables.advance_flaps(20.0, Some(1.0)).unwrap();
+    let percent = Reference::new(
+        'A',
+        "TRAILING EDGE FLAPS LEFT PERCENT",
+        Some("percent over 100"),
+    );
+    assert_eq!(variables.read(&percent).unwrap(), Value::Number(1.0));
+}
+
+#[test]
+fn parking_brake_set_indicator_and_hydraulic_defaults() {
+    let mut variables = Variables::default();
+    let read = |variables: &mut Variables, name: &str| {
+        variables
+            .read(&Reference::new('A', name, Some("bool")))
+            .unwrap()
+            .number()
+            .unwrap()
+    };
+    // Hydraulic pressure reads zero before the first update,
+    // not a missing variable.
+    for name in ["HYDRAULIC PRESSURE:1", "HYDRAULIC PRESSURE:2"] {
+        assert_eq!(
+            variables
+                .read(&Reference::new('A', name, Some("psi")))
+                .unwrap(),
+            Value::Number(0.0)
+        );
+    }
+    variables
+        .dispatch_event("PARKING_BRAKE_SET", Value::Number(1.0))
+        .unwrap();
+    assert_eq!(read(&mut variables, "BRAKE PARKING POSITION"), 1.0);
+    assert_eq!(read(&mut variables, "BRAKE PARKING INDICATOR"), 1.0);
+    variables
+        .dispatch_event("PARKING_BRAKES", Value::Number(0.0))
+        .unwrap();
+    assert_eq!(read(&mut variables, "BRAKE PARKING POSITION"), 0.0);
+    assert_eq!(read(&mut variables, "BRAKE PARKING INDICATOR"), 0.0);
+    assert!(
+        variables
+            .dispatch_event("PARKING_BRAKE_SET", Value::Number(f64::NAN))
+            .is_err()
+    );
+}
+
+#[test]
+fn altimeters_sync_to_spawn_qnh() {
+    let mut variables = Variables::default();
+    variables.set_number("SEA LEVEL PRESSURE", "millibars", 1022.0);
+    variables.sync_altimeters_to_qnh().unwrap();
+    for index in 1..=4 {
+        let setting = variables
+            .read(&Reference::new(
+                'A',
+                &format!("KOHLSMAN SETTING MB:{index}"),
+                Some("millibars"),
+            ))
+            .unwrap()
+            .number()
+            .unwrap();
+        assert!((setting - 1022.0).abs() < 1e-9, "{index}: {setting}");
+    }
 }
 
 #[test]

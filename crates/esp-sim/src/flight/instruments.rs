@@ -37,7 +37,11 @@ impl Flight {
         let pitot_blocked = blocked(variables, "PITOT BLOCKED")?
             || blocked(variables, "OPENESP PITOT ICE BLOCKED").unwrap_or(false);
         let static_blocked = blocked(variables, "STATIC PORT BLOCKED")?;
-        let total_pressure = atmosphere.pressure + atmosphere.impact_pressure(speed)?;
+        // The pitot tube faces forward: it senses the axial
+        // component, so a parked aircraft in a cross or tail
+        // wind does not read the full wind speed.
+        let axial_speed = air.x.max(0.0);
+        let total_pressure = atmosphere.pressure + atmosphere.impact_pressure(axial_speed)?;
         let [pitot_pressure, static_pressure] = variables.air_data_pressures(
             total_pressure,
             atmosphere.pressure,

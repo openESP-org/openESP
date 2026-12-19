@@ -304,6 +304,9 @@ impl AxisFunction {
             // Trim set events take 0..16383 for -100..100 percent,
             // unlike AXIS_ELEV_TRIM_SET which is centred.
             Self::AileronTrim | Self::RudderTrim => (shaped.clamp(-1.0, 1.0) + 1.0) * 8191.5,
+            // Stick pulled toward the pilot is positive raw
+            // axis; the FS elevator event is negative nose up.
+            Self::Elevator => -shaped.clamp(-1.0, 1.0) * 16383.0,
             _ if self.centred() => shaped.clamp(-1.0, 1.0) * 16383.0,
             _ => (shaped.clamp(0.0, 1.0) * 2.0 - 1.0) * 16383.0,
         }
@@ -1291,7 +1294,7 @@ button stick east gear_toggle
                 .map(|(_, value)| *value)
         };
         assert_eq!(value("AXIS_AILERONS_SET"), Some(16383.0));
-        assert_eq!(value("AXIS_ELEVATOR_SET"), Some(16383.0));
+        assert_eq!(value("AXIS_ELEVATOR_SET"), Some(-16383.0));
         assert_eq!(value("AXIS_RUDDER_SET"), Some(-16383.0));
         assert_eq!(value("AXIS_LEFT_BRAKE_SET"), Some(16383.0));
         assert_eq!(value("AXIS_RIGHT_BRAKE_SET"), Some(-16383.0));
