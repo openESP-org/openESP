@@ -15,6 +15,7 @@ use esp_sim::variables::Variables;
 struct HtmlGauge {
     texture: String,
     instrument: HtmlInstrument,
+    uploaded: u64,
 }
 
 pub struct Instruments {
@@ -190,6 +191,7 @@ impl Instruments {
                         instruments.html.push(HtmlGauge {
                             texture: key.clone(),
                             instrument,
+                            uploaded: 0,
                         });
                     }
                     Err(error) => {
@@ -247,12 +249,21 @@ impl Instruments {
                 let mut bank = gauge.instrument.bank.borrow_mut();
                 sync_out(&mut bank, variables);
             }
-            if let Some(panel) = aircraft.panel_images.get_mut(&gauge.texture) {
-                let canvas = &gauge.instrument.canvas;
-                if panel.image.width() == canvas.width && panel.image.height() == canvas.height {
-                    panel.image.as_mut().copy_from_slice(&canvas.rgba);
-                    changed.push(gauge.texture.clone());
-                }
+            // Static displays must not re-upload every frame:
+            // nineteen panel textures a frame is real bandwidth
+            // and staging memory on software renderers.
+            let canvas = &gauge.instrument.canvas;
+            let hash = canvas.rgba.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+            });
+            if hash != gauge.uploaded
+                && let Some(panel) = aircraft.panel_images.get_mut(&gauge.texture)
+                && panel.image.width() == canvas.width
+                && panel.image.height() == canvas.height
+            {
+                panel.image.as_mut().copy_from_slice(&canvas.rgba);
+                gauge.uploaded = hash;
+                changed.push(gauge.texture.clone());
             }
         }
         changed
