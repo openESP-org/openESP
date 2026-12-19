@@ -862,7 +862,14 @@ impl Binder<'_> {
                 .filter(|(i, _)| *i > 0)
                 .map(|(i, test)| format!("{test} {} *", step * *i as f64))
                 .collect();
-            terms.join(" + ")
+            // RPN sum: every term first, then one + per extra
+            // term. Joining with infix " + " underflows the
+            // calculator stack on any switch past two states.
+            let mut code = terms.join(" ");
+            for _ in 1..terms.len() {
+                code.push_str(" +");
+            }
+            code
         } else if lower.contains("door") && self.param(params, "ID").is_some() {
             let id = self.param(params, "ID").unwrap();
             format!("(A:EXIT OPEN:{}, percent over 100) {length} *", id.trim())
@@ -1031,6 +1038,29 @@ impl Binder<'_> {
         depth: usize,
     ) -> bool {
         match upper {
+            "FBW_AIRBUS_UPDATE_PTU_TEMPLATE" => {
+                // The package calls this with no parameters and
+                // defines it nowhere; the overhead PTU pushbutton
+                // only reads its AUTO and FAULT variables. The
+                // PTU transfers pressure between the green and
+                // yellow systems when their differential is large.
+                // Hydraulic pressure here is one system-wide
+                // value, so the differential signal is one engine
+                // running without the other. Publish the running
+                // state the pushbutton logic and sounds key off;
+                // FAULT stays with whatever system model sets it.
+                self.model.updates.push(Update {
+                    expression: "(L:A32NX_OVHD_HYD_PTU_PB_IS_AUTO, Bool) \
+                        (A:GENERAL ENG COMBUSTION:1, Bool) \
+                        (A:GENERAL ENG COMBUSTION:2, Bool) != and \
+                        (>L:A32NX_HYD_PTU_IS_RUNNING, Bool)"
+                        .into(),
+                    once: false,
+                    frequency_hz: Some(1.0),
+                    label: "PTU update".into(),
+                });
+                true
+            }
             "ASOBO_GT_HELPER_SUFFIX_ID_APPENDER" => {
                 let mut params = params.clone();
                 let id = params.get("ID").cloned().unwrap_or_else(|| "1".into());
@@ -1351,5 +1381,142 @@ mod tests {
                 .iter()
                 .any(|d| d.contains("Asobo"))
         );
+    }
+
+    struct Vars(HashMap<String, f64>);
+
+    impl esp_script::Host for Vars {
+        fn read(
+            &mut self,
+            reference: &esp_script::Reference,
+        ) -> Result<esp_script::Value, esp_script::Error> {
+            Ok(esp_script::Value::Number(
+                self.0.get(&reference.name).copied().unwrap_or(0.0),
+            ))
+        }
+        fn write(
+            &mut self,
+            reference: &esp_script::Reference,
+            value: esp_script::Value,
+        ) -> Result<(), esp_script::Error> {
+            self.0.insert(reference.name.clone(), value.number()?);
+            Ok(())
+        }
+    }
+
+    fn evaluate(expression: &str, vars: &[(&str, f64)]) -> Vars {
+        let mut host = Vars(
+            vars.iter()
+                .map(|(name, value)| (name.to_string(), *value))
+                .collect(),
+        );
+        esp_script::Program::compile(expression)
+            .unwrap()
+            .evaluate(&mut host)
+            .unwrap();
+        host
+    }
+
+    fn anim_expression(model: &Model, index: usize) -> String {
+        match &model.animations[index].source {
+            Some(Source::Code { expression, .. }) => expression.clone(),
+            _ => panic!("animation {index} not bound"),
+        }
+    }
+
+    #[test]
+    fn multi_state_switch_frame_evaluates_without_underflow() {
+        // Three and four state switches build their frame from
+        // STATE tests; the generated RPN must sum in postfix.
+        let dir = tempfile::tempdir().unwrap();
+        let info = dir.path().join("model.xml");
+        std::fs::write(
+            &info,
+            r#"<ModelInfo><LODS/><Behaviors>
+              <Component ID="SWITCHES">
+                <UseTemplate Name="ASOBO_GT_Switch_3States">
+                  <ANIM_NAME>c_gear</ANIM_NAME>
+                  <STATE0_TEST>(L:POS, enum) 0 ==</STATE0_TEST>
+                  <STATE1_TEST>(L:POS, enum) 1 ==</STATE1_TEST>
+                  <STATE2_TEST>(L:POS, enum) 2 ==</STATE2_TEST>
+                </UseTemplate>
+                <UseTemplate Name="ASOBO_GT_Switch_XStates">
+                  <ANIM_NAME>PUSH_TEST</ANIM_NAME>
+                  <STATE0_TEST>(L:POS, enum) 0 ==</STATE0_TEST>
+                  <STATE1_TEST>(L:POS, enum) 1 ==</STATE1_TEST>
+                  <STATE2_TEST>(L:POS, enum) 2 ==</STATE2_TEST>
+                  <STATE3_TEST>(L:POS, enum) 3 ==</STATE3_TEST>
+                </UseTemplate>
+              </Component>
+            </Behaviors></ModelInfo>"#,
+        )
+        .unwrap();
+        let behavior = Behavior::load(dir.path(), &info).unwrap();
+        let mut model = model();
+        behavior.apply(&mut model);
+        let three = anim_expression(&model, 0);
+        for (pos, frame) in [(0.0, 0.0), (1.0, 50.0), (2.0, 100.0)] {
+            let value = esp_script::Program::compile(&three)
+                .unwrap()
+                .evaluate(&mut Vars(HashMap::from([("POS".into(), pos)])))
+                .unwrap()
+                .unwrap()
+                .number()
+                .unwrap();
+            assert_eq!(value, frame, "pos {pos}");
+        }
+        let four = anim_expression(&model, 1);
+        let value = esp_script::Program::compile(&four)
+            .unwrap()
+            .evaluate(&mut Vars(HashMap::from([("POS".into(), 3.0)])))
+            .unwrap()
+            .unwrap()
+            .number()
+            .unwrap();
+        assert!((value - 100.0).abs() < 1e-9, "four state frame {value}");
+    }
+
+    #[test]
+    fn ptu_template_publishes_running_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = dir.path().join("model.xml");
+        std::fs::write(
+            &info,
+            r#"<ModelInfo><LODS/><Behaviors>
+              <Component ID="ENGINE">
+                <UseTemplate Name="FBW_AIRBUS_Update_PTU_Template"></UseTemplate>
+              </Component>
+            </Behaviors></ModelInfo>"#,
+        )
+        .unwrap();
+        let behavior = Behavior::load(dir.path(), &info).unwrap();
+        let mut model = model();
+        behavior.apply(&mut model);
+        assert!(
+            !model
+                .behavior_diagnostics
+                .iter()
+                .any(|d| d.contains("not implemented")),
+            "{:?}",
+            model.behavior_diagnostics
+        );
+        assert_eq!(model.updates.len(), 1);
+        let code = &model.updates[0].expression;
+        let running = |auto: f64, eng1: f64, eng2: f64| {
+            evaluate(
+                code,
+                &[
+                    ("A32NX_OVHD_HYD_PTU_PB_IS_AUTO", auto),
+                    ("GENERAL ENG COMBUSTION:1", eng1),
+                    ("GENERAL ENG COMBUSTION:2", eng2),
+                ],
+            )
+            .0["A32NX_HYD_PTU_IS_RUNNING"]
+        };
+        assert_eq!(running(1.0, 1.0, 0.0), 1.0);
+        assert_eq!(running(1.0, 0.0, 1.0), 1.0);
+        assert_eq!(running(1.0, 1.0, 1.0), 0.0);
+        assert_eq!(running(1.0, 0.0, 0.0), 0.0);
+        assert_eq!(running(0.0, 1.0, 0.0), 0.0);
     }
 }
