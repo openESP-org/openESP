@@ -40,9 +40,9 @@ fn load_msfs(root: &Path) -> Result<FlightData> {
         .with_context(|| format!("no SimObjects aircraft in {}", root.display()))?;
     let mut merged: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let set = |merged: &mut Vec<(String, Vec<(String, String)>)>,
-                   section: &str,
-                   key: &str,
-                   value: &str| {
+               section: &str,
+               key: &str,
+               value: &str| {
         let section = section.to_ascii_lowercase();
         let key = key.to_ascii_lowercase();
         let slot = match merged.iter_mut().find(|(name, _)| *name == section) {
@@ -94,7 +94,12 @@ fn load_msfs(root: &Path) -> Result<FlightData> {
     if number(&merged, "generalenginedata", "fuel_flow_scalar") == Some(0.0) {
         set(&mut merged, "generalenginedata", "fuel_flow_scalar", "1");
     }
-    if number(&merged, "turbineenginedata", "thrustspecificfuelconsumption") == Some(0.0) {
+    if number(
+        &merged,
+        "turbineenginedata",
+        "thrustspecificfuelconsumption",
+    ) == Some(0.0)
+    {
         set(
             &mut merged,
             "turbineenginedata",
@@ -114,7 +119,14 @@ fn load_msfs(root: &Path) -> Result<FlightData> {
                 .collect()
         })
         .unwrap_or_default();
-    let tank_names = ["Center1", "LeftMain", "RightMain", "Center2", "LeftAux", "RightAux"];
+    let tank_names = [
+        "Center1",
+        "LeftMain",
+        "RightMain",
+        "Center2",
+        "LeftAux",
+        "RightAux",
+    ];
     for (index, (_key, value)) in tanks.iter().enumerate() {
         let field = |name: &str| {
             value.split('#').find_map(|part| {
@@ -165,7 +177,14 @@ fn curve_record(air: &mut Vec<u8>, id: u32, points: &[(f64, f64)]) {
     record(air, id, &data);
 }
 
-fn grid_record(air: &mut Vec<u8>, id: u32, corner: f64, rows: &[f64], cols: &[f64], values: &[Vec<f64>]) {
+fn grid_record(
+    air: &mut Vec<u8>,
+    id: u32,
+    corner: f64,
+    rows: &[f64],
+    cols: &[f64],
+    values: &[Vec<f64>],
+) {
     let mut data = Vec::new();
     data.extend(((rows.len() + 1) as u32).to_le_bytes());
     data.extend(((cols.len() + 1) as u32).to_le_bytes());
@@ -404,7 +423,12 @@ fn synthesize_turbine(
     curve_record(
         air,
         0x1505,
-        &[(0.0, 0.0), (0.35, 25.0), (0.65, idle_n2), (1.0, high_n2 * 1.1)],
+        &[
+            (0.0, 0.0),
+            (0.35, 25.0),
+            (0.65, idle_n2),
+            (1.0, high_n2 * 1.1),
+        ],
     );
     if !grid_from(
         air,
@@ -503,14 +527,23 @@ mod tests {
         .unwrap();
         let data = FlightData::load(root.path(), 0).unwrap();
         assert_eq!(
-            data.configuration.number("weight_and_balance", "empty_weight").unwrap(),
+            data.configuration
+                .number("weight_and_balance", "empty_weight")
+                .unwrap(),
             Some(90000.0)
         );
         assert_eq!(
-            data.configuration.number("generalenginedata", "fuel_flow_scalar").unwrap(),
+            data.configuration
+                .number("generalenginedata", "fuel_flow_scalar")
+                .unwrap(),
             Some(1.0)
         );
-        assert!(data.configuration.value("fuel", "Center1").unwrap().is_some());
+        assert!(
+            data.configuration
+                .value("fuel", "Center1")
+                .unwrap()
+                .is_some()
+        );
         let records = esp_formats::air::parse(&data.air).unwrap();
         let ids: Vec<u32> = records.iter().map(|record| record.id).collect();
         for id in [0x404, 0x473, 0x1539, 0x1544, 0x1502, 0x1506] {

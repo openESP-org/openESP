@@ -327,6 +327,7 @@ impl Script {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         host: &mut impl Host,

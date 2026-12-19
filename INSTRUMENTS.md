@@ -100,3 +100,21 @@ Banks are proprietary and unreadable here. `SoundMap` scans the
 package, lists bank files, and maps sound event names to loose
 wav files when the author shipped them. No bank playback is
 claimed.
+
+## Live sim wiring
+
+The app loads every `.wasm` in the base container panel folder
+and every HTML gauge panel.cfg names, into the panel texture
+the interior model material names. Banks sync with the
+simulator registry each frame: A, L, B, H and E variables in,
+L, B and H writes and key events back out. Panel textures
+re-upload only when the canvas hash changes. Verified live on
+the FlyByWire A32NX at F45: five WASM modules and nineteen
+HTML gauges load, the VC displays bind black instead of blank
+white, and the Clock canvas is the same one the probe lights.
+Framework PFD, ND, EWD and MCDU still do not light in the
+subset host; that needs the web engine decision. systems.wasm
+traps in dispatch in the live sim even though the probe runs
+it clean, so its client-data inputs are not fed yet. Wwise
+banks remain unreadable: the A32NX sound folder has no
+sound.cfg and no loose wav files to map.

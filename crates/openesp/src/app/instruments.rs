@@ -65,8 +65,7 @@ fn vc_entries(panel_cfg: &Path) -> Vec<VcEntry> {
     let Ok(bytes) = std::fs::read(panel_cfg) else {
         return Vec::new();
     };
-    let Ok(config) = esp_formats::cfg::Config::from_bytes(&bytes, encoding_rs::WINDOWS_1252)
-    else {
+    let Ok(config) = esp_formats::cfg::Config::from_bytes(&bytes, encoding_rs::WINDOWS_1252) else {
         return Vec::new();
     };
     let mut entries = Vec::new();
@@ -94,10 +93,10 @@ fn vc_entries(panel_cfg: &Path) -> Vec<VcEntry> {
                     entry.width = parts[0].min(1024);
                     entry.height = parts[1].min(1024);
                 }
-            } else if lower.starts_with("htmlgauge") {
-                if let Some(path) = value.split(',').next() {
-                    entry.gauges.push(path.trim().to_string());
-                }
+            } else if lower.starts_with("htmlgauge")
+                && let Some(path) = value.split(',').next()
+            {
+                entry.gauges.push(path.trim().to_string());
             }
         }
         if !entry.texture.is_empty() && !entry.gauges.is_empty() {
@@ -155,9 +154,11 @@ impl Instruments {
                     .file_stem()
                     .map(|stem| stem.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                match std::fs::read(&path).map_err(anyhow::Error::from).and_then(|bytes| {
-                    WasmModule::load(&bytes, &name, &paths.package, Some(&name), 512, 512)
-                }) {
+                match std::fs::read(&path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|bytes| {
+                        WasmModule::load(&bytes, &name, &paths.package, Some(&name), 512, 512)
+                    }) {
                     Ok((module, report)) => {
                         eprintln!(
                             "instruments: wasm {name} loaded, {} imports, callbacks {:?}",
@@ -204,9 +205,7 @@ impl Instruments {
                     .panel_images
                     .entry(key.clone())
                     .or_insert_with(|| PanelImage::blank(entry.width, entry.height));
-                instruments
-                    .textures
-                    .push((key, entry.width, entry.height));
+                instruments.textures.push((key, entry.width, entry.height));
             }
         }
         if instruments.wasm.is_empty() && instruments.html.is_empty() {
@@ -227,10 +226,10 @@ impl Instruments {
         let mut changed = Vec::new();
         for module in &mut self.wasm {
             sync_in(&mut module.state().bank, variables);
-            if let Err(error) = module.update(dt) {
-                if self.reported.insert(format!("wasm {}", module.name)) {
-                    eprintln!("instruments: wasm {} update: {error:#}", module.name);
-                }
+            if let Err(error) = module.update(dt)
+                && self.reported.insert(format!("wasm {}", module.name))
+            {
+                eprintln!("instruments: wasm {} update: {error:#}", module.name);
             }
             let _ = module.draw();
             sync_out(&mut module.state().bank, variables);
@@ -240,10 +239,10 @@ impl Instruments {
                 let mut bank = gauge.instrument.bank.borrow_mut();
                 sync_in(&mut bank, variables);
             }
-            if let Err(error) = gauge.instrument.update(dt) {
-                if self.reported.insert(format!("html {}", gauge.texture)) {
-                    eprintln!("instruments: html {} update: {error:#}", gauge.texture);
-                }
+            if let Err(error) = gauge.instrument.update(dt)
+                && self.reported.insert(format!("html {}", gauge.texture))
+            {
+                eprintln!("instruments: html {} update: {error:#}", gauge.texture);
             }
             {
                 let mut bank = gauge.instrument.bank.borrow_mut();
@@ -253,9 +252,12 @@ impl Instruments {
             // nineteen panel textures a frame is real bandwidth
             // and staging memory on software renderers.
             let canvas = &gauge.instrument.canvas;
-            let hash = canvas.rgba.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
-                (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-            });
+            let hash = canvas
+                .rgba
+                .iter()
+                .fold(0xcbf29ce484222325u64, |hash, byte| {
+                    (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+                });
             if hash != gauge.uploaded
                 && let Some(panel) = aircraft.panel_images.get_mut(&gauge.texture)
                 && panel.image.width() == canvas.width
@@ -268,5 +270,4 @@ impl Instruments {
         }
         changed
     }
-
 }

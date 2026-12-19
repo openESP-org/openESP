@@ -181,8 +181,17 @@ vertex normals, so backface culling kept the inside of every
 shell. With those fixed plus behavior execution, apron state,
 datum eyepoint and static ground pose, the A32NX, 172M and UH-60
 render parked with gear down, variant parts hidden, still
-propellers and rotors, and correct cockpit framing. Displays
-stay blank white: WASM and JS instrument hosts are still absent.
+propellers and rotors, and correct cockpit framing. The
+instrument hosts now run in the live sim: every panel WASM
+module and HTML gauge loads into its VCockpit panel texture,
+so displays are black with the instrument canvas bound instead
+of blank white. Framework displays still do not light in the
+QuickJS subset host, and systems.wasm still traps in its
+SimConnect dispatch callback in the live sim, so electrical
+L vars do not flow yet. The A32NX flight model synthesizes
+from the modular cfg files: engines idle at N1 19.7 and
+N2 68.5, full throttle reaches N1 85 and 118 knots on the
+runway with the parking brake on, rotation not yet proven.
 esp-check: Bagolu and UH-60 pass variant 0; the A32NX fails on
 six stock COMP textures the package does not ship.
 
