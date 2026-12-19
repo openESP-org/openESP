@@ -811,6 +811,23 @@ impl Variables {
         entries
     }
 
+    /// Same snapshot with stored units, for instrument hosts
+    /// that convert on read. Dropping the unit made a guest
+    /// asking for feet or percent over 100 read the raw metres
+    /// or percent value.
+    pub fn entries_with_units(&self, category: char) -> Vec<(String, Value, Option<String>)> {
+        let mut entries: Vec<_> = self
+            .values
+            .iter()
+            .filter(|((cat, _), _)| *cat == category)
+            .map(|((_, name), variable)| {
+                (name.clone(), variable.value.clone(), variable.unit.clone())
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+    }
+
     pub fn set_number(&mut self, name: &str, unit: &str, value: f64) {
         self.set('A', name, Some(unit), Value::Number(value));
     }

@@ -348,6 +348,12 @@ fn host_op(
             bank.borrow_mut().event(a, b.parse().unwrap_or(0.0));
             String::new()
         }
+        "commbus" => {
+            bank.borrow_mut()
+                .commbus
+                .push((a.to_owned(), b.as_bytes().to_vec()));
+            String::new()
+        }
         "log" => {
             dom.borrow_mut().log.push(a.to_owned());
             String::new()
@@ -1831,7 +1837,14 @@ SimVar.SetSimVarValueFastReg = function(id, value) {
 };
 
 var Coherent = {
-  call: function(name) { __host('event', 'COHERENT_' + name, '0', ''); return Promise.resolve(null); },
+  call: function(name, topic, payload) {
+    if (name === 'COMM_BUS_WASM_CALLBACK') {
+      __host('commbus', String(topic), String(payload == null ? '' : payload), '');
+    } else {
+      __host('event', 'COHERENT_' + name, '0', '');
+    }
+    return Promise.resolve(null);
+  },
   on: function() {},
   trigger: function(name) { __host('event', 'COHERENT_' + name, '0', ''); }
 };

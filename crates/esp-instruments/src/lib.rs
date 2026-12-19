@@ -50,11 +50,22 @@ pub trait VarStore {
 
 /// In-memory store used by probes and tests, and as the bridge
 /// buffer the simulator drains into its own variable registry.
-#[derive(Debug, Default)]
+/// Values keep the unit they were written in and reads convert
+/// to the requested unit: the registry stores indicated altitude
+/// in metres and N1 in percent, while a guest data definition
+/// asking for feet or percent over 100 must not get the raw
+/// stored number. Writes through `set` are marked dirty so the
+/// app syncs only guest writes back out; `set_clean` is the
+/// registry-to-bank direction and never echoes back.
+#[derive(Clone, Debug, Default)]
 pub struct VarBank {
-    values: HashMap<(char, String), VarValue>,
+    values: HashMap<(char, String), (VarValue, Option<String>)>,
+    dirty: std::collections::HashSet<(char, String)>,
     pub events: Vec<(String, f64)>,
     pub logs: Vec<String>,
+    /// CommBus messages from HTML instruments, for the app to
+    /// route to WASM modules registered on the same name.
+    pub commbus: Vec<(String, Vec<u8>)>,
 }
 
 impl VarBank {
@@ -66,13 +77,38 @@ impl VarBank {
         self.set(category, name, None, VarValue::Number(value));
     }
 
+    pub fn set_clean(&mut self, category: char, name: &str, unit: Option<&str>, value: VarValue) {
+        let key = key(category, name);
+        self.values
+            .insert(key.clone(), (value, unit.map(str::to_owned)));
+        self.dirty.remove(&key);
+    }
+
     pub fn entries(&self, category: char) -> Vec<(String, VarValue)> {
         let mut entries: Vec<_> = self
             .values
             .iter()
             .filter(|((known, _), _)| *known == category.to_ascii_uppercase())
-            .map(|((_, name), value)| (name.clone(), value.clone()))
+            .map(|((_, name), (value, _))| (name.clone(), value.clone()))
             .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+    }
+
+    /// Guest writes since the last drain, with their units.
+    pub fn take_dirty(&mut self, category: char) -> Vec<(String, VarValue, Option<String>)> {
+        let category = category.to_ascii_uppercase();
+        let mut entries: Vec<_> = self
+            .dirty
+            .iter()
+            .filter(|(known, _)| *known == category)
+            .filter_map(|key| {
+                self.values
+                    .get(key)
+                    .map(|(value, unit)| (key.1.clone(), value.clone(), unit.clone()))
+            })
+            .collect();
+        self.dirty.retain(|(known, _)| *known != category);
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         entries
     }
@@ -91,13 +127,102 @@ fn key(category: char, name: &str) -> (char, String) {
     )
 }
 
+/// (dimension, factor to the dimension base, offset to base).
+fn unit_scale(unit: &str) -> Option<(&'static str, f64, f64)> {
+    let unit = unit.trim().to_ascii_lowercase();
+    let scale = match unit.as_str() {
+        "meters" | "meter" | "metres" | "metre" => ("length", 1.0, 0.0),
+        "feet" | "foot" | "ft" => ("length", 0.3048, 0.0),
+        "inches" | "inch" => ("length", 0.0254, 0.0),
+        "centimeters" | "centimeter" | "cm" => ("length", 0.01, 0.0),
+        "millimeters" | "millimeter" | "mm" => ("length", 0.001, 0.0),
+        "kilometers" | "kilometer" | "km" => ("length", 1000.0, 0.0),
+        "nautical miles" | "nautical mile" | "nm" => ("length", 1852.0, 0.0),
+        "miles" | "mile" => ("length", 1609.344, 0.0),
+        "meter per second" | "meters per second" | "m/s" => ("speed", 1.0, 0.0),
+        "knots" | "knot" | "kt" => ("speed", 0.514444, 0.0),
+        "feet per second" => ("speed", 0.3048, 0.0),
+        "feet per minute" | "fpm" => ("speed", 0.00508, 0.0),
+        "kilometers per hour" | "km/h" => ("speed", 1.0 / 3.6, 0.0),
+        "miles per hour" | "mph" => ("speed", 0.44704, 0.0),
+        "percent" => ("percent", 1.0, 0.0),
+        "percent over 100" => ("percent", 100.0, 0.0),
+        "degrees" | "degree" | "degree latitude" | "degree longitude" => ("angle", 1.0, 0.0),
+        "radians" | "radian" => ("angle", 57.29577951308232, 0.0),
+        "millibars" | "millibar" | "hectopascals" | "hectopascal" | "mb" | "hpa" => {
+            ("pressure", 1.0, 0.0)
+        }
+        "inches of mercury" | "inhg" => ("pressure", 33.8638866667, 0.0),
+        "pascals" | "pascal" | "pa" => ("pressure", 0.01, 0.0),
+        "psi" | "pounds per square inch" => ("pressure", 68.9475729, 0.0),
+        "celsius" => ("temperature", 1.0, 0.0),
+        "fahrenheit" => ("temperature", 5.0 / 9.0, -32.0 * 5.0 / 9.0),
+        "kelvin" => ("temperature", 1.0, -273.15),
+        "gallons" | "gallon" => ("volume", 1.0, 0.0),
+        "liters" | "liter" | "litres" | "litre" => ("volume", 0.264172052, 0.0),
+        "pounds" | "pound" | "lbs" => ("mass", 1.0, 0.0),
+        "kilograms" | "kilogram" | "kg" => ("mass", 2.20462262, 0.0),
+        "slugs" | "slug" => ("mass", 32.1740486, 0.0),
+        "hertz" | "hz" => ("frequency", 1.0, 0.0),
+        "kilohertz" | "khz" => ("frequency", 1000.0, 0.0),
+        "megahertz" | "mhz" => ("frequency", 1_000_000.0, 0.0),
+        "seconds" | "second" => ("time", 1.0, 0.0),
+        "minutes" | "minute" => ("time", 60.0, 0.0),
+        "hours" | "hour" => ("time", 3600.0, 0.0),
+        "milliseconds" | "millisecond" => ("time", 0.001, 0.0),
+        "degree per second" | "degrees per second" => ("angular speed", 1.0, 0.0),
+        "radian per second" | "radians per second" => ("angular speed", 57.29577951308232, 0.0),
+        "rpm" => ("angular speed", 6.0, 0.0),
+        "meter per second squared" | "meters per second squared" => ("acceleration", 1.0, 0.0),
+        "feet per second squared" => ("acceleration", 0.3048, 0.0),
+        "g force" => ("acceleration", 9.80665, 0.0),
+        "gallons per hour" => ("fuel flow", 1.0, 0.0),
+        "pounds per hour" => ("fuel flow mass", 1.0, 0.0),
+        "kilograms per hour" => ("fuel flow mass", 2.20462262, 0.0),
+        "slugs feet squared" => ("inertia", 1.0, 0.0),
+        "bool" | "boolean" | "enum" | "number" | "position" | "mask" | "flags" => {
+            ("unitless", 1.0, 0.0)
+        }
+        _ => return None,
+    };
+    Some(scale)
+}
+
+pub fn convert_unit(value: f64, from: Option<&str>, to: Option<&str>) -> f64 {
+    let (Some(from), Some(to)) = (from, to) else {
+        return value;
+    };
+    if from.eq_ignore_ascii_case(to) {
+        return value;
+    }
+    match (unit_scale(from), unit_scale(to)) {
+        (Some((dimension, factor, offset)), Some((target, target_factor, target_offset)))
+            if dimension == target =>
+        {
+            (value * factor + offset - target_offset) / target_factor
+        }
+        _ => value,
+    }
+}
+
 impl VarStore for VarBank {
-    fn get(&mut self, category: char, name: &str, _unit: Option<&str>) -> Option<VarValue> {
-        self.values.get(&key(category, name)).cloned()
+    fn get(&mut self, category: char, name: &str, unit: Option<&str>) -> Option<VarValue> {
+        let (value, stored_unit) = self.values.get(&key(category, name))?;
+        Some(match value {
+            VarValue::Number(number) => {
+                VarValue::Number(convert_unit(*number, stored_unit.as_deref(), unit))
+            }
+            VarValue::Text(text) => VarValue::Text(text.clone()),
+        })
     }
 
-    fn set(&mut self, category: char, name: &str, _unit: Option<&str>, value: VarValue) {
-        self.values.insert(key(category, name), value);
+    fn set(&mut self, category: char, name: &str, unit: Option<&str>, value: VarValue) {
+        let key = key(category, name);
+        let entry = (value, unit.map(str::to_owned));
+        if self.values.get(&key) != Some(&entry) {
+            self.values.insert(key.clone(), entry);
+            self.dirty.insert(key);
+        }
     }
 
     fn event(&mut self, name: &str, value: f64) {
@@ -410,6 +535,45 @@ mod tests {
         .unwrap();
         assert_eq!(bank.number('L', "DOUBLE_SPEED"), 500.0);
         let _ = result;
+    }
+
+    #[test]
+    fn bank_converts_units_and_tracks_guest_writes() {
+        let mut bank = VarBank::new();
+        bank.set_clean(
+            'A',
+            "INDICATED ALTITUDE",
+            Some("meters"),
+            VarValue::Number(304.8),
+        );
+        bank.set_clean(
+            'A',
+            "TURB ENG N1:1",
+            Some("percent"),
+            VarValue::Number(85.0),
+        );
+        let altitude = bank
+            .get('A', "INDICATED ALTITUDE", Some("Feet"))
+            .unwrap()
+            .number();
+        assert!((altitude - 1000.0).abs() < 1e-6, "{altitude}");
+        let n1 = bank
+            .get('A', "TURB ENG N1:1", Some("percent over 100"))
+            .unwrap()
+            .number();
+        assert!((n1 - 0.85).abs() < 1e-9, "{n1}");
+        // Registry sync in is not a guest write and must not echo.
+        assert!(bank.take_dirty('A').is_empty());
+        bank.set(
+            'L',
+            "A32NX_ELEC_DC_ESS_BUS_IS_POWERED",
+            Some("bool"),
+            VarValue::Number(1.0),
+        );
+        let dirty = bank.take_dirty('L');
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].0, "A32NX_ELEC_DC_ESS_BUS_IS_POWERED");
+        assert!(bank.take_dirty('L').is_empty());
     }
 
     #[test]
