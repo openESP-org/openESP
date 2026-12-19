@@ -862,6 +862,23 @@ impl App {
                         self.variables
                             .set(*category, name, unit.as_deref(), value.clone());
                     }
+                    if self.arguments.engines_running {
+                        // Powered preset: apron state seeds the
+                        // overhead cold, so push the electrical
+                        // pushbuttons to their running positions
+                        // or study-level buses stay dark with the
+                        // engines turning.
+                        for name in [
+                            "A32NX_OVHD_ELEC_BAT_1_PB_IS_AUTO",
+                            "A32NX_OVHD_ELEC_BAT_2_PB_IS_AUTO",
+                            "A32NX_OVHD_ELEC_BUS_TIE_PB_IS_AUTO",
+                            "A32NX_OVHD_ELEC_AC_ESS_FEED_PB_IS_NORMAL",
+                            "A32NX_OVHD_ELEC_GALY_AND_CAB_PB_IS_AUTO",
+                            "A32NX_OVHD_ELEC_COMMERCIAL_PB_IS_ON",
+                        ] {
+                            self.variables.set_local_if_present(name, 1.0);
+                        }
+                    }
                     self.apply_variable_overrides();
                     for panel in aircraft.panel_images.values_mut() {
                         panel.update_scripts(0.0, &mut self.variables)?;

@@ -559,11 +559,15 @@ impl Variables {
             }
             "APU_STARTER" => {
                 self.set_number("APU SWITCH", "bool", 1.0);
+                self.set_local_if_present("A32NX_OVHD_APU_MASTER_SW_PB_IS_ON", 1.0);
+                self.set_local_if_present("A32NX_OVHD_APU_START_PB_IS_ON", 1.0);
                 Ok(())
             }
             "APU_OFF_SWITCH" => {
                 self.set_number("APU SWITCH", "bool", 0.0);
                 self.set_number("APU GENERATOR SWITCH", "bool", 0.0);
+                self.set_local_if_present("A32NX_OVHD_APU_MASTER_SW_PB_IS_ON", 0.0);
+                self.set_local_if_present("A32NX_OVHD_APU_START_PB_IS_ON", 0.0);
                 Ok(())
             }
             "APU_GENERATOR_SWITCH_TOGGLE" => self.toggle("APU GENERATOR SWITCH"),
@@ -573,7 +577,10 @@ impl Variables {
             }
             "TOGGLE_EXTERNAL_POWER" => {
                 let index = if value >= 1.0 { value as u32 } else { 1 };
-                self.toggle(&format!("EXTERNAL POWER ON:{index}"))
+                self.toggle(&format!("EXTERNAL POWER ON:{index}"))?;
+                let on = self.boolean(&format!("EXTERNAL POWER ON:{index}"))?;
+                self.set_local_if_present("A32NX_OVHD_ELEC_EXT_PWR_PB_IS_ON", f64::from(on));
+                Ok(())
             }
             "AP_PANEL_SPEED_HOLD" | "AP_AIRSPEED_HOLD" | "AP_SPEED_HOLD" => {
                 if self.toggle_boolean("AUTOPILOT AIRSPEED HOLD")? {
@@ -641,7 +648,36 @@ impl Variables {
             }
             "HYDRAULIC_SWITCH_TOGGLE" => self.toggle("HYDRAULIC SWITCH"),
             "TOGGLE_HYDRAULIC_FAILURE" => self.toggle("HYDRAULIC FAILURE"),
-            "TOGGLE_MASTER_BATTERY" => self.toggle("ELECTRICAL MASTER BATTERY"),
+            // Two-argument calculator event; the circuit index
+            // is dropped by the calculator layer, so record the
+            // bus connection the event carries and accept it
+            // instead of spamming unsupported-event errors from
+            // study-level overhead logic every frame.
+            "2:ELECTRICAL_BUS_TO_CIRCUIT_CONNECTION_TOGGLE"
+            | "ELECTRICAL_BUS_TO_CIRCUIT_CONNECTION_TOGGLE" => {
+                if value.is_finite() && value >= 1.0 {
+                    self.set_number(
+                        &format!("ELECTRICAL BUS CONNECTION ON:{}", value as u32),
+                        "bool",
+                        1.0,
+                    );
+                }
+                Ok(())
+            }
+            "TOGGLE_MASTER_BATTERY" => {
+                self.toggle("ELECTRICAL MASTER BATTERY")?;
+                // Study-level overheads read their own pushbutton
+                // L vars, not the generic master switch. Mirror
+                // so battery on actually powers their buses.
+                let on = self.boolean("ELECTRICAL MASTER BATTERY")?;
+                for name in [
+                    "A32NX_OVHD_ELEC_BAT_1_PB_IS_AUTO",
+                    "A32NX_OVHD_ELEC_BAT_2_PB_IS_AUTO",
+                ] {
+                    self.set_local_if_present(name, f64::from(on));
+                }
+                Ok(())
+            }
             "TOGGLE_AVIONICS_MASTER" => self.toggle("AVIONICS MASTER SWITCH"),
             "AVIONICS_MASTER_SET" => {
                 self.set_number("AVIONICS MASTER SWITCH", "bool", f64::from(value != 0.0));

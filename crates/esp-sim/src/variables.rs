@@ -832,6 +832,19 @@ impl Variables {
         self.set('A', name, Some(unit), Value::Number(value));
     }
 
+    /// Set an L variable only when the loaded aircraft already
+    /// publishes it, so generic presets can drive study-level
+    /// overhead pushbuttons without inventing variables on
+    /// aircraft that do not have them.
+    pub fn set_local_if_present(&mut self, name: &str, value: f64) -> bool {
+        if self.values.contains_key(&('L', name.to_owned())) {
+            self.set('L', name, Some("number"), Value::Number(value));
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn drain_events(&mut self) -> impl Iterator<Item = (String, Value)> + '_ {
         self.events.drain(..)
     }
